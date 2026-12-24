@@ -10,17 +10,19 @@ import {
   Stamp,
   User,
   XCircle
-} from "../components/icons";
+} from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { api, APIError, errorMessage } from "../api";
 import { ActionButton } from "../components/ActionButton";
 import { Alert, Badge, LoadingSurface, PageFrame, SectionHead, SplitLayout, Summary } from "../components/ui";
+import { useI18n } from "../i18n";
 import { displayUsername, formatDate } from "../lib/format";
 import type { Navigate } from "../routing";
 import type { BotVerifierRow, CustomVerificationRequestDetail } from "../types";
-import { RequestStatusBadge, peerHref, peerLabel, peerTypeLabels, statusLabels } from "./BotVerificationPage";
+import { RequestStatusBadge, peerHref, peerLabel } from "./BotVerificationPage";
 
 export function BotVerificationRequestPage({ id, navigate }: { id: string; navigate: Navigate }) {
+  const { t } = useI18n();
   const [detail, setDetail] = useState<CustomVerificationRequestDetail | null>(null);
   const [note, setNote] = useState("");
   const [conflict, setConflict] = useState(false);
@@ -55,7 +57,7 @@ export function BotVerificationRequestPage({ id, navigate }: { id: string; navig
     if (err instanceof APIError && err.status === 409) {
       setConflict(true);
       void load();
-      return "Another admin has already changed this application. The data has been reloaded — check the status before deciding again.";
+      return t("botverification.conflict");
     }
     return undefined;
   }
@@ -64,7 +66,7 @@ export function BotVerificationRequestPage({ id, navigate }: { id: string; navig
     return <Alert>{error}</Alert>;
   }
   if (!detail) {
-    return <LoadingSurface label={"Loading the application…"} />;
+    return <LoadingSurface label={t("botverification.loadingDetail")} />;
   }
 
   const request = detail.request;
@@ -99,21 +101,21 @@ export function BotVerificationRequestPage({ id, navigate }: { id: string; navig
 
   return (
     <PageFrame
-      title={`Application #${request.ID}`}
-      eyebrow={"Third-party verification / Review"}
+      title={t("botverification.detailTitle", { id: request.ID })}
+      eyebrow={t("botverification.detailEyebrow")}
       actions={
         <>
           <button className="btn icon-text" type="button" onClick={() => navigate("/bot-verification")}>
-            <ArrowLeft size={15} /> {"Back to list"}
+            <ArrowLeft size={15} /> {t("common.backToList")}
           </button>
           <button className="btn icon-text" type="button" onClick={refresh} disabled={busy}>
-            <RefreshCw size={15} className={busy ? "spin" : ""} /> {"Refresh"}
+            <RefreshCw size={15} className={busy ? "spin" : ""} /> {t("common.refresh")}
           </button>
         </>
       }
     >
       {error && <Alert>{error}</Alert>}
-      {conflict && <Alert>{"Another admin has already changed this application. The data has been reloaded — check the status before deciding again."}</Alert>}
+      {conflict && <Alert>{t("botverification.conflict")}</Alert>}
       <SplitLayout
         main={
           <div className="stacked-sections">
@@ -121,147 +123,147 @@ export function BotVerificationRequestPage({ id, navigate }: { id: string; navig
               <div>
                 <div className="entity-title">{peerLabel(request)}</div>
                 <div className="entity-subtitle mono">
-                  #{request.ID} · {peerTypeLabels[request.PeerType]}:{request.PeerID} · v{request.Version}
+                  #{request.ID} · {t(`botverification.peer.${request.PeerType}`)}:{request.PeerID} · v{request.Version}
                 </div>
               </div>
               <div className="entity-badges">
                 <RequestStatusBadge status={request.Status} />
                 {markActive
-                  ? <Badge tone="good"><BadgeCheck size={12} /> {"Mark is live"}</Badge>
-                  : <Badge tone="neutral">{"No mark on the peer"}</Badge>}
+                  ? <Badge tone="good"><BadgeCheck size={12} /> {t("botverification.markActive")}</Badge>
+                  : <Badge tone="neutral">{t("botverification.markInactive")}</Badge>}
               </div>
             </section>
 
             {/* Repeated on the detail page on purpose: the decision an operator is
                 about to take grants a company's icon, not the platform badge. */}
             <section className="section-block">
-              <SectionHead title={"A verifier company's icon — not the official checkmark"} text={"A third-party mark is a verifier bot's own icon, drawn right BEFORE the name of an account, a bot or a channel, plus one line of description in the profile. It says “this verifier vouches for this peer”, and nothing more."} />
-              <p className="bot-create-note">{"The icon is a custom emoji document. The client fetches it through messages.getCustomEmojiDocuments, so a document id that resolves to nothing renders as no badge at all — which is why marks are granted from the catalogue below rather than from a typed number."}</p>
+              <SectionHead title={t("botverification.explainTitle")} text={t("botverification.explainText")} />
+              <p className="bot-create-note">{t("botverification.explainIcon")}</p>
             </section>
 
             <section className="section-block">
               <SectionHead
-                title={"Verifier"}
-                text={"The company whose icon the peer would carry, as its row stands right now."}
+                title={t("botverification.verifierSection")}
+                text={t("botverification.verifierHint")}
                 action={
                   <button className="btn icon-text" type="button" onClick={() => navigate(`/bots/${request.VerifierBotID}`)}>
-                    <Building2 size={15} /> {"Open verifier bot"}
+                    <Building2 size={15} /> {t("botverification.openVerifier")}
                   </button>
                 }
               />
               <div className="summary-grid">
-                <Summary label={"Company"} value={verifier?.CompanyName || "-"} />
-                <Summary label={"Bot"} value={displayUsername(request.VerifierBotUsername) || "-"} />
-                <Summary label={"Verifier bot ID"} value={request.VerifierBotID} mono />
-                <Summary label={"Document ID"} value={verifier?.IconDocumentID || "-"} mono />
-                <Summary label={"Name"} value={verifier?.IconName || "-"} />
+                <Summary label={t("botverification.company")} value={verifier?.CompanyName || "-"} />
+                <Summary label={t("botverification.bot")} value={displayUsername(request.VerifierBotUsername) || "-"} />
+                <Summary label={t("botverification.verifierID")} value={request.VerifierBotID} mono />
+                <Summary label={t("botverification.iconDocument")} value={verifier?.IconDocumentID || "-"} mono />
+                <Summary label={t("botverification.iconName")} value={verifier?.IconName || "-"} />
                 <Summary
-                  label={"Own description"}
-                  value={verifier?.CanModifyCustomDescription ? "Yes" : "No"}
+                  label={t("botverification.canModifyShort")}
+                  value={verifier?.CanModifyCustomDescription ? t("common.yes") : t("common.no")}
                 />
               </div>
-              <FieldBlock label={"Default description"}>
+              <FieldBlock label={t("botverification.defaultDescription")}>
                 {verifier?.DefaultDescription
                   ? <p className="about-text">{verifier.DefaultDescription}</p>
-                  : <p className="bot-create-note">{"Not set"}</p>}
+                  : <p className="bot-create-note">{t("botverification.notProvided")}</p>}
               </FieldBlock>
-              {!verifier && <Alert>{"The verifier row is gone: its status was revoked after this application was filed. There is no icon to grant, so the application can only be rejected."}</Alert>}
-              {verifier && !verifier.Enabled && <Alert>{"This verifier is disabled. It cannot mark anything new until an operator enables it again."}</Alert>}
+              {!verifier && <Alert>{t("botverification.verifierMissing")}</Alert>}
+              {verifier && !verifier.Enabled && <Alert>{t("botverification.verifierDisabledHint")}</Alert>}
             </section>
 
             <section className="section-block">
               <SectionHead
-                title={"Peer"}
-                text={"The account, bot or channel the icon would be attached to."}
+                title={t("botverification.targetSection")}
+                text={t("botverification.targetHint")}
                 action={
                   <button
                     className="btn icon-text"
                     type="button"
                     onClick={() => navigate(peerHref(request.PeerType, request.PeerID))}
                   >
-                    <ExternalLink size={15} /> {"Open peer"}
+                    <ExternalLink size={15} /> {t("botverification.openTarget")}
                   </button>
                 }
               />
               <div className="summary-grid">
-                <Summary label={"Type"} value={peerTypeLabels[request.PeerType]} />
-                <Summary label={"Username"} value={displayUsername(request.PeerUsername) || "-"} />
-                <Summary label={"Title"} value={request.PeerTitle || "-"} />
-                <Summary label={"Peer ID"} value={request.PeerID} mono />
+                <Summary label={t("common.type")} value={t(`botverification.peer.${request.PeerType}`)} />
+                <Summary label={t("common.username")} value={displayUsername(request.PeerUsername) || "-"} />
+                <Summary label={t("botverification.targetTitle")} value={request.PeerTitle || "-"} />
+                <Summary label={t("botverification.targetID")} value={request.PeerID} mono />
               </div>
             </section>
 
             <section className="section-block">
               <SectionHead
-                title={"Applicant"}
-                text={"Who filed the application with the verifier bot."}
+                title={t("botverification.applicantSection")}
+                text={t("botverification.applicantHint")}
                 action={
                   <button
                     className="btn icon-text"
                     type="button"
                     onClick={() => navigate(`/accounts/${request.ApplicantUserID}`)}
                   >
-                    <User size={15} /> {"Open account"}
+                    <User size={15} /> {t("botverification.openApplicant")}
                   </button>
                 }
               />
               <div className="summary-grid">
-                <Summary label={"Username"} value={displayUsername(request.ApplicantUsername) || "-"} />
-                <Summary label={"User ID"} value={request.ApplicantUserID} mono />
-                <Summary label={"Filed"} value={formatDate(request.CreatedAt) || "-"} />
-                <Summary label={"Updated"} value={formatDate(request.UpdatedAt) || "-"} />
+                <Summary label={t("common.username")} value={displayUsername(request.ApplicantUsername) || "-"} />
+                <Summary label={t("botverification.applicantID")} value={request.ApplicantUserID} mono />
+                <Summary label={t("botverification.createdAt")} value={formatDate(request.CreatedAt) || "-"} />
+                <Summary label={t("common.updatedAt")} value={formatDate(request.UpdatedAt) || "-"} />
               </div>
             </section>
 
             <section className="section-block">
-              <SectionHead title={"Application"} text={"What the applicant wrote, rendered as plain text."} />
+              <SectionHead title={t("botverification.requestSection")} text={t("botverification.requestHint")} />
               <div className="stacked-sections">
                 <div className="summary-grid">
-                  <Summary label={"Correlation ID"} value={request.CorrelationID || "-"} mono />
-                  <Summary label={"Status"} value={statusLabels[request.Status]} />
+                  <Summary label={t("botverification.correlationID")} value={request.CorrelationID || "-"} mono />
+                  <Summary label={t("common.status")} value={t(`botverification.status.${request.Status}`)} />
                 </div>
-                <FieldBlock label={"Stated reason"}>
+                <FieldBlock label={t("botverification.reason")}>
                   {request.Reason
                     ? <p className="about-text">{request.Reason}</p>
-                    : <p className="bot-create-note">{"Not set"}</p>}
+                    : <p className="bot-create-note">{t("botverification.notProvided")}</p>}
                 </FieldBlock>
-                <FieldBlock label={"Requested description"}>
+                <FieldBlock label={t("botverification.requestedDescription")}>
                   {requestedDescription
                     ? <p className="about-text">{requestedDescription}</p>
-                    : <p className="bot-create-note">{"Not set"}</p>}
+                    : <p className="bot-create-note">{t("botverification.notProvided")}</p>}
                 </FieldBlock>
-                <FieldBlock label={"Description the mark would carry"}>
+                <FieldBlock label={t("botverification.markPreview")}>
                   {effectiveDescription
                     ? <p className="about-text">{effectiveDescription}</p>
-                    : <p className="bot-create-note">{"Not set"}</p>}
+                    : <p className="bot-create-note">{t("botverification.notProvided")}</p>}
                 </FieldBlock>
-                <p className="bot-create-note">{"Resolved the same way the backend resolves it: the applicant's wording only when this verifier may set its own description, otherwise the verifier's default."}</p>
+                <p className="bot-create-note">{t("botverification.markPreviewHint")}</p>
                 {requestedDescription !== "" && !descriptionAllowed && (
-                  <p className="bot-create-note">{"This verifier may not set a per-peer description, so the requested wording is ignored and the default is applied."}</p>
+                  <p className="bot-create-note">{t("botverification.descriptionIgnoredHint")}</p>
                 )}
               </div>
             </section>
 
             <section className="section-block">
-              <SectionHead title={"Decision"} text={"What was decided, by whom, and with which wording."} />
+              <SectionHead title={t("botverification.decisionSection")} text={t("botverification.decisionHint")} />
               <div className="stacked-sections">
                 <div className="summary-grid">
-                  <Summary label={"Decided by"} value={request.DecidedBy || "-"} />
-                  <Summary label={"Approved"} value={formatDate(request.ApprovedAt) || "-"} />
-                  <Summary label={"Rejected"} value={formatDate(request.RejectedAt) || "-"} />
-                  <Summary label={"Version (optimistic lock)"} value={request.Version} mono />
+                  <Summary label={t("botverification.decidedBy")} value={request.DecidedBy || "-"} />
+                  <Summary label={t("botverification.approvedAt")} value={formatDate(request.ApprovedAt) || "-"} />
+                  <Summary label={t("botverification.rejectedAt")} value={formatDate(request.RejectedAt) || "-"} />
+                  <Summary label={t("botverification.version")} value={request.Version} mono />
                 </div>
-                <FieldBlock label={"Decision reason"}>
+                <FieldBlock label={t("botverification.decisionReason")}>
                   {request.DecisionReason
                     ? <p className="about-text">{request.DecisionReason}</p>
-                    : <p className="bot-create-note">{"No decision yet"}</p>}
+                    : <p className="bot-create-note">{t("botverification.noDecision")}</p>}
                 </FieldBlock>
                 {/* The internal note is the operator handover text and is labelled as
                     admin-only wherever it appears. */}
-                <FieldBlock label={`${"Internal note"} · ${"admins only"}`}>
+                <FieldBlock label={`${t("botverification.internalNote")} · ${t("botverification.adminOnly")}`}>
                   {request.InternalNote
                     ? <p className="about-text">{request.InternalNote}</p>
-                    : <p className="bot-create-note">{"Not set"}</p>}
+                    : <p className="bot-create-note">{t("botverification.notProvided")}</p>}
                 </FieldBlock>
               </div>
             </section>
@@ -269,30 +271,30 @@ export function BotVerificationRequestPage({ id, navigate }: { id: string; navig
         }
         side={
           <section className="action-dock">
-            <div className="dock-title"><Stamp size={14} /> {"Decision"}</div>
-            {!canDecide && !canRevoke && <p className="bot-create-note">{"This status has no available actions."}</p>}
+            <div className="dock-title"><Stamp size={14} /> {t("botverification.actionDock")}</div>
+            {!canDecide && !canRevoke && <p className="bot-create-note">{t("botverification.noActions")}</p>}
             {(canDecide || canRevoke) && (
               <>
                 <label className="duration-field">
-                  <span>{"Internal note"}</span>
+                  <span>{t("botverification.internalNote")}</span>
                   <textarea
                     value={note}
                     onChange={(event) => setNote(event.target.value)}
                     rows={3}
-                    placeholder={"Handover note for other admins"}
+                    placeholder={t("botverification.internalNotePlaceholder")}
                   />
                 </label>
-                <p className="bot-create-note">{"Optional. Stored with the decision and visible to admins only — never sent to the applicant."}</p>
+                <p className="bot-create-note">{t("botverification.internalNoteHint")}</p>
               </>
             )}
             {canDecide && (
               <>
-                {!verifier && <Alert>{"The verifier row is gone: its status was revoked after this application was filed. There is no icon to grant, so the application can only be rejected."}</Alert>}
-                {verifier && !verifier.Enabled && <Alert>{"This verifier is disabled. It cannot mark anything new until an operator enables it again."}</Alert>}
-                {markActive && <p className="bot-create-note">{"This peer already carries this verifier's mark; approving refreshes the description and records the decision."}</p>}
+                {!verifier && <Alert>{t("botverification.verifierMissing")}</Alert>}
+                {verifier && !verifier.Enabled && <Alert>{t("botverification.verifierDisabledHint")}</Alert>}
+                {markActive && <p className="bot-create-note">{t("botverification.markActiveHint")}</p>}
                 <div className="action-stack">
                   <ActionButton
-                    label={"Approve"}
+                    label={t("botverification.approve")}
                     icon={<CheckCircle2 size={15} />}
                     tone="neutral"
                     path={`/api/botverification/requests/${request.ID}/approve`}
@@ -301,7 +303,7 @@ export function BotVerificationRequestPage({ id, navigate }: { id: string; navig
                     onError={handleActionError}
                   />
                   <ActionButton
-                    label={"Reject"}
+                    label={t("botverification.reject")}
                     icon={<XCircle size={15} />}
                     tone="warn"
                     path={`/api/botverification/requests/${request.ID}/reject`}
@@ -310,16 +312,16 @@ export function BotVerificationRequestPage({ id, navigate }: { id: string; navig
                     onError={handleActionError}
                   />
                 </div>
-                <p className="bot-create-note">{"Puts the verifier's icon before the peer's name and its description in the profile, and messages the applicant."}</p>
-                <p className="bot-create-note">{"The reason is mandatory: it is the wording the applicant is told, so write what exactly was missing."}</p>
+                <p className="bot-create-note">{t("botverification.approveHint")}</p>
+                <p className="bot-create-note">{t("botverification.rejectHint")}</p>
               </>
             )}
             {canRevoke && (
               <>
-                <div className="dock-title"><ShieldOff size={14} /> {"Danger zone"}</div>
+                <div className="dock-title"><ShieldOff size={14} /> {t("botverification.dangerZone")}</div>
                 <div className="danger-zone">
                   <ActionButton
-                    label={"Revoke mark"}
+                    label={t("botverification.revokeRequest")}
                     icon={<Ban size={15} />}
                     tone="danger"
                     path={`/api/botverification/requests/${request.ID}/revoke`}
@@ -327,8 +329,8 @@ export function BotVerificationRequestPage({ id, navigate }: { id: string; navig
                     onDone={afterDecision}
                     onError={handleActionError}
                   />
-                  <p className="bot-create-note">{"Takes the icon and the description off the peer and closes the application as revoked. The official checkmark, if the peer has one, is untouched."}</p>
-                  {!markActive && <p className="bot-create-note">{"The peer carries no mark right now — revoking only closes the application."}</p>}
+                  <p className="bot-create-note">{t("botverification.revokeRequestHint")}</p>
+                  {!markActive && <p className="bot-create-note">{t("botverification.revokeNoMark")}</p>}
                 </div>
               </>
             )}

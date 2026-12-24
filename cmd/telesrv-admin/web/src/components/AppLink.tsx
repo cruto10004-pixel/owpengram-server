@@ -1,24 +1,22 @@
 import type { ReactNode } from "react";
 import type { Navigate } from "../routing";
+import { withBase } from "../lib/base";
 
 export function AppLink({
   href,
   navigate,
   className,
-  title,
   children
 }: {
   href: string;
   navigate: Navigate;
   className?: string;
-  title?: string;
   children: ReactNode;
 }) {
   return (
     <a
       className={className}
-      href={href}
-      title={title}
+      href={withBase(href)}
       onClick={(event) => {
         event.preventDefault();
         navigate(href);

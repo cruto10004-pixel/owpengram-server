@@ -1,194 +1,154 @@
-import { ArrowsRotateRight, ChevronLeft, ChevronRight, Magnifier } from "@gravity-ui/icons";
-import { useEffect, useRef, useState } from "react";
+import { ChevronLeft, ChevronRight, Loader2, RefreshCw, Search } from "lucide-react";
+import { useEffect, useState } from "react";
 import { api, errorMessage } from "../api";
-import { Avatar } from "../components/Avatar";
-import { DataTable, FilterChip, type Column } from "../components/DataTable";
-import { Alert, Badge, PageFrame } from "../components/ui";
+import { Alert, Badge, EmptyRow, Metric, PageFrame, QueryPanel } from "../components/ui";
 import { ScamFakeBadges } from "../components/flags";
-import { channelKind, displayUsername, formatDate, formatRelative } from "../lib/format";
-import { useDebounced } from "../lib/useDebounced";
+import { Avatar } from "../components/Avatar";
+import { useI18n } from "../i18n";
+import { channelKind, displayUsername, formatDate } from "../lib/format";
+import { channelMetrics } from "../lib/metrics";
 import type { Navigate } from "../routing";
-import type { ChannelListResponse, ChannelRow } from "../types";
+import type { ChannelListResponse } from "../types";
 
-type Cursor = { beforeID: number; beforeUpdatedUS: number };
-type ChannelPageSize = 20 | 50 | 100;
-type ChannelFilter = "channels" | "groups" | "verified";
+type ChannelCursor = { beforeID: number; beforeUpdatedUS: number };
 
-const zeroCursor: Cursor = { beforeID: 0, beforeUpdatedUS: 0 };
-
-// Filters are applied by the server over every chat (and combine with the
-// search), so paging walks the filtered set. The key is the query flag.
-const FILTERS: { key: ChannelFilter; label: string }[] = [
-  { key: "channels", label: "Channels" },
-  { key: "groups", label: "Groups" },
-  { key: "verified", label: "Verified" }
-];
+const firstChannelPage: ChannelCursor = { beforeID: 0, beforeUpdatedUS: 0 };
 
 export function ChannelsPage({ navigate }: { navigate: Navigate }) {
+  const { t } = useI18n();
   const [q, setQ] = useState("");
-  const query = useDebounced(q.trim());
-  const [limit, setLimit] = useState<ChannelPageSize>(50);
+  const [limit, setLimit] = useState("50");
   const [data, setData] = useState<ChannelListResponse | null>(null);
-  // history holds the cursor used to reach every page before the current
-  // one, so "Previous" can pop back without re-deriving offsets -- keyset
-  // pagination has no notion of "page N" to jump back to otherwise.
-  const [history, setHistory] = useState<Cursor[]>([]);
-  const [cursor, setCursor] = useState<Cursor>(zeroCursor);
+  const [filters, setFilters] = useState({ q: "", limit: "50" });
+  const [cursor, setCursor] = useState<ChannelCursor>(firstChannelPage);
+  const [cursorHistory, setCursorHistory] = useState<ChannelCursor[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [filters, setFilters] = useState<Set<ChannelFilter>>(new Set());
-  // Responses can land out of order while typing; only the latest counts.
-  const requestSeq = useRef(0);
 
-  async function fetchPage(at: Cursor) {
-    const seq = ++requestSeq.current;
+  async function loadPage(target: ChannelCursor, requestedFilters = filters, resetHistory = false) {
     setBusy(true);
     setError("");
-    const params = new URLSearchParams({ limit: String(limit) });
-    if (query) params.set("q", query);
-    for (const f of FILTERS) if (filters.has(f.key)) params.set(f.key, "1");
-    if (at.beforeID || at.beforeUpdatedUS) {
-      params.set("before_id", String(at.beforeID));
-      params.set("before_updated_us", String(at.beforeUpdatedUS));
+    const params = new URLSearchParams({ limit: requestedFilters.limit });
+    if (requestedFilters.q) {
+      params.set("q", requestedFilters.q);
+    } else if (target.beforeID > 0) {
+      params.set("before_id", String(target.beforeID));
+      params.set("before_updated_us", String(target.beforeUpdatedUS));
     }
     try {
       const result = await api.channels(params);
-      if (seq !== requestSeq.current) return null;
       setData(result);
-      return result;
+      setFilters(requestedFilters);
+      setCursor(target);
+      if (resetHistory) setCursorHistory([]);
+      return true;
     } catch (err) {
-      if (seq === requestSeq.current) setError(errorMessage(err));
-      return null;
+      setError(errorMessage(err));
+      return false;
     } finally {
-      if (seq === requestSeq.current) setBusy(false);
+      setBusy(false);
     }
   }
 
-  async function loadFresh() {
-    setHistory([]);
-    setCursor(zeroCursor);
-    await fetchPage(zeroCursor);
+  async function search() {
+    const requestedFilters = { q: q.trim(), limit };
+    await loadPage(firstChannelPage, requestedFilters, true);
   }
 
-  async function loadNext() {
-    if (!data?.has_more) return;
-    const at = { beforeID: data.next_before_id, beforeUpdatedUS: data.next_before_updated_us };
-    if (await fetchPage(at)) {
-      setHistory((prev) => [...prev, cursor]);
-      setCursor(at);
-    }
+  async function nextPage() {
+    if (!data?.listing || !data.has_more) return;
+    const target = { beforeID: data.next_before_id, beforeUpdatedUS: data.next_before_updated_us };
+    if (await loadPage(target)) setCursorHistory((history) => [...history, cursor]);
   }
 
-  async function loadPrev() {
-    if (history.length === 0) return;
-    const at = history[history.length - 1];
-    if (await fetchPage(at)) {
-      setHistory((prev) => prev.slice(0, -1));
-      setCursor(at);
-    }
+  async function previousPage() {
+    const target = cursorHistory[cursorHistory.length - 1];
+    if (!target) return;
+    if (await loadPage(target)) setCursorHistory((history) => history.slice(0, -1));
   }
 
   useEffect(() => {
-    void loadFresh();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, limit, filters]);
+    void loadPage(firstChannelPage, { q: "", limit: "50" }, true);
+  }, []);
 
-  function toggleFilter(key: ChannelFilter) {
-    setFilters((current) => {
-      const next = new Set(current);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
-  }
-
-  const rows = data?.rows ?? [];
-  const pageStart = history.length * limit;
-
-  const columns: Column<ChannelRow>[] = [
-    {
-      key: "title",
-      label: "Name",
-      sortValue: (row) => row.Title,
-      render: (row) => (
-        <span className="cell-identity">
-          <Avatar id={row.ID} kind="channel" title={row.Title} size={28} />
-          <span>
-            <span>{row.Title || "—"}</span>
-            {row.Username && <span className="cell-sub"> {displayUsername(row.Username)}</span>}
-          </span>
-        </span>
-      )
-    },
-    { key: "kind", label: "Kind", sortValue: (row) => channelKind(row), render: (row) => channelKind(row) },
-    { key: "id", label: "ID", className: "mono muted-cell", sortValue: (row) => row.ID, render: (row) => row.ID },
-    { key: "members", label: "Members", align: "right", firstDir: "desc", sortValue: (row) => row.ParticipantsCount, render: (row) => row.ParticipantsCount.toLocaleString() },
-    { key: "admins", label: "Admins", align: "right", firstDir: "desc", sortValue: (row) => row.AdminsCount, render: (row) => row.AdminsCount },
-    {
-      key: "updated",
-      label: "Updated",
-      firstDir: "desc",
-      sortValue: (row) => new Date(row.UpdatedAt).getTime() || 0,
-      render: (row) => <span title={formatDate(row.UpdatedAt)}>{formatRelative(row.UpdatedAt)}</span>
-    },
-    {
-      key: "status",
-      label: "Status",
-      render: (row) => (
-        <span className="cell-badges">
-          {row.Verified && <Badge tone="good">{"Verified"}</Badge>}
-          <ScamFakeBadges scam={row.Scam} fake={row.Fake} />
-        </span>
-      )
-    }
-  ];
+  const metrics = channelMetrics(data?.rows ?? []);
 
   return (
     <PageFrame
-      title={"Groups and channels"}
+      title={t("channel.pageTitle")}
+      eyebrow={data?.listing === false ? t("account.queryResults") : t("channel.recentUpdated")}
       actions={
-        <button className="icon-btn" type="button" aria-label={"Refresh"} title={"Refresh"} onClick={() => void loadFresh()} disabled={busy}>
-          <ArrowsRotateRight className={busy ? "spin" : undefined} />
+        <button className="btn" type="button" onClick={() => loadPage(cursor)} disabled={busy}>
+          <RefreshCw size={15} /> {t("common.refresh")}
         </button>
       }
     >
       {error && <Alert>{error}</Alert>}
-      <div className="list-controls">
-        <label className="searchbox">
-          <Magnifier />
-          <input value={q} onChange={(event) => setQ(event.target.value)} placeholder={"Search by title, username or ID"} aria-label={"Search groups and channels"} />
-        </label>
-        {FILTERS.map((f) => (
-          <FilterChip key={f.key} label={f.label} active={filters.has(f.key)} count={data?.filter_counts?.[f.key]} onToggle={() => toggleFilter(f.key)} />
-        ))}
+      <div className="metric-row">
+        <Metric label={t("channel.currentPage")} value={String(data?.rows.length ?? 0)} />
+        <Metric label={t("channel.megagroups")} value={String(metrics.megagroups)} />
+        <Metric label={t("channel.broadcasts")} value={String(metrics.broadcasts)} />
+        <Metric label={t("channel.verifiedCount")} value={String(metrics.verified)} tone="good" />
       </div>
-      <DataTable
-        columns={columns}
-        rows={rows}
-        rowKey={(row) => row.ID}
-        onRowClick={(row) => navigate(`/channels/${row.ID}`)}
-        loading={busy && !data}
-        empty={query || filters.size > 0 ? "Nothing matches." : "No groups or channels yet."}
-      />
-      <div className="table-footer">
-        <span>
-          {rows.length > 0 ? `${pageStart + 1}–${pageStart + rows.length}` : ""}
-          {!query && " · most recently updated first"}
-        </span>
-        <div className="pager">
-          <span>{"Rows"}</span>
-          <select value={String(limit)} onChange={(event) => setLimit(Number(event.target.value) as ChannelPageSize)} aria-label={"Rows per page"}>
-            <option value="20">20</option>
-            <option value="50">50</option>
-            <option value="100">100</option>
-          </select>
-          <button className="icon-btn" type="button" aria-label={"Previous page"} onClick={() => void loadPrev()} disabled={history.length === 0 || busy}>
-            <ChevronLeft />
+      <QueryPanel>
+        <form className="toolbar" onSubmit={(event) => { event.preventDefault(); void search(); }}>
+          <label className="searchbox">
+            <Search size={15} />
+            <input value={q} onChange={(event) => setQ(event.target.value)} placeholder={t("channel.searchPlaceholder")} />
+          </label>
+          <label className="field-inline">
+            <span>{t("common.limit")}</span>
+            <input className="small-input" value={limit} onChange={(event) => setLimit(event.target.value)} type="number" min="1" max="100" />
+          </label>
+          <button className="btn primary icon-text" type="submit" disabled={busy}>
+            {busy ? <Loader2 size={15} className="spin" /> : <Search size={15} />} {t("common.search")}
           </button>
-          <button className="icon-btn" type="button" aria-label={"Next page"} onClick={() => void loadNext()} disabled={!data?.has_more || busy}>
-            <ChevronRight />
-          </button>
-        </div>
+          {data?.listing && cursorHistory.length > 0 && (
+            <button className="btn icon-text" type="button" onClick={() => previousPage()} disabled={busy}>
+              <ChevronLeft size={15} /> {t("messages.previousPage")}
+            </button>
+          )}
+          {data?.listing && data.has_more && (
+            <button className="btn icon-text" type="button" onClick={() => nextPage()} disabled={busy}>
+              <ChevronRight size={15} /> {t("messages.nextPage")}
+            </button>
+          )}
+        </form>
+      </QueryPanel>
+      <div className="table-wrap">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>{t("channel.channelID")}</th>
+              <th>{t("channel.kind")}</th>
+              <th>{t("common.username")}</th>
+              <th>{t("channel.title")}</th>
+              <th>{t("common.members")}</th>
+              <th>{t("common.admins")}</th>
+              <th>PTS</th>
+              <th>{t("common.verified")}</th>
+              <th>{t("common.updatedAt")}</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            {data?.rows.map((row) => (
+              <tr key={row.ID}>
+                <td className="mono">{row.ID}</td>
+                <td>{channelKind(row, t)}</td>
+                <td>{displayUsername(row.Username)}</td>
+                <td><span className="table-identity"><Avatar id={row.ID} kind="channel" label={row.Title || row.Username} />{row.Title}</span></td>
+                <td>{row.ParticipantsCount}</td>
+                <td>{row.AdminsCount}</td>
+                <td>{row.PTS}</td>
+                <td>{row.Verified ? <Badge tone="good">{t("common.verified")}</Badge> : <Badge>{t("account.notVerified")}</Badge>} <ScamFakeBadges scam={row.Scam} fake={row.Fake} /></td>
+                <td>{formatDate(row.UpdatedAt)}</td>
+                <td><button className="row-link" onClick={() => navigate(`/channels/${row.ID}`)}>{t("common.detail")} <ChevronRight size={14} /></button></td>
+              </tr>
+            ))}
+            {(!data || data.rows.length === 0) && <EmptyRow colSpan={10} />}
+          </tbody>
+        </table>
       </div>
     </PageFrame>
   );

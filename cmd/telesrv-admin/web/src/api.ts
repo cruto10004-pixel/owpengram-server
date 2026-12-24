@@ -1,50 +1,41 @@
+import { withBase } from "./lib/base";
 import type {
-  PublicBranding,
-  AdminConsoleUserList,
   AccountDetail,
   AccountListResponse,
-  AccountStatsResponse,
-  AccountStorageListResponse,
-  AuditLogListResponse,
-  PremiumPlanListResponse,
-  PremiumPaymentIntent,
   DonationChainsResponse,
-  DonationWalletStatus,
   DonationDepositListResponse,
-  DonationChainBalance,
-  DonationSettings,
-  DonationPricePreview,
-  AccountRatingListResponse,
+  DonationWalletStatus,
   AccountRatingDetail,
-  StarGiftCatalogListResponse,
-  StarGiftCollectiblePreview,
-  GiftPack,
-  SharedDeviceGroupListResponse,
-  StorageStatsResponse,
-  DashboardActivity,
-  DashboardResponse,
+  AccountRatingListResponse,
+  AdminConsoleUserList,
   AdminLoginResult,
   AdminSession,
+  AuditLogListResponse,
   BotDetail,
   BotListResponse,
+  BroadcastListResponse,
+	GifCatalogListResponse,
   BotVerificationCountsResponse,
   BotVerifierListResponse,
-  BroadcastListResponse,
   ChannelDetail,
   CustomVerificationListResponse,
   CustomVerificationRequestDetail,
   CustomVerificationRequestListResponse,
   VerificationIconListResponse,
   EmojiListResponse,
+  EnvGroup,
+  ServerIdentity,
+  ServerStatus,
   ChannelListResponse,
   CollectibleUsernameDetail,
   CollectibleUsernameListResponse,
+  CollectiblePhoneListResponse,
+  CollectiblePhoneDetail,
+  NameAuctionBidListResponse,
+  NameAuctionListResponse,
+  NameAuctionRow,
   CommandResult,
-  EnvGroup,
-  ServerIdentity,
-  ServerStartupLog,
-  ServerStatus,
-  StorageSettings,
+  DashboardResponse,
   GroupMessageDetail,
   GroupMessageListResponse,
   MessageDetail,
@@ -52,19 +43,47 @@ import type {
   ModerationCaseDetail,
   ModerationCaseRow,
   ModerationReport,
+  NftGiftWalletPayload,
+  OfficialStarGiftListResponse,
+  ItemPricesResponse,
+  PremiumPlansResponse,
+  StarGiftAuctionListResponse,
+  StarGiftCollectiblePreview,
+  StarGiftListResponse,
   StickerSetListResponse,
-  GifCatalogListResponse,
+  StorageObjectsResponse,
+  StorageOrphanReport,
+  StorageStatsResponse,
+  StatsResponse,
+  GiftAttributesResponse,
+  StarsLedgerResponse,
+  StarsTopListResponse,
+  SharedDeviceGroupListResponse,
+  UniqueStarGiftListResponse,
   VerificationApplicationDetail,
   VerificationApplicationListResponse,
-  VerificationCountsResponse
+  VerificationCountsResponse,
+  LiveChatListResponse,
+  LivePeerNames,
+  PaymentIntentsResponse,
+  PaymentProvidersResponse,
+  PaymentReconcileResponse,
+  ConfigResponse,
+  ConfigExport,
+  ConfigHistoryResponse,
+  ConfigFeaturesResponse,
+  ConfigFeatureDetail,
+  ConfigSecretsResponse
 } from "./types";
 
 export class APIError extends Error {
   status: number;
+  result?: unknown;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, result?: unknown) {
     super(message);
     this.status = status;
+    this.result = result;
   }
 }
 
@@ -139,17 +158,8 @@ async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
       headers[csrfHeaderName] = token;
     }
   }
-  const response = await fetch(url, {
+  const response = await fetch(withBase(url), {
     credentials: "same-origin",
-    // This is an operator console showing live server state -- GET /api/session
-    // in particular is polled by the Restart/Update overlay specifically to
-    // notice a new process (a fresh boot_id) came up, and a browser serving a
-    // cached response for it (no Cache-Control/ETag on the server's side to
-    // tell it not to) means that poll can sit reporting the *old* boot_id
-    // forever, never reloading -- "Still restarting..." even though the new
-    // process has been up and answering for minutes. Nothing this panel calls
-    // should ever be served from the HTTP cache.
-    cache: "no-store",
     ...init,
     headers
   });
@@ -157,7 +167,7 @@ async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
   const data = text ? JSON.parse(text) : null;
   if (!response.ok) {
     const message = data?.error || data?.Error || data?.message || response.statusText;
-    throw new APIError(response.status, message);
+    throw new APIError(response.status, message, data);
   }
   return data as T;
 }
@@ -171,14 +181,7 @@ export function errorMessage(error: unknown): string {
 
 export const api = {
   session: () => request<AdminSession>("/api/session"),
-  // Reachable before login: the sign-in screen says which server it belongs to.
-  publicBranding: () => request<PublicBranding>("/api/public/branding"),
-  publicIconURL: () => `/api/public/icon?t=${Date.now()}`,
-  // The built-in operator is named "owpengram" and is checked against the
-  // configured TELESRV_ADMIN_UI_PASSWORD / _TOKEN -- the break-glass login
-  // that still works when the database is unreachable. A blank username is
-  // rejected: there is no anonymous way in.
-  login: async (secret: string, username = "") => {
+  login: async (username: string, secret: string) => {
     const result = await request<AdminLoginResult>("/api/login", {
       method: "POST",
       body: JSON.stringify({ username, secret })
@@ -188,37 +191,68 @@ export const api = {
     return result;
   },
   logout: () => request<{ ok: boolean }>("/api/logout", { method: "POST", body: "{}" }),
-  adminUsers: () => request<AdminConsoleUserList>("/api/admin-users"),
   accounts: (params: URLSearchParams) => request<AccountListResponse>(`/api/accounts?${params.toString()}`),
-  accountStats: () => request<AccountStatsResponse>("/api/accounts/stats"),
-  sharedDeviceGroups: (params: URLSearchParams) => request<SharedDeviceGroupListResponse>(`/api/accounts/shared-devices?${params.toString()}`),
   account: (id: number) => request<AccountDetail>(`/api/accounts/${id}`),
+  sharedDeviceGroups: (params: URLSearchParams) => request<SharedDeviceGroupListResponse>(`/api/accounts/shared-devices?${params.toString()}`),
   channels: (params: URLSearchParams) => request<ChannelListResponse>(`/api/channels?${params.toString()}`),
   channel: (id: number) => request<ChannelDetail>(`/api/channels/${id}`),
   bots: (params: URLSearchParams) => request<BotListResponse>(`/api/bots?${params.toString()}`),
-  broadcasts: (params: URLSearchParams) => request<BroadcastListResponse>(`/api/broadcasts?${params.toString()}`),
   bot: (id: number) => request<BotDetail>(`/api/bots/${id}`),
+  broadcasts: (params: URLSearchParams) => request<BroadcastListResponse>(`/api/broadcasts?${params.toString()}`),
+  premiumPlans: () => request<PremiumPlansResponse>("/api/premium/plans"),
   collectibleUsernames: (params: URLSearchParams) =>
     request<CollectibleUsernameListResponse>(`/api/collectible-usernames?${params.toString()}`),
   collectibleUsername: (id: string) =>
     request<CollectibleUsernameDetail>(`/api/collectible-usernames/${encodeURIComponent(id)}`),
+  collectiblePhones: (params: URLSearchParams) =>
+    request<CollectiblePhoneListResponse>(`/api/collectible-phones?${params.toString()}`),
+  collectiblePhone: (id: string) =>
+    request<CollectiblePhoneDetail>(`/api/collectible-phones/${encodeURIComponent(id)}`),
+  nameAuctions: (params?: URLSearchParams) => {
+    const query = params && params.toString() ? `?${params.toString()}` : "";
+    return request<NameAuctionListResponse>(`/api/name-auctions${query}`);
+  },
+  nameAuctionBids: (id: number) =>
+    request<NameAuctionBidListResponse>(`/api/name-auctions/${id}/bids`),
+  openNameAuction: (payload: Record<string, unknown>) =>
+    request<{ auction: NameAuctionRow }>("/api/name-auctions/open", { method: "POST", body: JSON.stringify(payload) }),
+  bidNameAuction: (payload: Record<string, unknown>) =>
+    request<{ auction: NameAuctionRow }>("/api/name-auctions/bid", { method: "POST", body: JSON.stringify(payload) }),
+  settleNameAuction: (payload: Record<string, unknown>) =>
+    request<{ auction: NameAuctionRow }>("/api/name-auctions/settle", { method: "POST", body: JSON.stringify(payload) }),
+  nftGifts: (params: URLSearchParams) =>
+    request<UniqueStarGiftListResponse>(`/api/nft-gifts?${params.toString()}`),
+  accountRatings: (params: URLSearchParams) =>
+    request<AccountRatingListResponse>(`/api/account-ratings?${params.toString()}`),
+  accountRating: (userID: string) =>
+    request<AccountRatingDetail>(`/api/account-ratings/${encodeURIComponent(userID)}`),
+  starsTop: (params: URLSearchParams) => request<StarsTopListResponse>(`/api/stars/top?${params.toString()}`),
+  // The account id is an int64 decimal string end to end, so it is never parsed
+  // into a number on the way to the URL.
+  starsLedger: (userID: string, params: URLSearchParams) =>
+    request<StarsLedgerResponse>(`/api/stars/ledger/${encodeURIComponent(userID)}?${params.toString()}`),
   dashboard: () => request<DashboardResponse>("/api/dashboard"),
-  dashboardActivity: () => request<DashboardActivity>("/api/dashboard/activity"),
-  auditLogs: (params: URLSearchParams) => request<AuditLogListResponse>(`/api/audit-logs?${params.toString()}`),
-  premiumPlans: () => request<PremiumPlanListResponse>("/api/premium/plans"),
-  premiumPayment: (id: string) => request<PremiumPaymentIntent>(`/api/premium/payments/${encodeURIComponent(id)}`),
   donationWalletStatus: () => request<DonationWalletStatus>("/api/donations/wallet"),
   donationChains: () => request<DonationChainsResponse>("/api/donations/chains"),
   donationDeposits: (params: URLSearchParams) => request<DonationDepositListResponse>(`/api/donations/deposits?${params.toString()}`),
-  donationSettings: () => request<DonationSettings>("/api/donations/settings"),
-  donationPricePreview: (sourceID: string) =>
-    request<DonationPricePreview>(`/api/donations/price-preview?source_id=${encodeURIComponent(sourceID)}`),
-  donationChainBalance: (chainKey: string) => request<DonationChainBalance>(`/api/donations/chains/${encodeURIComponent(chainKey)}/balance`),
-  accountRatings: (params: URLSearchParams) => request<AccountRatingListResponse>(`/api/account-ratings?${params.toString()}`),
-  accountRating: (userID: string) => request<AccountRatingDetail>(`/api/account-ratings/${encodeURIComponent(userID)}`),
+  itemPrices: () => request<ItemPricesResponse>("/api/item-prices"),
+  paymentProviders: () => request<PaymentProvidersResponse>("/api/payments/providers"),
+  paymentIntents: () => request<PaymentIntentsResponse>("/api/payments/intents"),
+  paymentReconcile: () => request<PaymentReconcileResponse>("/api/payments/reconcile", { method: "POST", body: "{}" }),
+  paymentIntentRetry: (token: string) =>
+    request<{ reset: boolean }>(`/api/payments/intents/${encodeURIComponent(token)}/retry`, { method: "POST", body: "{}" }),
   storageStats: () => request<StorageStatsResponse>("/api/storage/stats"),
-  storageAccounts: (params: URLSearchParams) =>
-    request<AccountStorageListResponse>(`/api/storage/accounts?${params.toString()}`),
+  storageObjects: (params: URLSearchParams) =>
+    request<StorageObjectsResponse>(`/api/storage/objects?${params.toString()}`),
+  storageOrphans: () => request<StorageOrphanReport>("/api/storage/orphans"),
+  purgeStorageOrphans: (payload: Record<string, unknown>) =>
+    request<CommandResult>("/api/actions/purge-storage-orphans", { method: "POST", body: JSON.stringify(payload) }),
+  stats: (days?: number) => {
+    const params = days && days > 0 ? `?days=${days}` : "";
+    return request<StatsResponse>(`/api/stats${params}`);
+  },
+  giftAttributes: (id: string) =>
+    request<GiftAttributesResponse>(`/api/gifts/${encodeURIComponent(id)}/attributes`),
   verificationApplications: (params: URLSearchParams) =>
     request<VerificationApplicationListResponse>(`/api/verification/applications?${params.toString()}`),
   // The application id is an int64 decimal string end to end, so it is never
@@ -244,6 +278,25 @@ export const api = {
   emoji: (params: URLSearchParams) => request<EmojiListResponse>(`/api/emoji?${params.toString()}`),
   emojiAnimation: (documentID: string) => request<Record<string, unknown>>(`/api/emoji/${encodeURIComponent(documentID)}/animation`),
   messages: (params: URLSearchParams) => request<MessageListResponse>(`/api/messages?${params.toString()}`),
+  // The dialog cursor is present when before_peer_id is: a dialog without a
+  // top message has top_message_date 0, so before_date may legitimately be 0.
+  liveChats: (userID: number, beforeDate?: number, beforePeerID?: number) => {
+    const params = new URLSearchParams({ user_id: String(userID) });
+    if (beforePeerID !== undefined && beforePeerID > 0) {
+      params.set("before_date", String(beforeDate ?? 0));
+      params.set("before_peer_id", String(beforePeerID));
+    }
+    return request<LiveChatListResponse>(`/api/live/chats?${params.toString()}`);
+  },
+  livePeers: (users: number[], channels: number[]) => {
+    const params = new URLSearchParams();
+    if (users.length) params.set("users", users.join(","));
+    if (channels.length) params.set("channels", channels.join(","));
+    return request<LivePeerNames>(`/api/live/peers?${params.toString()}`);
+  },
+  mediaURL: (key: string) => withBase(`/api/live/media?key=${encodeURIComponent(key)}`),
+  // Preview route scoped to storage.read, for the storage page's object list.
+  storageMediaURL: (key: string) => withBase(`/api/storage/media?key=${encodeURIComponent(key)}`),
   message: (ownerUserID: number, msgID: number) => {
     const params = new URLSearchParams({ owner_user_id: String(ownerUserID), msg_id: String(msgID) });
     return request<MessageDetail>(`/api/messages/detail?${params.toString()}`);
@@ -274,41 +327,70 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload)
     }),
-	stickerSets: (kind: string) => request<StickerSetListResponse>(`/api/stickers?kind=${encodeURIComponent(kind)}`),
-	stickerSetDocuments: (setID: string) => request<{ document_ids: string[] }>(`/api/stickers/${encodeURIComponent(setID)}/documents`),
-	stickerDocumentAnimationURL: (documentID: string) => `/api/stickers/documents/${encodeURIComponent(documentID)}/animation`,
-	gifCatalogDocumentPreviewURL: (documentID: string) => `/api/gif-catalog/documents/${encodeURIComponent(documentID)}/preview`,
-	createStickerSet: (form: FormData) => request<CommandResult>("/api/actions/create-sticker-set", { method: "POST", body: form }),
-	setAccountAvatar: (form: FormData) => request<CommandResult>("/api/actions/set-account-avatar", { method: "POST", body: form }),
-	setAccountAvatarVideo: (form: FormData) => request<CommandResult>("/api/actions/set-account-avatar-video", { method: "POST", body: form }),
-	setChannelAvatar: (form: FormData) => request<CommandResult>("/api/actions/set-channel-avatar", { method: "POST", body: form }),
-	addStickerToSet: (form: FormData) => request<CommandResult>("/api/actions/add-sticker-to-set", { method: "POST", body: form }),
+	gifts: (includeDisabled = false) => request<StarGiftListResponse>(includeDisabled ? "/api/gifts?include_disabled=true" : "/api/gifts"),
+	auctions: () => request<StarGiftAuctionListResponse>("/api/auctions"),
+	officialGifts: () => request<OfficialStarGiftListResponse>("/api/official-gifts"),
+	officialGiftAnimation: (id: string) => request<Record<string, unknown>>(`/api/official-gifts/${encodeURIComponent(id)}/animation`),
+	giftAnimation: (id: string) => request<Record<string, unknown>>(`/api/gifts/${encodeURIComponent(id)}/animation`),
+	giftCollectibles: (id: string) => request<StarGiftCollectiblePreview>(`/api/gifts/${encodeURIComponent(id)}/collectibles`),
+	giftCollectibleAnimation: (giftID: string, kind: "model" | "pattern", attributeID: string) => request<Record<string, unknown>>(`/api/gifts/${encodeURIComponent(giftID)}/collectibles/${kind}/${encodeURIComponent(attributeID)}/animation`),
+	importGift: (form: FormData) => request<CommandResult>("/api/actions/import-gift", { method: "POST", body: form }),
+	importGiftPack: (form: FormData) => request<CommandResult>("/api/actions/import-gift-pack", { method: "POST", body: form }),
+	importOfficialGift: (payload: Record<string, unknown>) => request<CommandResult>("/api/actions/import-official-gift", { method: "POST", body: JSON.stringify(payload) }),
+	publishGiftCollectibles: (giftID: string, form: FormData) => request<CommandResult>(`/api/actions/publish-gift-collectibles?gift_id=${encodeURIComponent(giftID)}`, { method: "POST", body: form }),
+	setNftGiftWallet: (payload: NftGiftWalletPayload) =>
+		request<CommandResult>("/api/actions/set-nft-gift-wallet", { method: "POST", body: JSON.stringify(payload) }),
 	gifCatalog: () => request<GifCatalogListResponse>("/api/gif-catalog"),
+	stickerSets: (kind: "stickers" | "emoji") => request<StickerSetListResponse>(`/api/stickers?kind=${encodeURIComponent(kind)}`),
+	stickerSetDocuments: (setID: string) => request<{ document_ids: string[] }>(`/api/stickers/${encodeURIComponent(setID)}/documents`),
+	stickerDocumentAnimationURL: (documentID: string) => withBase(`/api/stickers/documents/${encodeURIComponent(documentID)}/animation`),
+	gifCatalogDocumentPreviewURL: (documentID: string) => withBase(`/api/gif-catalog/documents/${encodeURIComponent(documentID)}/preview`),
+	createStickerSet: (form: FormData) => request<CommandResult>("/api/actions/create-sticker-set", { method: "POST", body: form }),
+	addStickerToSet: (form: FormData) => request<CommandResult>("/api/actions/add-sticker-to-set", { method: "POST", body: form }),
 	createGifCatalogEntry: (form: FormData) => request<CommandResult>("/api/actions/create-gif-catalog-entry", { method: "POST", body: form }),
-	starGiftCatalog: () => request<StarGiftCatalogListResponse>("/api/star-gift-catalog"),
-	starGiftCatalogAnimationURL: (giftID: string) => `/api/star-gift-catalog/${encodeURIComponent(giftID)}/animation`,
-	giftAnimation: (giftID: string) => request<Record<string, unknown>>(`/api/star-gift-catalog/${encodeURIComponent(giftID)}/animation`),
-	createStarGiftCatalogEntry: (form: FormData) => request<CommandResult>("/api/actions/create-star-gift-catalog-entry", { method: "POST", body: form }),
-	giftCollectibles: (giftID: string) => request<StarGiftCollectiblePreview>(`/api/star-gift-catalog/${encodeURIComponent(giftID)}/collectibles`),
-	giftCollectibleAnimation: (giftID: string, kind: "model" | "pattern", attributeID: string) =>
-		request<Record<string, unknown>>(`/api/star-gift-catalog/${encodeURIComponent(giftID)}/collectibles/${kind}/${encodeURIComponent(attributeID)}/animation`),
-	publishGiftCollectibles: (form: FormData) => request<CommandResult>("/api/actions/publish-star-gift-collectibles", { method: "POST", body: form }),
-	giftPacks: () => request<{ packs: GiftPack[] }>("/api/gift-packs"),
-	giftPackAnimation: (packID: string, slug: string) =>
-		request<Record<string, unknown>>(`/api/gift-packs/${encodeURIComponent(packID)}/animations/${encodeURIComponent(slug)}`),
-	uploadGiftPack: (form: FormData) => request<CommandResult>("/api/actions/upload-gift-pack", { method: "POST", body: form }),
+	setAccountAvatar: (form: FormData) => request<CommandResult>("/api/actions/set-account-avatar", { method: "POST", body: form }),
+	setChannelAvatar: (form: FormData) => request<CommandResult>("/api/actions/set-channel-avatar", { method: "POST", body: form }),
+  adminUsers: () => request<AdminConsoleUserList>("/api/admin-users"),
+  auditLogs: (params: URLSearchParams) => request<AuditLogListResponse>(`/api/audit-logs?${params.toString()}`),
+  // Server Settings -- identity and login-notification template overrides are
+  // saved through the generic action() below; the read side and status probes
+  // have their own GETs, and the icon upload is multipart (a base64 body would
+  // inflate a file ~33% and decodeAction's 1MiB cap would reject it before the
+  // handler ever saw it -- see serversettings.go).
   serverIdentity: () => request<ServerIdentity>("/api/server/identity"),
-  // share_url is the https page carrying the same link; absent when no public URL is set.
-  addServerLink: () => request<{ link: string; share_url?: string }>("/api/server/add-server-link"),
-  uploadServerIcon: (form: FormData) => request<CommandResult>("/api/actions/upload-server-icon", { method: "POST", body: form }),
-  serverIconURL: () => `/api/server/icon?t=${Date.now()}`,
   serverEnv: () => request<EnvGroup[]>("/api/server/env"),
   serverStatus: () => request<ServerStatus>("/api/server/status"),
-  serverStartupLog: () => request<ServerStartupLog>("/api/server/startup-log"),
-  serverStorage: () => request<StorageSettings>("/api/server/storage"),
-  checkServerUpdates: () => request<{ commits_behind: number }>("/api/server/check-updates"),
-  action: (path: string, payload: Record<string, unknown>) => request<CommandResult>(path, {
+  // Configuration Center. Writes go through the generic action() below so they
+  // use the same reason + dry_run + confirm flow as every other audited command.
+  serverConfig: () => request<ConfigResponse>("/api/server/config"),
+  serverConfigExport: () => request<ConfigExport>("/api/server/config/export"),
+  serverConfigHistory: (params: URLSearchParams) =>
+    request<ConfigHistoryResponse>(`/api/server/config/history?${params.toString()}`),
+  patchServerConfig: (payload: { expected_version: number; changes: Record<string, string | null> }) =>
+    request<{ dry_run: boolean; affected: unknown[]; restart_required: boolean }>("/api/server/config", {
+      method: "PATCH",
+      body: JSON.stringify(payload)
+    }),
+  serverFeatures: () => request<ConfigFeaturesResponse>("/api/server/features"),
+  serverFeature: (id: string) => request<ConfigFeatureDetail>(`/api/server/features/${encodeURIComponent(id)}`),
+  serverSecrets: () => request<ConfigSecretsResponse>("/api/server/secrets"),
+  testFeature: (feature: string) =>
+    request<{ feature: string; status: string; detail: string }>("/api/actions/test-feature", {
+      method: "POST",
+      body: JSON.stringify({ feature })
+    }),
+  serverIconURL: (bust = 0) => withBase(`/api/server/icon?_=${bust}`),
+  // The login screen renders before a session exists, so it cannot read the
+  // server.manage-gated icon route. This one is public and serves the same
+  // bytes; the page falls back to /logo.png on a 404 (no icon configured).
+  publicServerIconURL: (bust = 0) => withBase(`/api/public/icon?_=${bust}`),
+  uploadServerIcon: (form: FormData) => request<CommandResult>("/api/actions/upload-server-icon", { method: "POST", body: form }),
+  // action posts an audited command. A FormData body is sent as multipart -- the
+// browser sets the boundary and request() leaves Content-Type alone for it --
+// which is how the archive and directory uploads post a file alongside the
+// reason and command id.
+action: (path: string, payload: Record<string, unknown> | FormData) => request<CommandResult>(path, {
     method: "POST",
-    body: JSON.stringify(payload)
+    body: payload instanceof FormData ? payload : JSON.stringify(payload)
   })
 };

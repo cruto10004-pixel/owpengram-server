@@ -1,4 +1,5 @@
 import type { AccountRow, ChannelRow } from "../types";
+import type { TFunction } from "../i18n";
 
 export function displayPhone(value: string): string {
   const phone = value.trim();
@@ -16,11 +17,17 @@ export function displayName(row: Pick<AccountRow, "FirstName" | "LastName">): st
   return `${row.FirstName || ""} ${row.LastName || ""}`.trim() || "-";
 }
 
-export function channelKind(ch: ChannelRow): string {
-  if (ch.Broadcast && !ch.Megagroup) return "Channel";
-  if (ch.Megagroup && ch.Forum) return "Supergroup / Forum";
-  if (ch.Megagroup) return "Supergroup";
-  return "Channel / Group";
+export function channelKind(ch: ChannelRow, t?: TFunction): string {
+  const translate = t ?? ((key: string) => ({
+    "channel.kind.broadcast": "Channel",
+    "channel.kind.forum": "Supergroup / Forum",
+    "channel.kind.megagroup": "Supergroup",
+    "channel.kind.generic": "Channel / Group"
+  })[key] ?? key);
+  if (ch.Broadcast && !ch.Megagroup) return translate("channel.kind.broadcast");
+  if (ch.Megagroup && ch.Forum) return translate("channel.kind.forum");
+  if (ch.Megagroup) return translate("channel.kind.megagroup");
+  return translate("channel.kind.generic");
 }
 
 export function formatDate(value: string): string {
@@ -28,27 +35,6 @@ export function formatDate(value: string): string {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "";
   return date.toLocaleString();
-}
-
-// formatRelative says how long ago something was ("5 min ago", "yesterday"),
-// falling back to the date once it is more than a week old. The exact time
-// belongs in a tooltip (formatDate) next to it.
-export function formatRelative(value: string): string {
-  if (!value || value.startsWith("0001-")) return "";
-  const date = new Date(value);
-  const ms = date.getTime();
-  if (Number.isNaN(ms)) return "";
-  const seconds = Math.round((Date.now() - ms) / 1000);
-  if (seconds < 0) return date.toLocaleDateString();
-  if (seconds < 60) return "just now";
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes} min ago`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours} h ago`;
-  const days = Math.floor(hours / 24);
-  if (days === 1) return "yesterday";
-  if (days < 7) return `${days} days ago`;
-  return date.toLocaleDateString(undefined, { day: "numeric", month: "short", year: date.getFullYear() === new Date().getFullYear() ? undefined : "numeric" });
 }
 
 export function formatUnix(value: number): string {
@@ -94,6 +80,27 @@ export function formatQuantity(value: string): string {
   if (!raw) return "0";
   const parsed = Number(raw);
   return Number.isFinite(parsed) ? parsed.toLocaleString() : raw;
+}
+
+export function formatBytes(value: string): string {
+  const raw = (value ?? "").trim();
+  if (!/^\d+$/.test(raw)) return "0 B";
+  let bytes: bigint;
+  try {
+    bytes = BigInt(raw);
+  } catch {
+    return `${raw} B`;
+  }
+  const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+  let divisor = 1n;
+  let unit = 0;
+  while (bytes >= divisor * 1024n && unit < units.length - 1) {
+    divisor *= 1024n;
+    unit++;
+  }
+  if (unit === 0) return `${bytes.toString()} B`;
+  const tenths = (bytes * 10n) / divisor;
+  return `${(tenths / 10n).toString()}.${(tenths % 10n).toString()} ${units[unit]}`;
 }
 
 // Currency scaling for fragment.collectibleInfo.
@@ -175,26 +182,6 @@ export function toSmallestUnits(value: string, currency: string): string | null 
   return digits === "" ? "0" : digits;
 }
 
-// formatBytes renders a byte count (as the JSON-string int64 the API sends)
-// in the largest unit that keeps it readable. Parses the decimal string
-// directly rather than through toNumeric first so precision past
-// Number.MAX_SAFE_INTEGER isn't silently lost before the division.
-export function formatBytes(value: string): string {
-  const raw = (value ?? "").trim();
-  if (!raw || !/^\d+$/.test(raw)) return "0 B";
-  const bytes = Number(raw);
-  if (!Number.isFinite(bytes)) return `${raw} B`;
-  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
-  let size = bytes;
-  let unit = 0;
-  while (size >= 1024 && unit < units.length - 1) {
-    size /= 1024;
-    unit++;
-  }
-  const precision = unit === 0 ? 0 : 1;
-  return `${size.toFixed(precision)} ${units[unit]}`;
-}
-
 export function formatSigned(value: string): string {
   const raw = (value ?? "").trim();
   if (!raw) return "0";
@@ -218,6 +205,15 @@ export function parseIDs(value: string, invalidMessage = "msg ids invalid"): num
 // toUnixSeconds reads a datetime-local input. Such an input carries no zone, so
 // the value parses as the operator's local time — which is the time they picked.
 // 0 means "empty or unparseable", which every caller treats as "not scheduled".
+// titleFromFilename derives a display title from an uploaded animation file. The
+// directory part and the trailing extension (".tgs", ".json", ".lottie") are
+// dropped, so "gifts/crown.tgs" just becomes "crown" for the gift name field.
+export function titleFromFilename(value: string): string {
+  const base = (value ?? "").split(/[\\/]/).pop() ?? "";
+  const dot = base.lastIndexOf(".");
+  return dot > 0 ? base.slice(0, dot) : base;
+}
+
 export function toUnixSeconds(value: string): number {
   if (!value.trim()) return 0;
   const ms = new Date(value).getTime();

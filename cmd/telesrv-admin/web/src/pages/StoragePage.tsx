@@ -1,79 +1,255 @@
-import { ArrowsRotateRight, Magnifier } from "@gravity-ui/icons";
-import { X } from "../components/icons";
+import { ExternalLink, Loader2, RefreshCw, Search, ShieldAlert } from "lucide-react";
 import { useEffect, useState } from "react";
-import { createPortal } from "react-dom";
 import { api, errorMessage } from "../api";
-import { cacheGet, cacheKeys, cacheSet } from "../lib/cache";
-import { ActionButton } from "../components/ActionButton";
-import { Avatar } from "../components/Avatar";
-import { DataTable, type Column, type SortState } from "../components/DataTable";
-import { StorageSettings, isStorageGroup } from "../components/StorageSettings";
-import { Alert, LoadingSurface, Metric, PageFrame } from "../components/ui";
-import { displayUsername, formatBytes, formatQuantity } from "../lib/format";
-import { useDebounced } from "../lib/useDebounced";
+import { Alert, EmptyRow, Metric, PageFrame, QueryPanel, SectionHead } from "../components/ui";
+import { useI18n } from "../i18n";
+import { formatBytes, formatDate, formatQuantity } from "../lib/format";
 import type { Navigate } from "../routing";
-import type { AccountStorageRow, EnvGroup, StorageStatsResponse } from "../types";
+import type { StorageObjectRow, StorageOrphanReport, StorageStatsResponse } from "../types";
 
-type StorageSortKey = "user_id" | "username" | "bytes" | "files";
+// The storage page is read-only by design. The totals come from StorageStats;
+// the object list below is a deduplicated, filterable inventory of the SAME
+// content-addressed objects, never a claim that an unreferenced-looking object
+// is safe to delete -- physical reclamation is a separate, gated operation.
+export function StoragePage({ navigate }: { navigate: Navigate }) {
+  const { t } = useI18n();
+  const [stats, setStats] = useState<StorageStatsResponse | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
 
-function StorageOverviewTab({ navigate }: { navigate: Navigate }) {
-  // Seeded from this session's last figures, so returning to Storage opens on
-  // numbers rather than on shimmering placeholders. loadStats still runs.
-  const [stats, setStats] = useState<StorageStatsResponse | null>(
-    () => cacheGet<StorageStatsResponse>(cacheKeys.storageStats) ?? null
+  async function refresh() {
+    setBusy(true);
+    setError("");
+    try {
+      setStats(await api.storageStats());
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    void refresh();
+  }, []);
+
+  const saved = stats
+    ? (BigInt(stats.LogicalBytes || "0") - BigInt(stats.PhysicalBytes || "0")).toString()
+    : "0";
+
+  return (
+    <PageFrame
+      title={t("storage.title")}
+      eyebrow={t("storage.eyebrow")}
+      actions={
+        <button className="btn icon-text" type="button" onClick={() => void refresh()} disabled={busy}>
+          <RefreshCw size={15} className={busy ? "spin" : ""} /> {t("common.refresh")}
+        </button>
+      }
+    >
+      {error && <Alert>{error}</Alert>}
+      <div className="metric-row">
+        <Metric label={t("storage.physical")} value={stats ? formatBytes(stats.PhysicalBytes) : "-"} />
+        <Metric label={t("storage.logical")} value={stats ? formatBytes(stats.LogicalBytes) : "-"} />
+        <Metric label={t("storage.dedupSaved")} value={formatBytes(saved)} tone={BigInt(saved) > 0n ? "good" : "neutral"} />
+        <Metric label={t("storage.objects")} value={stats ? formatQuantity(stats.ObjectCount) : "-"} />
+      </div>
+      <div className="metric-row">
+        <Metric label={t("storage.references")} value={stats ? formatQuantity(stats.ReferenceCount) : "-"} />
+        <Metric label={t("storage.documents")} value={stats ? formatQuantity(stats.DocumentCount) : "-"} />
+        <Metric label={t("storage.photos")} value={stats ? formatQuantity(stats.PhotoCount) : "-"} />
+      </div>
+      <Alert>{t("storage.retentionBlocked")}</Alert>
+      <div className="table-wrap">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>{t("storage.backend")}</th>
+              <th>{t("storage.physical")}</th>
+              <th>{t("storage.logical")}</th>
+              <th>{t("storage.objects")}</th>
+              <th>{t("storage.references")}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {(stats?.Backends ?? []).map((row) => (
+              <tr key={row.Backend}>
+                <td className="mono">{row.Backend}</td>
+                <td className="mono">{formatBytes(row.PhysicalBytes)}</td>
+                <td className="mono">{formatBytes(row.LogicalBytes)}</td>
+                <td className="mono">{formatQuantity(row.ObjectCount)}</td>
+                <td className="mono">{formatQuantity(row.ReferenceCount)}</td>
+              </tr>
+            ))}
+            {(stats?.Backends ?? []).length === 0 && <EmptyRow colSpan={5} />}
+          </tbody>
+        </table>
+      </div>
+
+      <ObjectBrowser />
+      <OrphanSection />
+    </PageFrame>
   );
-  // Tracked separately from `error`: loadStats deliberately swallows its
-  // failure so it can't block the account list, which would otherwise leave
-  // the metric skeletons shimmering forever on a stats-only outage.
-  const [statsFailed, setStatsFailed] = useState(false);
-  const [rows, setRows] = useState<AccountStorageRow[]>(
-    () => cacheGet<AccountStorageRow[]>(cacheKeys.storageAccounts) ?? []
+}
+
+// OrphanSection reports and reclaims on-disk objects that no file_blobs row
+// references. The report is read-only; the purge re-checks every object against
+// the reference set on the server immediately before deleting, is audited, and
+// defaults to a dry run. It never promises to reclaim all reclaimable space --
+// only objects with zero references at the moment they are examined.
+function OrphanSection() {
+  const { t } = useI18n();
+  const [report, setReport] = useState<StorageOrphanReport | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [reason, setReason] = useState("");
+  const [confirm, setConfirm] = useState(false);
+  const [result, setResult] = useState("");
+
+  async function load() {
+    setBusy(true);
+    setError("");
+    try {
+      setReport(await api.storageOrphans());
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    void load();
+  }, []);
+
+  async function purge(dryRun: boolean) {
+    if (!report) return;
+    const objectKeys = (report.Orphans ?? []).map((orphan) => orphan.ObjectKey);
+    if (objectKeys.length === 0) return;
+    setBusy(true);
+    setError("");
+    setResult("");
+    try {
+      const res = await api.purgeStorageOrphans({
+        command_id: "",
+        reason: reason.trim(),
+        confirm: !dryRun,
+        object_keys: objectKeys,
+        batch_size: 200,
+      });
+      setResult(res.message);
+      if (!dryRun) {
+        setConfirm(false);
+        await load();
+      }
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const supported = report?.Supported ?? false;
+  const orphans = report?.Orphans ?? [];
+  const canPurge = supported && orphans.length > 0 && reason.trim().length > 0;
+
+  return (
+    <section className="section-block">
+      <SectionHead
+        title={t("storage.orphansTitle")}
+        text={t("storage.orphansIntro")}
+        action={
+          <button className="btn icon-text" type="button" onClick={() => void load()} disabled={busy}>
+            <RefreshCw size={15} className={busy ? "spin" : ""} /> {t("common.refresh")}
+          </button>
+        }
+      />
+      {error && <Alert>{error}</Alert>}
+      {supported ? (
+        <>
+          <div className="metric-row">
+            <Metric label={t("storage.onDiskObjects")} value={report ? formatQuantity(String(report.OnDiskCount)) : "-"} />
+            <Metric label={t("storage.referencedObjects")} value={report ? formatQuantity(String(report.ReferencedCount)) : "-"} />
+            <Metric label={t("storage.orphanCount")} value={report ? formatQuantity(String(report.OrphanCount)) : "-"} tone={(report?.OrphanCount ?? 0) > 0 ? "warn" : "neutral"} />
+            <Metric label={t("storage.orphanBytes")} value={report ? formatBytes(String(report.OrphanBytes)) : "-"} />
+          </div>
+          <Alert>
+            <ShieldAlert size={14} /> {t("storage.orphansWarning")}
+          </Alert>
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>{t("storage.orphanKey")}</th>
+                  <th>{t("storage.orphanSize")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {orphans.map((orphan) => (
+                  <tr key={orphan.ObjectKey}>
+                    <td className="mono truncate" title={orphan.ObjectKey}>{orphan.ObjectKey}</td>
+                    <td className="mono">{formatBytes(String(orphan.SizeBytes))}</td>
+                  </tr>
+                ))}
+                {orphans.length === 0 && !busy && <EmptyRow colSpan={2} />}
+              </tbody>
+            </table>
+          </div>
+          {report?.Truncated && <p className="about-text">{t("storage.orphansTruncated")}</p>}
+          <div className="toolbar">
+            <label className="form-field">
+              <span>{t("storage.purgeReason")}</span>
+              <input type="text" value={reason} spellCheck={false} onChange={(event) => setReason(event.target.value)} placeholder={t("storage.purgeReasonPlaceholder")} />
+            </label>
+            <label className="checkbox-field">
+              <input type="checkbox" checked={confirm} onChange={(event) => setConfirm(event.target.checked)} />
+              <span>{t("storage.purgeConfirm")}</span>
+            </label>
+            <button className="btn icon-text" type="button" onClick={() => void purge(true)} disabled={busy || !canPurge}>
+              <Search size={15} /> {t("storage.purgeDryRun")}
+            </button>
+            <button className="btn danger icon-text" type="button" onClick={() => void purge(false)} disabled={busy || !canPurge || !confirm}>
+              <ShieldAlert size={15} /> {t("storage.purgeRun")}
+            </button>
+          </div>
+          {result && <p className="about-text">{result}</p>}
+        </>
+      ) : (
+        <Alert>{t("storage.orphansUnsupported")}</Alert>
+      )}
+    </section>
   );
+}
+
+// ObjectBrowser is the read-only file list: one row per content-addressed
+// object, filterable and sortable, paged by offset. The preview column reuses
+// the live-media endpoint through a representative location key, so the panel
+// never trusts the stored MIME -- the server sniffs the bytes.
+function ObjectBrowser() {
+  const { t } = useI18n();
+  const [rows, setRows] = useState<StorageObjectRow[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [offset, setOffset] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [q, setQ] = useState("");
-  const query = useDebounced(q.trim());
-  // The server sorts this list (it is paged), so the table only reports clicks.
-  const [sort, setSort] = useState<SortState>({ key: "bytes", dir: "desc" });
+  const [backend, setBackend] = useState("");
+  const [mime, setMime] = useState("");
+  const [query, setQuery] = useState("");
+  const [sort, setSort] = useState("size");
+  const [order, setOrder] = useState("desc");
 
-  async function loadStats() {
-    try {
-      const next = await api.storageStats();
-      cacheSet(cacheKeys.storageStats, next);
-      setStats(next);
-      setStatsFailed(false);
-    } catch {
-      // Stats are a header nicety; a failure here shouldn't block the list.
-      setStatsFailed(true);
-    }
-  }
-
-  async function loadAccounts(next = false) {
+  async function load(next = false) {
     setBusy(true);
     setError("");
     const at = next ? offset : 0;
-    const params = new URLSearchParams({
-      limit: "50",
-      offset: String(at),
-      sort: sort.key,
-      order: sort.dir
-    });
-    if (query) params.set("q", query);
+    const params = new URLSearchParams({ limit: "50", offset: String(at), sort, order });
+    if (backend.trim()) params.set("backend", backend.trim());
+    if (mime.trim()) params.set("mime", mime.trim());
+    if (query.trim()) params.set("query", query.trim());
     try {
-      const result = await api.storageAccounts(params);
+      const result = await api.storageObjects(params);
       const page = result.rows ?? [];
-      setRows((current) => {
-        const merged = next ? [...current, ...page] : page;
-        // Only the first page is worth keeping: it is what the screen opens on,
-        // and caching an appended list would restore a scroll position nobody
-        // asked for.
-        if (!next && !query) {
-          cacheSet(cacheKeys.storageAccounts, merged);
-        }
-        return merged;
-      });
+      setRows((current) => (next ? [...current, ...page] : page));
       setOffset(result.next_offset);
       setHasMore(Boolean(result.has_more));
     } catch (err) {
@@ -83,302 +259,102 @@ function StorageOverviewTab({ navigate }: { navigate: Navigate }) {
     }
   }
 
-  function refresh() {
-    void loadStats();
-    void loadAccounts(false);
-  }
-
   useEffect(() => {
-    void loadStats();
+    void load(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  useEffect(() => {
-    void loadAccounts(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sort, query]);
-
-  // Physical is what actually consumes disk/S3 (deduplicated); logical is the
-  // sum of what the per-account table below adds up to. They legitimately
-  // differ when the same content is shared by more than one document/photo.
-  const dedupBytes = stats ? Math.max(0, Number(stats.LogicalBytes) - Number(stats.PhysicalBytes)) : 0;
-  const statsLoading = !stats && !statsFailed;
-  // Bars are relative to the largest account loaded, so the heaviest users
-  // stand out at a glance without reading every number.
-  const maxBytes = rows.reduce((max, row) => Math.max(max, Number(row.Bytes) || 0), 0);
-
-  const columns: Column<AccountStorageRow>[] = [
-    {
-      key: "username",
-      label: "Account",
-      sortValue: () => 0,
-      render: (row) => (
-        <span className="cell-identity">
-          <Avatar id={Number(row.UserID)} firstName={row.FirstName} username={row.Username} size={28} />
-          <span>
-            <span>{row.FirstName || displayUsername(row.Username) || "—"}</span>
-            {row.Username && row.FirstName && <span className="cell-sub"> {displayUsername(row.Username)}</span>}
-          </span>
-        </span>
-      )
-    },
-    { key: "user_id", label: "ID", className: "mono muted-cell", sortValue: () => 0, render: (row) => row.UserID },
-    {
-      key: "bytes",
-      label: "Storage used",
-      firstDir: "desc",
-      sortValue: () => 0,
-      render: (row) => (
-        <>
-          <span className="mono">{formatBytes(row.Bytes)}</span>
-          <span className="cell-bar" aria-hidden="true">
-            <i style={{ width: `${maxBytes > 0 ? Math.max(2, Math.round((Number(row.Bytes) / maxBytes) * 100)) : 0}%` }} />
-          </span>
-        </>
-      )
-    },
-    { key: "files", label: "Files", align: "right", firstDir: "desc", sortValue: () => 0, render: (row) => formatQuantity(row.FileCount) }
-  ];
+  // reset pagination whenever the filter or sort changes
+  function apply() {
+    void load(false);
+  }
 
   return (
-    <>
-      {error && <Alert>{error}</Alert>}
-      <div className="metric-row">
-        <Metric label={"On disk"} value={stats ? formatBytes(stats.PhysicalBytes) : "-"} loading={statsLoading} />
-        <Metric
-          label={"Saved by dedup"}
-          // Derived from stats, so before they land this is a placeholder 0 --
-          // it has to shimmer like the rest rather than assert "0 B", which
-          // reads as a real measurement of nothing saved.
-          value={formatBytes(String(dedupBytes))}
-          loading={statsLoading}
-          tone={dedupBytes > 0 ? "good" : "neutral"}
-        />
-        <Metric label={"Photos"} value={stats ? formatQuantity(stats.PhotoCount) : "-"} loading={statsLoading} />
-        <Metric label={"Documents"} value={stats ? formatQuantity(stats.DocumentCount) : "-"} loading={statsLoading} />
-        <Metric label={"System content"} value={stats ? formatBytes(stats.SystemBytes) : "-"} loading={statsLoading} />
-        <Metric label={"Backend"} value={stats?.BackendKind ?? "-"} loading={statsLoading} />
-      </div>
-
-      <div className="list-controls">
-        <label className="searchbox">
-          <Magnifier />
-          <input
-            value={q}
-            onChange={(event) => setQ(event.target.value)}
-            placeholder={"Search by name, username or ID"}
-            aria-label={"Search accounts"}
-          />
-        </label>
-        <span className="list-controls-spacer" />
-        <button className="icon-btn" type="button" onClick={refresh} disabled={busy} aria-label={"Refresh"} title={"Refresh"}>
-          <ArrowsRotateRight className={busy ? "spin" : undefined} />
-        </button>
-      </div>
-
-      <DataTable
-        columns={columns}
-        rows={rows}
-        rowKey={(row) => row.UserID}
-        onRowClick={(row) => navigate(`/accounts/${row.UserID}`)}
-        sort={sort}
-        onSort={setSort}
-        loading={busy && rows.length === 0}
-        empty={query ? "No accounts match." : "No account has stored any media yet."}
-      />
-      <div className="table-footer">
-        <span>
-          {rows.length > 0 && (stats ? `${rows.length} of ${formatQuantity(stats.AccountCount)} accounts with media` : `${rows.length} accounts`)}
-        </span>
-        {hasMore && (
-          <button className="btn" type="button" onClick={() => void loadAccounts(true)} disabled={busy}>
-            {"Load more"}
-          </button>
-        )}
-      </div>
-    </>
-  );
-}
-
-export function StoragePage({ navigate }: { navigate: Navigate }) {
-  const [tab, setTab] = useState<"overview" | "limits">("overview");
-  return (
-    <PageFrame title={"Storage"}>
-      <div className="tab-bar" role="tablist" aria-label={"Storage sections"}>
-        <button className={`tab-btn ${tab === "overview" ? "active" : ""}`} type="button" role="tab" aria-selected={tab === "overview"} onClick={() => setTab("overview")}>
-          {"Usage"}
-        </button>
-        <button className={`tab-btn ${tab === "limits" ? "active" : ""}`} type="button" role="tab" aria-selected={tab === "limits"} onClick={() => setTab("limits")}>
-          {"Limits and retention"}
-        </button>
-      </div>
-      {tab === "overview" ? <StorageOverviewTab navigate={navigate} /> : <LimitsRetentionSection />}
-    </PageFrame>
-  );
-}
-
-// --- Limits & Retention --------------------------------------------------
-//
-// The tab draws the "Storage & Media" .env group with StorageSettings, the
-// same panel as Settings > Storage & Media. The pieces below are shared with
-// it: the per-type retention keys, the protocol's file-size ceiling, duration
-// parsing and the manual purge dialog.
-
-function LimitsRetentionSection() {
-  const [group, setGroup] = useState<EnvGroup | null>(null);
-  const [error, setError] = useState("");
-
-  async function load() {
-    setError("");
-    try {
-      const groups = await api.serverEnv();
-      setGroup(groups.find(isStorageGroup) ?? null);
-    } catch (err) {
-      setError(errorMessage(err));
-    }
-  }
-
-  useEffect(() => { void load(); }, []);
-
-  if (error) return <Alert>{error}</Alert>;
-  if (!group) return <LoadingSurface label={"Loading storage settings..."} />;
-  return <StorageSettings group={group} onSaved={() => void load()} />;
-}
-
-// Per-category retention age overrides -- each optional, empty/0 means
-// "inherit the shared Retention age" above. Order matches the admin UI list.
-export const CATEGORY_AGE_FIELDS: { key: string; envKey: string; label: string }[] = [
-  { key: "photo", envKey: "TELESRV_STORAGE_RETENTION_MAX_AGE_PHOTO", label: "Photo" },
-  { key: "video", envKey: "TELESRV_STORAGE_RETENTION_MAX_AGE_VIDEO", label: "Video" },
-  { key: "round_video", envKey: "TELESRV_STORAGE_RETENTION_MAX_AGE_ROUND_VIDEO", label: "Round video (video message)" },
-  { key: "gif", envKey: "TELESRV_STORAGE_RETENTION_MAX_AGE_GIF", label: "GIF" },
-  { key: "music", envKey: "TELESRV_STORAGE_RETENTION_MAX_AGE_MUSIC", label: "Music" },
-  { key: "voice", envKey: "TELESRV_STORAGE_RETENTION_MAX_AGE_VOICE", label: "Voice message" },
-  { key: "file", envKey: "TELESRV_STORAGE_RETENTION_MAX_AGE_FILE", label: "File" },
-  { key: "avatar", envKey: "TELESRV_STORAGE_RETENTION_MAX_AGE_AVATAR", label: "Avatar" }
-];
-
-// DANGER_ZONE_CATEGORY_KEYS marks the two CATEGORY_AGE_FIELDS/manual-purge
-// categories that reach beyond ordinary per-user media: Avatar also covers
-// the built-in system bots' own profile photos, and GIF also covers the
-// server's bundled GIF catalog (@gif). ManualPurgeStorageModal splits these into their own boxed "Danger
-// zone" section instead of listing them alongside Photo/Video/Music/etc.
-export const DANGER_ZONE_CATEGORY_KEYS = new Set(["gif", "avatar"]);
-
-// Mirrors internal/app/files.MaxUploadPartBytes * MaxUploadParts -- the
-// protocol's own upload-part-count ceiling that TELESRV_STORAGE_MAX_UPLOAD_FILE_BYTES
-// can never legally exceed (internal/config validates this server-side too;
-// this is just an early, friendlier warning in the form).
-export const PROTOCOL_UPLOAD_CEILING_BYTES = 524288 * 8000;
-
-// parseDurationMinutes reads a Go-style duration string (e.g. "720h", "90m",
-// "1h30m") and returns the total as minutes. Unrecognized/empty input is 0.
-export function parseDurationMinutes(value: string): number {
-  let totalSeconds = 0;
-  const re = /(\d+(?:\.\d+)?)\s*(h|m|s)/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(value)) !== null) {
-    const amount = parseFloat(match[1]);
-    const unit = match[2];
-    totalSeconds += unit === "h" ? amount * 3600 : unit === "m" ? amount * 60 : amount;
-  }
-  return totalSeconds / 60;
-}
-
-// ManualPurgeStorageModal lets an operator delete media blob bytes right now
-// by hand-picked category (and, optionally, avatars) with an optional
-// "created before" age cutoff -- the manual counterpart of the automatic
-// hard-retention sweep above. Leaving the date empty purges everything
-// matching the selected categories regardless of age. Deletion semantics are
-// identical to "hard" retention mode: only the file bytes are removed, never
-// the document/photo row, so an affected message still renders its
-// placeholder (see internal/app/files.Service.ManualPurge's doc comment).
-// Hands the actual mutation off to ActionButton
-// (reason + dry-run + confirm) since -- unlike the settings above -- this is
-// an immediate, irreversible delete rather than a saved .env value.
-export function ManualPurgeStorageModal({ onClose }: { onClose: () => void }) {
-  const [selected, setSelected] = useState<Record<string, boolean>>({});
-  const [dateValue, setDateValue] = useState("");
-
-  const documentFields = CATEGORY_AGE_FIELDS.filter((f) => f.key !== "avatar");
-  const allSelected = CATEGORY_AGE_FIELDS.every((f) => selected[f.key]);
-
-  function toggle(key: string) {
-    setSelected((prev) => ({ ...prev, [key]: !prev[key] }));
-  }
-
-  function toggleAll() {
-    const next = !allSelected;
-    const nextSelected: Record<string, boolean> = {};
-    for (const field of CATEGORY_AGE_FIELDS) nextSelected[field.key] = next;
-    setSelected(nextSelected);
-  }
-
-  const chosenCategories = documentFields.filter((f) => selected[f.key]).map((f) => f.key);
-  const includeAvatars = Boolean(selected.avatar);
-  const canSubmit = chosenCategories.length > 0 || includeAvatars;
-
-  return createPortal(
-    <div className="modal-backdrop" role="presentation">
-      <section className="modal command-modal" role="dialog" aria-modal="true" aria-label={"Manually purge storage"}>
-        <div className="modal-head">
-          <div>
-            <div className="eyebrow">{"Limits & Retention"}</div>
-            <h2>{"Manually purge storage"}</h2>
-          </div>
-          <button className="icon-btn" type="button" onClick={onClose} aria-label={"Close"}><X size={15} /></button>
-        </div>
-        <div className="command-body">
-          <p className="env-field-desc">
-            {"Deletes the file bytes of every document/photo matching the categories below, right now -- independent of the retention mode/age configured above. The message/profile-photo itself is never deleted, only its file; a purged item starts showing as unavailable. Leave \"Created before\" empty to purge everything in the selected categories, regardless of age."}
-          </p>
-          <div className="attr-block">
-            <label className="checkline">
-              <input type="checkbox" checked={allSelected} onChange={toggleAll} />
-              {" "}{"Select all"}
-            </label>
-            {CATEGORY_AGE_FIELDS.filter((f) => !DANGER_ZONE_CATEGORY_KEYS.has(f.key)).map((field) => (
-              <label key={field.key} className="checkline">
-                <input type="checkbox" checked={Boolean(selected[field.key])} onChange={() => toggle(field.key)} />
-                {" "}{field.label}
-              </label>
-            ))}
-          </div>
-          <div className="danger-zone-box">
-            <div className="danger-zone-box-title">{"Danger zone"}</div>
-            <div className="danger-zone-box-body">
-              <p className="env-field-desc">
-                {"Avatar also purges system bot avatars (auto-restored on next restart). GIF also purges the bundled GIF catalog (@gif) -- permanently, unless its source file is still in TELESRV_GIF_SEED_DIR."}
-              </p>
-              {CATEGORY_AGE_FIELDS.filter((f) => DANGER_ZONE_CATEGORY_KEYS.has(f.key)).map((field) => (
-                <label key={field.key} className="checkline">
-                  <input type="checkbox" checked={Boolean(selected[field.key])} onChange={() => toggle(field.key)} />
-                  {" "}{field.label}
-                </label>
-              ))}
-            </div>
-          </div>
-          <label className="duration-field">
-            <span>{"Created before (optional)"}</span>
-            <input type="date" value={dateValue} onChange={(event) => setDateValue(event.target.value)} />
-            <span className="env-field-desc">{"Empty = no age limit, purge everything matching the selected categories."}</span>
+    <section className="section-block">
+      <QueryPanel>
+        <div className="toolbar filter-toolbar">
+          <label className="form-field">
+            <span>{t("storage.filterBackend")}</span>
+            <input type="text" value={backend} spellCheck={false} onChange={(event) => setBackend(event.target.value)} />
           </label>
+          <label className="form-field">
+            <span>{t("storage.filterMime")}</span>
+            <input type="text" value={mime} spellCheck={false} onChange={(event) => setMime(event.target.value)} />
+          </label>
+          <label className="form-field">
+            <span>{t("storage.filterQuery")}</span>
+            <input type="text" value={query} spellCheck={false} onChange={(event) => setQuery(event.target.value)} />
+          </label>
+          <label className="form-field">
+            <span>{t("storage.sortLabel")}</span>
+            <select value={sort} onChange={(event) => setSort(event.target.value)}>
+              <option value="size">{t("storage.sortSize")}</option>
+              <option value="created">{t("storage.sortCreated")}</option>
+              <option value="references">{t("storage.sortReferences")}</option>
+              <option value="type">{t("storage.sortType")}</option>
+              <option value="key">{t("storage.sortKey")}</option>
+            </select>
+          </label>
+          <label className="form-field">
+            <span>{t("storage.orderLabel")}</span>
+            <select value={order} onChange={(event) => setOrder(event.target.value)}>
+              <option value="desc">{t("storage.orderDesc")}</option>
+              <option value="asc">{t("storage.orderAsc")}</option>
+            </select>
+          </label>
+          <button className="btn primary icon-text" type="button" onClick={() => apply()} disabled={busy}>
+            <Search size={15} /> {t("common.search")}
+          </button>
         </div>
-        <div className="modal-actions">
-          <button className="btn" type="button" onClick={onClose}>{"Close"}</button>
-          <ActionButton
-            disabled={!canSubmit}
-            label={"Purge selected storage"}
-            tone="danger"
-            path="/api/actions/storage-manual-purge"
-            payload={() => ({
-              categories: chosenCategories,
-              include_avatars: includeAvatars,
-              created_before: dateValue ? new Date(dateValue).toISOString() : undefined
-            })}
-          />
+      </QueryPanel>
+
+      {error && <Alert>{error}</Alert>}
+
+      <div className="table-wrap">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>{t("storage.objectKey")}</th>
+              <th>{t("storage.backend")}</th>
+              <th>{t("storage.objectSize")}</th>
+              <th>{t("storage.objectType")}</th>
+              <th>{t("storage.objectReferences")}</th>
+              <th>{t("storage.objectCreated")}</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row) => (
+              <tr key={`${row.Backend}|${row.ObjectKey}`}>
+                <td className="mono truncate" title={row.ObjectKey}>{row.ObjectKey}</td>
+                <td className="mono">{row.Backend}</td>
+                <td className="mono">{formatBytes(row.SizeBytes)}</td>
+                <td className="mono">{row.MimeType || "-"}</td>
+                <td className="mono">{formatQuantity(row.ReferenceCount)}</td>
+                <td>{formatDate(row.CreatedAt)}</td>
+                <td>
+                  {row.PreviewLocationKey ? (
+                    <a className="row-link" href={api.storageMediaURL(row.PreviewLocationKey)} target="_blank" rel="noreferrer">
+                      {t("storage.preview")} <ExternalLink size={14} />
+                    </a>
+                  ) : (
+                    <span className="muted">{t("storage.noPreview")}</span>
+                  )}
+                </td>
+              </tr>
+            ))}
+            {rows.length === 0 && !busy && <EmptyRow colSpan={7} />}
+          </tbody>
+        </table>
+      </div>
+
+      {hasMore && (
+        <div className="toolbar">
+          <button className="btn icon-text" type="button" onClick={() => load(true)} disabled={busy}>
+            {busy ? <Loader2 size={15} className="spin" /> : <Search size={15} />} {t("storage.loadMore")}
+          </button>
         </div>
-      </section>
-    </div>,
-    document.body
+      )}
+    </section>
   );
 }

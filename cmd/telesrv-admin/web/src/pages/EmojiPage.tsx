@@ -1,10 +1,11 @@
-import { Check, ChevronRight, Copy, Loader2, RefreshCw, Search } from "../components/icons";
+import { Check, ChevronRight, Copy, Layers3, Loader2, RefreshCw, Search } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, errorMessage } from "../api";
-import { copyToClipboard } from "../clipboard";
 import { StaticLottie } from "../components/StaticLottie";
 import { Alert, Metric, PageFrame, QueryPanel } from "../components/ui";
+import { useI18n } from "../i18n";
 import type { EmojiListResponse, EmojiRow } from "../types";
+import type { Navigate } from "../routing";
 
 function formatBytes(value: number): string {
   if (value < 1024) return `${value} B`;
@@ -40,11 +41,12 @@ function EmojiPreview({ row }: { row: EmojiRow }) {
 }
 
 function EmojiCard({ row }: { row: EmojiRow }) {
+  const { t } = useI18n();
   const [copied, setCopied] = useState(false);
 
   async function copy() {
     try {
-      await copyToClipboard(row.DocumentID);
+      await navigator.clipboard.writeText(row.DocumentID);
       setCopied(true);
       setTimeout(() => setCopied(false), 1200);
     } catch {
@@ -57,17 +59,18 @@ function EmojiCard({ row }: { row: EmojiRow }) {
       <div className="emoji-preview"><EmojiPreview row={row} /></div>
       <div className="emoji-meta">
         <span className="emoji-alt">{row.Alt || "—"}</span>
-        <button className="emoji-id" type="button" onClick={copy} title={"Copy document ID"}>
+        <button className="emoji-id" type="button" onClick={copy} title={t("emoji.copyID")}>
           <span className="mono">{row.DocumentID}</span>
           {copied ? <Check size={12} /> : <Copy size={12} />}
         </button>
-        <span className="emoji-sub">{row.SetTitle || "No set"} · {formatBytes(row.Size)}</span>
+        <span className="emoji-sub">{row.SetTitle || t("emoji.noSet")} · {formatBytes(row.Size)}</span>
       </div>
     </div>
   );
 }
 
-export function EmojiPage() {
+export function EmojiPage({ navigate }: { navigate: Navigate }) {
+  const { t } = useI18n();
   const [q, setQ] = useState("");
   const [data, setData] = useState<EmojiListResponse | null>(null);
   const [cursor, setCursor] = useState(0);
@@ -102,37 +105,42 @@ export function EmojiPage() {
 
   return (
     <PageFrame
-      title={"Custom Emoji"}
-      eyebrow={data?.listing === false ? "Search results" : "Custom emoji catalog"}
+      title={t("emoji.pageTitle")}
+      eyebrow={data?.listing === false ? t("emoji.queryResults") : t("emoji.recent")}
       actions={
-        <button className="btn" type="button" onClick={() => load(false)} disabled={busy}>
-          <RefreshCw size={15} /> {"Refresh"}
-        </button>
+        <>
+          <button className="btn" type="button" onClick={() => navigate("/emoji")}>
+            <Layers3 size={15} /> {t("emoji.packCatalog")}
+          </button>
+          <button className="btn" type="button" onClick={() => load(false)} disabled={busy}>
+            <RefreshCw size={15} /> {t("common.refresh")}
+          </button>
+        </>
       }
     >
       {error && <Alert>{error}</Alert>}
       <div className="metric-row">
-        <Metric label={"Emoji on page"} value={String(rows.length)} />
+        <Metric label={t("emoji.currentPage")} value={String(rows.length)} />
       </div>
       <QueryPanel>
         <form className="toolbar" onSubmit={(event) => { event.preventDefault(); void load(false); }}>
           <label className="searchbox">
             <Search size={15} />
-            <input value={q} onChange={(event) => setQ(event.target.value)} placeholder={"Document ID or emoji"} />
+            <input value={q} onChange={(event) => setQ(event.target.value)} placeholder={t("emoji.searchPlaceholder")} />
           </label>
           <button className="btn primary icon-text" type="submit" disabled={busy}>
-            {busy ? <Loader2 size={15} className="spin" /> : <Search size={15} />} {"Search"}
+            {busy ? <Loader2 size={15} className="spin" /> : <Search size={15} />} {t("common.search")}
           </button>
           {data?.listing && data.has_more && (
             <button className="btn icon-text" type="button" onClick={() => load(true)} disabled={busy}>
-              <ChevronRight size={15} /> {"Next page"}
+              <ChevronRight size={15} /> {t("messages.nextPage")}
             </button>
           )}
         </form>
       </QueryPanel>
-      <p className="about-text">{"Document IDs here can be pasted into the Emoji status field on account, bot and channel profiles."}</p>
+      <p className="about-text">{t("emoji.hint")}</p>
       {rows.length === 0 ? (
-        <div className="empty-panel">{"No results"}</div>
+        <div className="empty-panel">{t("common.noResults")}</div>
       ) : (
         <div className="emoji-grid">
           {rows.map((row) => <EmojiCard key={row.DocumentID} row={row} />)}

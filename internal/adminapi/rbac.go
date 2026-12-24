@@ -69,9 +69,23 @@ const (
 	// in server memory and the encrypted-at-rest seed row, reachable by no
 	// admin API route at all.
 	PermissionDonationsManage = "donations.manage"
+	// PermissionPricesManage guards the shop pricing surface: reading the
+	// effective product prices and stars rate, and changing either. It is
+	// separate from premium.manage because a shop price decides what a
+	// customer is charged, not what a grant costs the operator.
+	PermissionPricesManage = "prices.manage"
+	// PermissionPaymentsManage guards the external payment-provider surface:
+	// viewing configured providers and checkout intents, and triggering a
+	// reconciliation sweep. It never reveals provider credentials.
+	PermissionPaymentsManage = "payments.manage"
 	// PermissionBotTokenRead is intentionally narrower than unrestricted admin
 	// access because it reveals a live credential.
 	PermissionBotTokenRead = "bots.token.read"
+	// PermissionStorageRead guards the read-only storage inventory and orphan
+	// report. PermissionStorageManage additionally guards the orphan purge,
+	// which removes local disk bytes and is audited.
+	PermissionStorageRead   = "storage.read"
+	PermissionStorageManage = "storage.manage"
 )
 
 // CodeForbidden is the stable code for a permission failure, so the panel can

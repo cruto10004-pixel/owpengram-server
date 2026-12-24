@@ -1,33 +1,32 @@
-import { ArrowsRotateRight, Magnifier } from "@gravity-ui/icons";
+import { ChevronDown, ChevronRight, Loader2, RefreshCw, Search, Trophy } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, errorMessage } from "../api";
-import { DataTable, type Column } from "../components/DataTable";
-import { Alert, Badge, Metric, PageFrame } from "../components/ui";
-import { displayUsername, formatDate, formatQuantity, formatRelative, toNumeric } from "../lib/format";
-import { useDebounced } from "../lib/useDebounced";
+import { Alert, Badge, EmptyRow, Metric, PageFrame, QueryPanel } from "../components/ui";
+import { useI18n } from "../i18n";
+import { displayUsername, formatDate, formatQuantity, toNumeric } from "../lib/format";
 import type { Navigate } from "../routing";
 import type { AccountRatingRow } from "../types";
 
 export function AccountRatingsPage({ navigate }: { navigate: Navigate }) {
+  const { t } = useI18n();
   const [minLevel, setMinLevel] = useState("");
   const [search, setSearch] = useState("");
-  // One free-text field: the backend matches a username prefix (editable or
-  // collectible), a first/last name prefix, and a bare number as the user id.
-  const query = useDebounced(search.trim());
-  const level = useDebounced(minLevel.trim());
+  const [limit, setLimit] = useState("50");
   const [rows, setRows] = useState<AccountRatingRow[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [cursor, setCursor] = useState("");
-  const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
   async function load(next = false) {
+    // One free-text field: the backend matches a username prefix (editable or
+    // collectible), a first/last name prefix, and a bare number as the user id.
+    const wanted = search.trim();
     setBusy(true);
     setError("");
-    const params = new URLSearchParams({ limit: "50" });
-    if (level) params.set("min_level", level);
-    if (query) params.set("q", query);
+    const params = new URLSearchParams({ limit });
+    if (minLevel.trim()) params.set("min_level", minLevel.trim());
+    if (wanted) params.set("q", wanted);
     if (next && cursor) params.set("before_id", cursor);
     try {
       const result = await api.accountRatings(params);
@@ -35,7 +34,6 @@ export function AccountRatingsPage({ navigate }: { navigate: Navigate }) {
       setRows((current) => (next ? [...current, ...page] : page));
       setCursor(result.next_before_id ?? "");
       setHasMore(Boolean(result.has_more));
-      setLoaded(true);
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -45,94 +43,105 @@ export function AccountRatingsPage({ navigate }: { navigate: Navigate }) {
 
   useEffect(() => {
     void load(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, level]);
+  }, []);
 
   const topLevel = rows.reduce((max, row) => Math.max(max, row.Level), 0);
   const pendingCount = rows.filter((row) => toNumeric(row.PendingStars) !== 0).length;
-  const avgLevel = rows.length > 0 ? (rows.reduce((sum, row) => sum + row.Level, 0) / rows.length).toFixed(1) : "0";
-
-  const columns: Column<AccountRatingRow>[] = [
-    {
-      key: "user",
-      label: "Account",
-      sortValue: (row) => displayUsername(row.Username) || row.FirstName,
-      render: (row) => (
-        <span>
-          <span>{row.FirstName || displayUsername(row.Username) || "—"}</span>
-          {row.Username && row.FirstName && <span className="cell-sub"> {displayUsername(row.Username)}</span>}
-        </span>
-      )
-    },
-    { key: "id", label: "ID", className: "mono muted-cell", sortValue: (row) => Number(row.UserID), render: (row) => row.UserID },
-    { key: "level", label: "Level", firstDir: "desc", sortValue: (row) => row.Level, render: (row) => <LevelBadge level={row.Level} /> },
-    { key: "stars", label: "Stars", align: "right", firstDir: "desc", sortValue: (row) => toNumeric(row.Stars), render: (row) => formatQuantity(row.Stars) },
-    { key: "progress", label: "Progress", render: (row) => <RatingProgress row={row} /> },
-    {
-      key: "pending",
-      label: "Pending",
-      align: "right",
-      firstDir: "desc",
-      sortValue: (row) => toNumeric(row.PendingStars),
-      render: (row) => (toNumeric(row.PendingStars) !== 0 ? formatQuantity(row.PendingStars) : "")
-    },
-    {
-      key: "computed",
-      label: "Computed",
-      firstDir: "desc",
-      sortValue: (row) => new Date(row.ComputedAt).getTime() || 0,
-      render: (row) => <span title={formatDate(row.ComputedAt)}>{formatRelative(row.ComputedAt)}</span>
-    }
-  ];
+  const avgLevel = rows.length > 0
+    ? (rows.reduce((sum, row) => sum + row.Level, 0) / rows.length).toFixed(1)
+    : "0";
 
   return (
     <PageFrame
-      title="Ratings"
+      title={t("rating.pageTitle")}
+      eyebrow={t("rating.eyebrow")}
       actions={
-        <button className="icon-btn" type="button" aria-label="Refresh" title="Refresh" onClick={() => void load(false)} disabled={busy}>
-          <ArrowsRotateRight className={busy ? "spin" : undefined} />
+        <button className="btn icon-text" type="button" onClick={() => load(false)} disabled={busy}>
+          <RefreshCw size={15} className={busy ? "spin" : ""} /> {t("common.refresh")}
         </button>
       }
     >
       {error && <Alert>{error}</Alert>}
       <div className="metric-row">
-        <Metric label="Top level" value={String(topLevel)} tone="good" loading={!loaded} />
-        <Metric label="Average level" value={avgLevel} loading={!loaded} />
-        <Metric label="With pending stars" value={String(pendingCount)} tone={pendingCount ? "warn" : "neutral"} loading={!loaded} />
+        <Metric label={t("rating.metricLoaded")} value={String(rows.length)} />
+        <Metric label={t("rating.metricTopLevel")} value={String(topLevel)} tone="good" />
+        <Metric label={t("rating.metricAvgLevel")} value={avgLevel} />
+        <Metric label={t("rating.metricPending")} value={String(pendingCount)} tone={pendingCount ? "warn" : "neutral"} />
       </div>
-      <div className="list-controls">
-        <label className="searchbox">
-          <Magnifier />
-          <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search by name, username or ID" aria-label="Search ratings" />
-        </label>
-        <label className="searchbox" style={{ maxWidth: 160 }}>
-          <span className="muted-cell">Level ≥</span>
-          <input value={minLevel} onChange={(event) => setMinLevel(event.target.value)} type="number" min="0" placeholder="0" aria-label="Minimum level" />
-        </label>
-      </div>
-      <DataTable
-        columns={columns}
-        rows={rows}
-        rowKey={(row) => row.UserID}
-        onRowClick={(row) => navigate(`/account-ratings/${row.UserID}`)}
-        loading={busy && !loaded}
-        empty={query || level ? "No accounts match." : "No ratings computed yet."}
-      />
-      <div className="table-footer">
-        <span>{rows.length > 0 ? `${rows.length} shown` : ""}</span>
-        {hasMore && (
-          <button className="btn" type="button" onClick={() => void load(true)} disabled={busy}>
-            Load more
+
+      <QueryPanel>
+        <form className="toolbar" onSubmit={(event) => { event.preventDefault(); void load(false); }}>
+          <label className="searchbox">
+            <Search size={15} />
+            <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t("rating.searchPlaceholder")} />
+          </label>
+          <label className="field-inline">
+            <span>{t("rating.minLevel")}</span>
+            <input className="small-input" value={minLevel} onChange={(event) => setMinLevel(event.target.value)} type="number" min="0" placeholder="0" />
+          </label>
+          <label className="field-inline">
+            <span>{t("common.limit")}</span>
+            <input className="small-input" value={limit} onChange={(event) => setLimit(event.target.value)} type="number" min="1" max="200" />
+          </label>
+          <button className="btn primary icon-text" type="submit" disabled={busy}>
+            {busy ? <Loader2 size={15} className="spin" /> : <Search size={15} />} {t("common.search")}
           </button>
-        )}
+        </form>
+      </QueryPanel>
+
+      <div className="table-wrap">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>{t("rating.userID")}</th>
+              <th>{t("common.username")}</th>
+              <th>{t("rating.level")}</th>
+              <th>{t("rating.stars")}</th>
+              <th>{t("rating.progress")}</th>
+              <th>{t("rating.pending")}</th>
+              <th>{t("rating.computedAt")}</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row) => (
+              <tr key={row.UserID}>
+                <td className="mono">{row.UserID}</td>
+                <td>{displayUsername(row.Username) || row.FirstName || "-"}</td>
+                <td><LevelBadge level={row.Level} /></td>
+                <td className="mono">{formatQuantity(row.Stars)}</td>
+                <td><RatingProgress row={row} /></td>
+                <td className="mono">{toNumeric(row.PendingStars) !== 0 ? formatQuantity(row.PendingStars) : "-"}</td>
+                <td>{formatDate(row.ComputedAt) || "-"}</td>
+                <td>
+                  <button className="row-link" type="button" onClick={() => navigate(`/account-ratings/${row.UserID}`)}>
+                    <Trophy size={14} /> {t("common.detail")} <ChevronRight size={14} />
+                  </button>
+                </td>
+              </tr>
+            ))}
+            {rows.length === 0 && <EmptyRow colSpan={8} />}
+          </tbody>
+        </table>
       </div>
+      {hasMore && (
+        <div className="toolbar">
+          <button className="btn icon-text" type="button" onClick={() => load(true)} disabled={busy}>
+            {busy ? <Loader2 size={15} className="spin" /> : <ChevronDown size={15} />} {t("common.loadMore")}
+          </button>
+        </div>
+      )}
     </PageFrame>
   );
 }
 
 export function LevelBadge({ level }: { level: number }) {
-  const tone = level >= 10 ? "good" : level >= 5 ? "warn" : "neutral";
-  return <Badge tone={tone}>{`Level ${level}`}</Badge>;
+  const { t } = useI18n();
+  // The steps follow the old ladder's share of the scale (10/50 and 5/50), which
+  // on the 100-level curve is levels 20 and 10 -- the score thresholds behind the
+  // tones (10k for "good", 2.5k for "warn") are therefore unchanged.
+  const tone = level >= 20 ? "good" : level >= 10 ? "warn" : "neutral";
+  return <Badge tone={tone}>{t("rating.levelValue", { level })}</Badge>;
 }
 
 export function levelProgress(row: AccountRatingRow): { percent: number; remaining: number; target: number; stars: number } {
@@ -145,8 +154,9 @@ export function levelProgress(row: AccountRatingRow): { percent: number; remaini
 }
 
 export function RatingProgress({ row }: { row: AccountRatingRow }) {
+  const { t } = useI18n();
   if (!row.HasNextLevel) {
-    return <span className="progress-note">Max level</span>;
+    return <span className="progress-note">{t("rating.maxLevel")}</span>;
   }
   const { percent, remaining, target } = levelProgress(row);
   return (
@@ -154,7 +164,7 @@ export function RatingProgress({ row }: { row: AccountRatingRow }) {
       <div className="progress-bar" role="img" aria-label={`${Math.round(percent)}%`}>
         <span style={{ width: `${percent}%` }} />
       </div>
-      <small>{`${formatQuantity(String(remaining))} to go (${formatQuantity(String(target))} total)`}</small>
+      <small>{t("rating.progressHint", { remaining: formatQuantity(String(remaining)), target: formatQuantity(String(target)) })}</small>
     </div>
   );
 }

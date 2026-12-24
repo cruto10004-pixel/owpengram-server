@@ -1,20 +1,17 @@
-import { ChevronLeft, ChevronRight, Loader2, Plus, Trash2, X } from "../components/icons";
+import { Check, ChevronLeft, ChevronRight, Copy, Loader2, Plus, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, errorMessage } from "../api";
 import { ActionButton } from "../components/ActionButton";
 import { StickerDocumentPreview } from "../components/StickerDocumentPreview";
 import { Alert } from "../components/ui";
+import { useI18n } from "../i18n";
 import type { StickerSetRow } from "../types";
 
-// Cells per modal page. Each page fully replaces the previous one (rather
-// than appending to a growing "load more" list) — accumulating batches made
-// the Lottie canvases overlap visually, and a fresh page also means each
-// batch's animations are properly unmounted before the next one mounts.
-const PAGE_SIZE = 24;
+const pageSize = 24;
 
-export function StickerSetPreviewModal({ set, onClose }: { set: StickerSetRow; onClose: () => void }) {
-  const noun = set.Kind === "emoji" ? "emoji" : "sticker";
+export function StickerSetPreviewModal({ set, maxItems, onClose }: { set: StickerSetRow; maxItems: number; onClose: () => void }) {
+  const { t } = useI18n();
   const [documentIDs, setDocumentIDs] = useState<string[] | null>(null);
   const [error, setError] = useState("");
   const [page, setPage] = useState(1);
@@ -22,13 +19,18 @@ export function StickerSetPreviewModal({ set, onClose }: { set: StickerSetRow; o
   const load = useCallback(() => {
     let cancelled = false;
     setError("");
-    api.stickerSetDocuments(set.ID).then((result) => {
-      if (cancelled) return;
-      setDocumentIDs(result.document_ids ?? []);
-    }).catch((err) => {
-      if (!cancelled) setError(errorMessage(err));
-    });
-    return () => { cancelled = true; };
+    api
+      .stickerSetDocuments(set.ID)
+      .then((result) => {
+        if (cancelled) return;
+        setDocumentIDs(result.document_ids ?? []);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(errorMessage(err));
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [set.ID]);
 
   useEffect(() => {
@@ -38,41 +40,50 @@ export function StickerSetPreviewModal({ set, onClose }: { set: StickerSetRow; o
   }, [load]);
 
   const total = documentIDs?.length ?? 0;
-  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const currentPage = Math.min(page, totalPages);
-  const pageStart = (currentPage - 1) * PAGE_SIZE;
-  const pageItems = documentIDs?.slice(pageStart, pageStart + PAGE_SIZE) ?? [];
+  const pageStart = (currentPage - 1) * pageSize;
+  const pageItems = documentIDs?.slice(pageStart, pageStart + pageSize) ?? [];
   const rangeStart = pageItems.length === 0 ? 0 : pageStart + 1;
   const rangeEnd = rangeStart === 0 ? 0 : rangeStart + pageItems.length - 1;
+  const currentCount = documentIDs?.length ?? set.Count;
+  const atCapacity = maxItems > 0 && currentCount >= maxItems;
 
   return createPortal(
     <div className="modal-backdrop" role="presentation">
       <section className="modal command-modal sticker-preview-modal" role="dialog" aria-modal="true" aria-label={set.Title || `#${set.ID}`}>
         <div className="modal-head">
           <div>
-            <div className="eyebrow">{"Set contents"}</div>
+            <div className="eyebrow">{t("stickers.setContents")}</div>
             <h2>{set.Title || `#${set.ID}`}</h2>
           </div>
-          <button className="icon-btn" type="button" onClick={onClose} aria-label={"Close"}><X size={15} /></button>
+          <button className="icon-btn" type="button" onClick={onClose} aria-label={t("common.close")}>
+            <X size={15} />
+          </button>
         </div>
         <div className="command-body">
-          <AddStickerForm setID={set.ID} noun={noun} onAdded={load} />
+          {atCapacity ? (
+            <Alert>{t("stickers.packFull", { count: currentCount, max: maxItems })}</Alert>
+          ) : (
+            <AddStickerForm setID={set.ID} kind={set.Kind === "emoji" ? "emoji" : "stickers"} onAdded={load} />
+          )}
           {error && <Alert>{error}</Alert>}
           {!error && documentIDs === null && (
-            <div className="loading-line"><Loader2 className="spin" size={18} /> {"Loading"}</div>
+            <div className="loading-line">
+              <Loader2 className="spin" size={18} /> {t("common.loading")}
+            </div>
           )}
-          {documentIDs !== null && total === 0 && !error && (
-            <div className="empty-panel">{"This set has no documents."}</div>
-          )}
+          {documentIDs !== null && total === 0 && !error && <div className="empty-panel">{t("stickers.emptySet")}</div>}
           {pageItems.length > 0 && (
             <div className="sticker-doc-grid" key={currentPage}>
               {pageItems.map((documentID) => (
                 <div className="sticker-doc-grid-cell" key={documentID}>
                   <StickerDocumentPreview documentID={documentID} />
+                  <CopyDocumentID documentID={documentID} />
                   <ActionButton
                     compact
                     tone="danger"
-                    label={"Remove"}
+                    label={t("common.remove")}
                     icon={<Trash2 size={12} />}
                     path="/api/actions/remove-sticker-from-set"
                     payload={() => ({ set_id: set.ID, document_id: documentID })}
@@ -82,16 +93,21 @@ export function StickerSetPreviewModal({ set, onClose }: { set: StickerSetRow; o
               ))}
             </div>
           )}
-          {total > PAGE_SIZE && (
+          {total > pageSize && (
             <div className="gift-pager">
-              <span className="gift-pager-range">{`Showing ${rangeStart}-${rangeEnd} of ${total}`}</span>
+              <span className="gift-pager-range">{t("common.showingRange", { start: rangeStart, end: rangeEnd, total })}</span>
               <div className="gift-pager-controls">
                 <button className="btn compact-btn" type="button" onClick={() => setPage((p) => Math.max(1, p - 1))} disabled={currentPage <= 1}>
-                  <ChevronLeft size={14} /> {"Previous"}
+                  <ChevronLeft size={14} /> {t("common.previous")}
                 </button>
-                <span className="gift-pager-page">{`Page ${currentPage} of ${totalPages}`}</span>
-                <button className="btn compact-btn" type="button" onClick={() => setPage((p) => Math.min(totalPages, p + 1))} disabled={currentPage >= totalPages}>
-                  {"Next"} <ChevronRight size={14} />
+                <span className="gift-pager-page">{t("common.pageOf", { current: currentPage, total: totalPages })}</span>
+                <button
+                  className="btn compact-btn"
+                  type="button"
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  disabled={currentPage >= totalPages}
+                >
+                  {t("common.next")} <ChevronRight size={14} />
                 </button>
               </div>
             </div>
@@ -103,11 +119,30 @@ export function StickerSetPreviewModal({ set, onClose }: { set: StickerSetRow; o
   );
 }
 
-// Inline upload form embedded in the preview modal — file + emoji + a
-// mandatory audit reason, single confirmed call (no separate dry-run preview
-// step): unlike destructive actions, materializing one sticker document is
-// low-risk and reversible via the per-cell Remove button.
-function AddStickerForm({ setID, noun, onAdded }: { setID: string; noun: string; onAdded: () => void }) {
+function CopyDocumentID({ documentID }: { documentID: string }) {
+  const { t } = useI18n();
+  const [copied, setCopied] = useState(false);
+
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(documentID);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1200);
+    } catch {
+      // Clipboard is best-effort.
+    }
+  }
+
+  return (
+    <button className="emoji-id" type="button" onClick={copy} title={t("emoji.copyID")}>
+      <span className="mono">{documentID}</span>
+      {copied ? <Check size={12} /> : <Copy size={12} />}
+    </button>
+  );
+}
+
+function AddStickerForm({ setID, kind, onAdded }: { setID: string; kind: "stickers" | "emoji"; onAdded: () => void }) {
+  const { t } = useI18n();
   const [file, setFile] = useState<File | null>(null);
   const [emoji, setEmoji] = useState("");
   const [reason, setReason] = useState("");
@@ -116,15 +151,15 @@ function AddStickerForm({ setID, noun, onAdded }: { setID: string; noun: string;
 
   async function submit() {
     if (!file) {
-      setError(`Choose a ${noun} file first`);
+      setError(kind === "emoji" ? t("stickers.chooseEmojiFirst") : t("stickers.chooseStickerFirst"));
       return;
     }
     if (!emoji.trim()) {
-      setError("An emoji is required.");
+      setError(t("stickers.emojiValueRequired"));
       return;
     }
     if (!reason.trim()) {
-      setError("Please enter an operation reason");
+      setError(t("action.reasonRequired"));
       return;
     }
     setBusy(true);
@@ -148,13 +183,19 @@ function AddStickerForm({ setID, noun, onAdded }: { setID: string; noun: string;
   return (
     <div className="sticker-add-form">
       <label className={`gift-file-picker compact ${file ? "has-file" : ""}`}>
-        <input type="file" accept=".tgs,.json,.webp,application/json,application/x-tgsticker,image/webp" onChange={(event) => setFile(event.target.files?.[0] ?? null)} />
-        <span className="gift-file-copy"><strong>{file ? file.name : "Choose a TGS, Lottie JSON, or WebP file"}</strong></span>
+        <input
+          type="file"
+          accept=".tgs,.json,.webp,application/json,application/x-tgsticker,image/webp"
+          onChange={(event) => setFile(event.target.files?.[0] ?? null)}
+        />
+        <span className="gift-file-copy">
+          <strong>{file ? file.name : t("stickers.chooseMedia")}</strong>
+        </span>
       </label>
-      <input className="small-input" value={emoji} onChange={(event) => setEmoji(event.target.value)} placeholder={"e.g. 😀"} />
-      <input className="small-input" value={reason} onChange={(event) => setReason(event.target.value)} placeholder={"Describe why this operation is being performed"} />
+      <input className="small-input" value={emoji} onChange={(event) => setEmoji(event.target.value)} placeholder="e.g. 😀" />
+      <input className="small-input" value={reason} onChange={(event) => setReason(event.target.value)} placeholder={t("action.reasonPlaceholder")} />
       <button className="btn primary compact-btn" type="button" onClick={submit} disabled={busy}>
-        {busy ? <Loader2 className="spin" size={14} /> : <Plus size={14} />} {`Add ${noun}`}
+        {busy ? <Loader2 className="spin" size={14} /> : <Plus size={14} />} {kind === "emoji" ? t("stickers.addEmoji") : t("stickers.addSticker")}
       </button>
       {error && <span className="sticker-add-form-error">{error}</span>}
     </div>

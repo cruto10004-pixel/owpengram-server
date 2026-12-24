@@ -1,178 +1,340 @@
-import { ChevronLeft, ChevronRight, Magnifier, Megaphone, Persons } from "@gravity-ui/icons";
-import { useEffect, useRef, useState } from "react";
+import { History, Search, Trash2 } from "lucide-react";
+import { useRef, useState } from "react";
 import { api, errorMessage } from "../api";
+import { ActionButton } from "../components/ActionButton";
 import { Avatar } from "../components/Avatar";
-import { Alert, PageFrame } from "../components/ui";
-import { channelKind, displayName, displayPhone, displayUsername } from "../lib/format";
-import { useDebounced } from "../lib/useDebounced";
+import { UserPicker } from "../components/EntityPicker";
+import { MessagePreview, type PreviewMessage } from "../components/MessagePreview";
+import { Alert, PageFrame, QueryPanel } from "../components/ui";
+import { useI18n } from "../i18n";
+import { parseIDs, toInt } from "../lib/format";
+import { mediaFields } from "../lib/media";
+import { loadPeerNames, peerLabel, userName, type PeerNames } from "../lib/peerNames";
 import type { Navigate } from "../routing";
-import type { AccountRow, ChannelRow } from "../types";
+import type { AccountRow, LiveChatRow } from "../types";
+import { GroupMessagesTab } from "./GroupMessagesPage";
 
-// Messages is where reading starts: pick a person to go through their chats,
-// or a group/channel to read it. The reading itself happens on the profile,
-// behind the password re-check, so every opening lands in the audit log.
+const PAGE = 50;
 
-type Tab = "private" | "groups";
-type PageSize = 24 | 48 | 96;
+type Cursor = { date: number; id: number };
 
-// Both lists page by keyset: a cursor is the last row's sort key and id.
-type Cursor = { id: number; at: number };
-const zeroCursor: Cursor = { id: 0, at: 0 };
+function privatePreview(rows: {
+  OwnerUserID: number;
+  BoxID: number;
+  Date: number;
+  FromUserID: number;
+  Body: string;
+  Outgoing: boolean;
+  Deleted: boolean;
+  Media?: string;
+}[]): PreviewMessage[] {
+  return rows.map((row) => ({
+    id: `${row.OwnerUserID}-${row.BoxID}`,
+    displayID: row.BoxID,
+    date: row.Date,
+    from: row.FromUserID,
+    body: row.Body,
+    outgoing: row.Outgoing,
+    deleted: row.Deleted,
+    media: Boolean(row.Media && row.Media !== "{}"),
+    ...mediaFields(row.Media)
+  }));
+}
 
-export function MessagesPage({ navigate, tab, onTab }: { navigate: Navigate; tab: Tab; onTab: (tab: Tab) => void }) {
-  const [q, setQ] = useState("");
-  const query = useDebounced(q.trim());
-  const [limit, setLimit] = useState<PageSize>(48);
-  const [accounts, setAccounts] = useState<AccountRow[]>([]);
-  const [channels, setChannels] = useState<ChannelRow[]>([]);
-  const [next, setNext] = useState<Cursor | null>(null);
-  // history holds the cursor of every page before the current one.
-  const [history, setHistory] = useState<Cursor[]>([]);
-  const [cursor, setCursor] = useState<Cursor>(zeroCursor);
+function groupPreview(rows: {
+  ID: number;
+  Date: number;
+  SenderUserID: number;
+  Body: string;
+  Deleted: boolean;
+  Media?: string;
+  Post?: boolean;
+}[]): PreviewMessage[] {
+  return rows.map((row) => ({
+    id: row.ID,
+    displayID: row.ID,
+    date: row.Date,
+    from: row.SenderUserID,
+    body: row.Body,
+    deleted: row.Deleted,
+    media: Boolean(row.Media && row.Media !== "{}"),
+    ...mediaFields(row.Media),
+    post: row.Post
+  }));
+}
+
+function PrivateMessagesTab({ navigate }: { navigate: Navigate }) {
+  const { t } = useI18n();
+  const [owner, setOwner] = useState<AccountRow | null>(null);
+  const [chats, setChats] = useState<LiveChatRow[]>([]);
+  const [hasMoreChats, setHasMoreChats] = useState(false);
+  const [loadingChats, setLoadingChats] = useState(false);
+  const [active, setActive] = useState<LiveChatRow | null>(null);
+  const [messages, setMessages] = useState<PreviewMessage[]>([]);
+  const [oldest, setOldest] = useState<Cursor | null>(null);
+  const [filter, setFilter] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const requestSeq = useRef(0);
+  const [names, setNames] = useState<PeerNames | null>(null);
+  const [ids, setIDs] = useState("");
+  const [revoke, setRevoke] = useState(true);
+  const [maxID, setMaxID] = useState("");
+  const [maxBatches, setMaxBatches] = useState("1");
+  const [justClear, setJustClear] = useState(false);
+  // Guards against a slow response for chat A rendering under chat B.
+  const requestRef = useRef(0);
+  // Guards the dialog list the same way: a slow page for owner A must not
+  // replace or extend owner B's list. Kept apart from requestRef so opening a
+  // chat does not drop a pending "Load more chats".
+  const listRef = useRef(0);
 
-  async function fetchPage(at: Cursor): Promise<boolean> {
-    const seq = ++requestSeq.current;
+  function resolveNames(peers: LiveChatRow[], ownerID: number, senderIDs: number[]) {
+    void loadPeerNames(
+      [ownerID, ...peers.filter((c) => c.PeerType === "user").map((c) => c.PeerID), ...senderIDs],
+      peers.filter((c) => c.PeerType !== "user").map((c) => c.PeerID)
+    )
+      .then((next) => setNames((prev) => ({ users: { ...(prev?.users ?? {}), ...next.users }, channels: { ...(prev?.channels ?? {}), ...next.channels } })))
+      .catch(() => undefined);
+  }
+
+  async function chooseOwner(next: AccountRow | null) {
+    requestRef.current++;
+    const ticket = ++listRef.current;
+    setOwner(next);
+    setChats([]);
+    setHasMoreChats(false);
+    setLoadingChats(false);
+    setActive(null);
+    setMessages([]);
+    setOldest(null);
+    setNames(null);
+    setError("");
+    if (!next) return;
+    setLoadingChats(true);
+    try {
+      const res = await api.liveChats(next.ID);
+      if (ticket !== listRef.current) return;
+      setChats(res.chats);
+      setHasMoreChats(res.has_more);
+      resolveNames(res.chats, next.ID, []);
+    } catch (err) {
+      if (ticket === listRef.current) setError(errorMessage(err));
+    } finally {
+      if (ticket === listRef.current) setLoadingChats(false);
+    }
+  }
+
+  async function loadMoreChats() {
+    if (!owner || chats.length === 0) return;
+    const ticket = ++listRef.current;
+    const ownerID = owner.ID;
+    const last = chats[chats.length - 1];
+    setLoadingChats(true);
+    try {
+      const res = await api.liveChats(ownerID, last.TopMessageDate, last.PeerID);
+      if (ticket !== listRef.current) return;
+      setChats((prev) => [...prev, ...res.chats]);
+      setHasMoreChats(res.has_more);
+      resolveNames(res.chats, ownerID, []);
+    } catch (err) {
+      if (ticket === listRef.current) setError(errorMessage(err));
+    } finally {
+      if (ticket === listRef.current) setLoadingChats(false);
+    }
+  }
+
+  async function fetchConversation(chat: LiveChatRow, before: Cursor | null) {
+    const ownerID = owner?.ID ?? 0;
+    if (chat.PeerType === "channel" || chat.PeerType === "chat") {
+      const params = new URLSearchParams({ channel_id: String(chat.PeerID), limit: String(PAGE) });
+      if (before) {
+        params.set("before_date", String(before.date));
+        params.set("before_id", String(before.id));
+      }
+      const data = await api.groupMessages(params);
+      return { rows: groupPreview(data.rows), senders: data.rows.map((r) => r.SenderUserID), cursor: data.rows.length ? { date: data.rows[data.rows.length - 1].Date, id: data.rows[data.rows.length - 1].ID } : null };
+    }
+    const params = new URLSearchParams({ owner_user_id: String(ownerID), peer_id: String(chat.PeerID), limit: String(PAGE) });
+    if (before) {
+      params.set("before_date", String(before.date));
+      params.set("before_id", String(before.id));
+    }
+    const data = await api.messages(params);
+    return { rows: privatePreview(data.rows), senders: data.rows.map((r) => r.FromUserID), cursor: data.rows.length ? { date: data.rows[data.rows.length - 1].Date, id: data.rows[data.rows.length - 1].BoxID } : null };
+  }
+
+  async function openChat(chat: LiveChatRow) {
+    const ticket = ++requestRef.current;
+    setActive(chat);
+    setMessages([]);
+    setOldest(null);
     setBusy(true);
     setError("");
-    const params = new URLSearchParams({ limit: String(limit) });
-    if (query) params.set("q", query);
-    if (at.id || at.at) {
-      params.set("before_id", String(at.id));
-      params.set(tab === "private" ? "before_active_us" : "before_updated_us", String(at.at));
-    }
     try {
-      if (tab === "private") {
-        const r = await api.accounts(params);
-        if (seq !== requestSeq.current) return false;
-        setAccounts(r.rows ?? []);
-        setNext(r.has_more ? { id: r.next_before_id, at: r.next_before_active_us } : null);
-      } else {
-        const r = await api.channels(params);
-        if (seq !== requestSeq.current) return false;
-        setChannels(r.rows ?? []);
-        setNext(r.has_more ? { id: r.next_before_id, at: r.next_before_updated_us } : null);
-      }
-      return true;
+      const result = await fetchConversation(chat, null);
+      if (ticket !== requestRef.current) return;
+      setMessages(result.rows);
+      setOldest(result.rows.length >= PAGE ? result.cursor : null);
+      resolveNames([chat], owner?.ID ?? 0, result.senders);
     } catch (err) {
-      if (seq === requestSeq.current) setError(errorMessage(err));
-      return false;
+      if (ticket === requestRef.current) setError(errorMessage(err));
     } finally {
-      if (seq === requestSeq.current) setBusy(false);
+      if (ticket === requestRef.current) setBusy(false);
     }
   }
 
-  useEffect(() => {
-    setHistory([]);
-    setCursor(zeroCursor);
-    void fetchPage(zeroCursor);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, query, limit]);
-
-  async function goNext() {
-    if (!next || busy) return;
-    const at = next;
-    if (await fetchPage(at)) {
-      setHistory((prev) => [...prev, cursor]);
-      setCursor(at);
+  async function loadOlder() {
+    if (!active || !oldest) return;
+    const ticket = ++requestRef.current;
+    const chat = active;
+    setBusy(true);
+    try {
+      const result = await fetchConversation(chat, oldest);
+      if (ticket !== requestRef.current) return;
+      if (result.rows.length === 0) {
+        setOldest(null);
+        return;
+      }
+      // Rows are newest first (MessagePreview reverses them for display), so
+      // the older page goes after the ones already shown.
+      setMessages((prev) => [...prev, ...result.rows]);
+      setOldest(result.rows.length >= PAGE ? result.cursor : null);
+      resolveNames([chat], owner?.ID ?? 0, result.senders);
+    } catch (err) {
+      if (ticket === requestRef.current) setError(errorMessage(err));
+    } finally {
+      if (ticket === requestRef.current) setBusy(false);
     }
   }
 
-  async function goPrev() {
-    if (history.length === 0 || busy) return;
-    const at = history[history.length - 1];
-    if (await fetchPage(at)) {
-      setHistory((prev) => prev.slice(0, -1));
-      setCursor(at);
-    }
-  }
+  const filtered = chats.filter(
+    (chat) => !filter.trim() || peerLabel(names, chat.PeerType, chat.PeerID).toLowerCase().includes(filter.trim().toLowerCase()) || String(chat.PeerID).includes(filter.trim())
+  );
 
-  const count = tab === "private" ? accounts.length : channels.length;
-  const pageStart = history.length * limit;
+  const detailOf = (message: PreviewMessage): string | undefined => {
+    if (!active || !owner) return undefined;
+    if (active.PeerType === "channel" || active.PeerType === "chat") {
+      return `/messages/groups/detail?channel_id=${active.PeerID}&msg_id=${message.id}`;
+    }
+    return `/messages/private/detail?owner_user_id=${owner.ID}&msg_id=${message.displayID}`;
+  };
 
   return (
-    <PageFrame title={"Messages"}>
-      <div className="picker-page">
-        <div className="tab-bar" role="tablist" aria-label={"Message sections"}>
-          <button className={`tab-btn ${tab === "private" ? "active" : ""}`} type="button" role="tab" aria-selected={tab === "private"} onClick={() => onTab("private")}>
-            {"People"}
-          </button>
-          <button className={`tab-btn ${tab === "groups" ? "active" : ""}`} type="button" role="tab" aria-selected={tab === "groups"} onClick={() => onTab("groups")}>
-            {"Groups and channels"}
-          </button>
+    <>
+      {error && <Alert>{error}</Alert>}
+      <QueryPanel>
+        <div className="message-selector-grid single">
+          <UserPicker label={t("messages.ownerUser")} value={owner} onChange={chooseOwner} />
         </div>
-        <div className="picker-bar">
-          <label className="searchbox messages-picker-search">
-            <Magnifier />
-            <input
-              value={q}
-              onChange={(event) => setQ(event.target.value)}
-              placeholder={tab === "private" ? "Search by name, username, phone or ID" : "Search by title, username or ID"}
-              aria-label={"Search"}
-              autoFocus
-            />
+      </QueryPanel>
+      <div className="messenger">
+        <aside className="messenger-list">
+          <label className="searchbox messenger-search">
+            <Search size={14} />
+            <input value={filter} onChange={(event) => setFilter(event.target.value)} placeholder={t("messages.searchChats")} />
           </label>
-          <p className="picker-hint">
-            {tab === "private"
-              ? "Pick an account to go through its chats. You'll be asked for your password, and the opening is written to the audit log."
-              : "Pick a group or channel to read it. You'll be asked for your password, and the opening is written to the audit log."}
-          </p>
-        </div>
-        {error && <Alert>{error}</Alert>}
-        <ul className={`picker-grid ${busy ? "loading" : ""}`}>
-          {tab === "private"
-            ? accounts.map((row) => (
-                <li key={row.ID}>
-                  <button type="button" className="picker-item" onClick={() => navigate(`/accounts/${row.ID}?tab=chats`)}>
-                    <Avatar id={row.ID} firstName={row.FirstName} lastName={row.LastName} username={row.Username} size={44} />
-                    <span className="picker-item-body">
-                      <strong>{displayName(row) || `User ${row.ID}`}</strong>
-                      <span>{[displayUsername(row.Username), displayPhone(row.Phone), `ID ${row.ID}`].filter(Boolean).join(" · ")}</span>
-                    </span>
-                    <ChevronRight />
-                  </button>
-                </li>
-              ))
-            : channels.map((row) => (
-                <li key={row.ID}>
-                  <button type="button" className="picker-item" onClick={() => navigate(`/channels/${row.ID}?tab=messages`)}>
-                    <Avatar id={row.ID} kind="channel" title={row.Title} size={44} />
-                    <span className="picker-item-body">
-                      <strong>
-                        {row.Megagroup ? <Persons className="messenger-kind" /> : <Megaphone className="messenger-kind" />}
-                        {row.Title || `Chat ${row.ID}`}
-                      </strong>
-                      <span>{[channelKind(row), displayUsername(row.Username), `${row.ParticipantsCount} members`].filter(Boolean).join(" · ")}</span>
-                    </span>
-                    <ChevronRight />
-                  </button>
-                </li>
-              ))}
-        </ul>
-        {!busy && !error && count === 0 && <div className="chat-empty">{"Nothing found."}</div>}
-        <div className="table-footer picker-footer">
-          <span>
-            {count > 0 ? `${pageStart + 1}–${pageStart + count}` : ""}
-            {!query && (tab === "private" ? " · most recently active first" : " · most recently updated first")}
-          </span>
-          <div className="pager">
-            <span>{"Per page"}</span>
-            <select value={String(limit)} onChange={(event) => setLimit(Number(event.target.value) as PageSize)} aria-label={"Per page"}>
-              <option value="24">24</option>
-              <option value="48">48</option>
-              <option value="96">96</option>
-            </select>
-            <button className="icon-btn" type="button" aria-label={"Previous page"} onClick={() => void goPrev()} disabled={history.length === 0 || busy}>
-              <ChevronLeft />
-            </button>
-            <button className="icon-btn" type="button" aria-label={"Next page"} onClick={() => void goNext()} disabled={!next || busy}>
-              <ChevronRight />
-            </button>
+          <div className="messenger-items">
+            {filtered.length === 0 && <div className="messenger-placeholder">{owner ? t("messages.noChats") : t("messages.pickUserForChats")}</div>}
+            {filtered.map((chat) => (
+              <button
+                key={`${chat.PeerType}-${chat.PeerID}`}
+                type="button"
+                className={`messenger-item${active?.PeerID === chat.PeerID && active?.PeerType === chat.PeerType ? " active" : ""}`}
+                onClick={() => void openChat(chat)}
+              >
+                <Avatar id={Number(chat.PeerID)} kind={chat.PeerType === "user" ? "user" : "channel"} label={peerLabel(names, chat.PeerType, chat.PeerID)} size={38} />
+                <span className="messenger-item-body">
+                  <span className="messenger-item-top">
+                    <strong>{peerLabel(names, chat.PeerType, chat.PeerID)}</strong>
+                    {chat.UnreadCount ? <span className="messenger-unread">{chat.UnreadCount}</span> : null}
+                  </span>
+                  <span className="messenger-preview">{chat.TopMessageID ? `#${chat.TopMessageID}` : "—"}</span>
+                </span>
+              </button>
+            ))}
+            {hasMoreChats && (
+              <button className="btn icon-text messenger-more" type="button" disabled={loadingChats} onClick={() => void loadMoreChats()}>
+                {t("messages.loadMoreChats")}
+              </button>
+            )}
           </div>
-        </div>
+        </aside>
+        <section className="messenger-chat">
+          {active ? (
+            <>
+              {oldest && (
+                <button className="btn icon-text messenger-more" type="button" disabled={busy} onClick={() => void loadOlder()}>
+                  {t("messages.loadOlder")}
+                </button>
+              )}
+              <MessagePreview
+                title={peerLabel(names, active.PeerType, active.PeerID)}
+                emptyLabel={busy ? t("common.loading") : t("messages.noMessages")}
+                messages={messages}
+                nameOf={(from) => userName(names, Number(from))}
+                avatar={<Avatar id={Number(active.PeerID)} kind={active.PeerType === "user" ? "user" : "channel"} label={peerLabel(names, active.PeerType, active.PeerID)} size={30} />}
+                detailOf={detailOf}
+                onOpenDetail={(path) => navigate(path)}
+              />
+            </>
+          ) : (
+            <div className="messenger-placeholder">{t("messages.selectChat")}</div>
+          )}
+        </section>
       </div>
+      {owner && active && (
+        <details className="section-block">
+          <summary>{t("messages.moderationActions")}</summary>
+          <div className="operation-row">
+            <div className="operation-box">
+              <div className="operation-title"><Trash2 size={15} /> {t("messages.deleteSelected")}</div>
+              <input value={ids} onChange={(event) => setIDs(event.target.value)} placeholder={t("messages.idsPlaceholder")} />
+              <label className="checkline"><input type="checkbox" checked={revoke} onChange={(event) => setRevoke(event.target.checked)} /> {t("messages.revoke")}</label>
+              <ActionButton path="/api/actions/delete-messages" label={t("messages.previewDelete")} payload={() => ({
+                owner_user_id: owner.ID,
+                peer_id: active.PeerID,
+                ids: parseIDs(ids, t("messages.msgIDsInvalid")),
+                revoke
+              })} />
+            </div>
+            <div className="operation-box">
+              <div className="operation-title"><History size={15} /> {t("messages.clearHistory")}</div>
+              <input value={maxID} onChange={(event) => setMaxID(event.target.value)} placeholder={t("messages.maxIDPlaceholder")} />
+              <input value={maxBatches} onChange={(event) => setMaxBatches(event.target.value)} placeholder={t("messages.maxBatchesPlaceholder")} />
+              <label className="checkline"><input type="checkbox" checked={revoke} onChange={(event) => setRevoke(event.target.checked)} /> {t("messages.revoke")}</label>
+              <label className="checkline"><input type="checkbox" checked={justClear} onChange={(event) => setJustClear(event.target.checked)} /> {t("messages.justClear")}</label>
+              <ActionButton path="/api/actions/delete-history" label={t("messages.previewClearHistory")} payload={() => ({
+                owner_user_id: owner.ID,
+                peer_id: active.PeerID,
+                max_id: toInt(maxID),
+                max_batches: toInt(maxBatches),
+                just_clear: justClear,
+                revoke
+              })} />
+            </div>
+          </div>
+        </details>
+      )}
+    </>
+  );
+}
+
+// The two message stores are one screen with two tabs rather than two sidebar
+// entries: they are the same job ("look at what was said") over different peer
+// kinds.
+export function MessagesPage({ navigate, tab, path }: {
+  navigate: Navigate;
+  tab: "private" | "groups";
+  path: string;
+}) {
+  void path;
+  const { t } = useI18n();
+  return (
+    <PageFrame
+      title={tab === "groups" ? t("messages.groupTitle") : t("messages.privateTitle")}
+      eyebrow={tab === "groups" ? t("messages.groupEyebrow") : t("messages.privateEyebrow")}
+    >
+      {tab === "private" ? <PrivateMessagesTab navigate={navigate} /> : <GroupMessagesTab navigate={navigate} />}
     </PageFrame>
   );
 }

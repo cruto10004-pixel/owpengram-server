@@ -1,116 +1,164 @@
-import {
-  ArrowsRotateRight,
-  BroadcastSignal,
-  Database,
-  Envelope,
-  FaceRobot,
-  Fingerprint,
-  Gear,
-  Globe,
-  Handset,
-  HardDrive,
-  Key,
-  Link as LinkIcon,
-  MagicWand,
-  Magnifier,
-  MapPin,
-  PaperPlane,
-  PersonGear,
-  Pulse,
-  Server,
-  ShieldCheck,
-  Smartphone,
-  Star,
-  Wallet
-} from "@gravity-ui/icons";
-import { ChevronDown, CircleCheck, CircleOff, CircleX, Download, ImageOff, ImagePlus, Loader2, RefreshCw, Trash2, Upload, X } from "../components/icons";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChevronDown, CircleCheck, CircleOff, CircleX, Container, Database, ImagePlus, Layers, Loader2, RefreshCw, Search, Server, Trash2, Upload, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { createPortal } from "react-dom";
 import { api, errorMessage } from "../api";
 import { ActionButton } from "../components/ActionButton";
-import { Meter, Sparkline } from "../components/charts";
-import { StorageSettings, isStorageGroup } from "../components/StorageSettings";
-import { useServerUpdate } from "../components/pageHeader";
+import { ConfigFeatures, ConfigHistory, ConfigSecrets } from "../components/config";
 import { Alert, LoadingSurface, PageFrame, SectionHead } from "../components/ui";
-import { formatBytes } from "../lib/format";
-import type { DashboardResponse, EnvGroup, ServerIdentity, ServerStatus } from "../types";
+import { useI18n } from "../i18n";
+import { permissionServerManage, permissionServerSecretsWrite, usePermissions } from "../permissions";
+import type { DockerService, EnvGroup, ServerIdentity, ServerStatus } from "../types";
+import { withBase } from "../lib/base";
 
-// Server Settings: identity, login messages, every .env group and the live
-// status/restart/update controls. See cmd/telesrv-admin/serversettings.go for
-// the backend.
-//
-// Laid out like a settings app: a list of sections on the left, one section
-// on the right. Each .env group is its own section with its own Save, which
-// sends only the fields that changed -- the old single list of every key with
-// one Save at the bottom made a one-field change a scroll-and-hunt.
-type SettingsSection = "status" | "identity" | "messages" | `env:${string}`;
+// Server Settings: a single settings screen (owpengram layout) — a section
+// list on the left plus a search across every .env field, one section on the
+// right. Deep-linkable with ?tab or &focus.
+type SettingsSection = "status" | "identity" | "messages" | "features" | "secrets" | "history" | `env:${string}`;
 
-export function ServerSettingsPage() {
-  // Status first: it is what the overview's "Update now" links to.
-  const [section, setSection] = useState<SettingsSection>("status");
+export function ServerSettingsPage({ search }: { search?: URLSearchParams }) {
+  const { t } = useI18n();
+  const { can } = usePermissions();
+  const canManage = can(permissionServerManage);
+  // The .env editor reads and writes credential-bearing configuration, so
+  // both directions require server.manage AND server.secrets.write. Hide the
+  // whole env surface for sessions with only one of the two instead of
+  // fetching it and rendering a 403 error.
+  const canEditEnv = canManage && can(permissionServerSecretsWrite);
+  const [section, setSection] = useState<SettingsSection>(canManage ? "status" : "features");
   const [groups, setGroups] = useState<EnvGroup[]>([]);
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [initialValues, setInitialValues] = useState<Record<string, string>>({});
+  const [touched, setTouched] = useState<Record<string, boolean>>({});
   const [envError, setEnvError] = useState("");
-  const [search, setSearch] = useState("");
+  const [needle, setNeedle] = useState("");
 
   const loadEnv = useCallback(async () => {
+    if (!canEditEnv) {
+      setGroups([]);
+      setEnvError("");
+      return;
+    }
     setEnvError("");
     try {
-      setGroups(await api.serverEnv());
+      const list = await api.serverEnv();
+      const next: Record<string, string> = {};
+      for (const group of list) {
+        for (const field of group.fields) {
+          next[field.key] = field.value;
+        }
+      }
+      setGroups(Array.isArray(list) ? list : []);
+      setValues(next);
+      setInitialValues(next);
+      setTouched({});
     } catch (err) {
       setEnvError(errorMessage(err));
     }
+  }, [canEditEnv]);
+
+  const markTouched = useCallback((key: string) => {
+    setTouched((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
   }, []);
+  const handleEnvSaved = useCallback(() => { void loadEnv(); }, [loadEnv]);
 
   useEffect(() => { void loadEnv(); }, [loadEnv]);
+  useEffect(() => {
+    if (!canManage && (section === "status" || section === "identity" || section === "messages")) {
+      setSection("features");
+    }
+  }, [canManage, section]);
 
-  const needle = search.trim().toLowerCase();
-  // A search looks through every .env field (key, description) and shows the
-  // matches together, whatever group they live in.
+  // ?focus=identity|login|env jumps to a section on load.
+  const focus = search?.get("focus");
+  useEffect(() => {
+    if (focus === "identity") setSection("identity");
+    else if (focus === "login") setSection("messages");
+  }, [focus]);
+  // ?section=features (or ?feature=<id>) opens the Configuration Center.
+  const deepSection = search?.get("section");
+  const deepFeature = search?.get("feature");
+  useEffect(() => {
+    if (deepFeature) setSection("features");
+    else if (deepSection === "features" || deepSection === "secrets" || deepSection === "history") {
+      setSection(deepSection);
+    }
+  }, [deepSection, deepFeature]);
+  // ?focus=env lands on the first .env group once they are loaded. The jump is
+  // applied once, so picking another section afterwards (Status included)
+  // sticks while the URL still says ?focus=env.
+  const envFocusApplied = useRef(false);
+  useEffect(() => {
+    if (focus !== "env") {
+      envFocusApplied.current = false;
+      return;
+    }
+    if (envFocusApplied.current || groups.length === 0) return;
+    envFocusApplied.current = true;
+    const first = `env:${groups[0].title}` as SettingsSection;
+    setSection((current) => (current === "status" ? first : current));
+  }, [focus, groups]);
+
+  const q = needle.trim().toLowerCase();
+  // A search looks through every .env field (key, description, group title) and
+  // shows the matches together, whatever group they live in.
   const matches = useMemo(() => {
-    if (!needle) return [];
+    if (!q) return [];
     return groups
       .map((group) => ({
         ...group,
         fields: group.fields.filter(
-          (f) => f.key.toLowerCase().includes(needle) || f.description.toLowerCase().includes(needle) || group.title.toLowerCase().includes(needle)
+          (field) =>
+            field.key.toLowerCase().includes(q) ||
+            (field.description ?? "").toLowerCase().includes(q) ||
+            group.title.toLowerCase().includes(q)
         )
       }))
       .filter((group) => group.fields.length > 0);
-  }, [groups, needle]);
+  }, [groups, q]);
 
-  const activeGroup = section.startsWith("env:") ? groups.find((g) => `env:${g.title}` === section) : undefined;
+  const activeGroup = section.startsWith("env:") ? groups.find((group) => `env:${group.title}` === section) : undefined;
 
   return (
-    <PageFrame title={"Settings"}>
+    <PageFrame title={t("route.serverSettings")} eyebrow={t("serverSettings.eyebrow")}>
       <div className="settings-layout">
-        <nav className="settings-nav" aria-label={"Settings sections"}>
-          <label className="searchbox settings-search">
-            <Magnifier />
-            <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder={"Search settings"} aria-label={"Search settings"} />
-          </label>
-          <SettingsNavItem icon={<Pulse />} label={"Status"} active={!needle && section === "status"} onClick={() => { setSearch(""); setSection("status"); }} />
-          <SettingsNavItem icon={<Server />} label={"Identity"} active={!needle && section === "identity"} onClick={() => { setSearch(""); setSection("identity"); }} />
-          <SettingsNavItem icon={<Envelope />} label={"Login messages"} active={!needle && section === "messages"} onClick={() => { setSearch(""); setSection("messages"); }} />
-          {groups.length > 0 && <div className="settings-nav-label">{"Configuration"}</div>}
-          {groups.map((group) => (
-            <SettingsNavItem
-              key={group.title}
-              icon={envGroupIcon(group.title)}
-              label={group.title}
-              count={group.fields.length}
-              active={!needle && section === `env:${group.title}`}
-              onClick={() => { setSearch(""); setSection(`env:${group.title}`); }}
-            />
-          ))}
+        <nav className="settings-nav" aria-label={t("serverSettings.tabsLabel")}>
+          {canEditEnv && (
+            <label className="searchbox settings-search">
+              <Search size={15} />
+              <input value={needle} onChange={(event) => setNeedle(event.target.value)} placeholder={t("serverSettings.searchSettings")} aria-label={t("serverSettings.searchSettings")} />
+            </label>
+          )}
+          {!q && (
+            <>
+              {canManage && <SettingsNavItem label={t("serverSettings.statusLabel")} active={section === "status"} onClick={() => setSection("status")} />}
+              {canManage && <SettingsNavItem label={t("serverSettings.identityTitle")} active={section === "identity"} onClick={() => setSection("identity")} />}
+              {canManage && <SettingsNavItem label={t("nav.loginMessages")} active={section === "messages"} onClick={() => setSection("messages")} />}
+              <div className="settings-nav-label">{t("config.navLabel")}</div>
+              <SettingsNavItem label={t("config.navFeatures")} active={section === "features"} onClick={() => setSection("features")} />
+              <SettingsNavItem label={t("config.navSecrets")} active={section === "secrets"} onClick={() => setSection("secrets")} />
+              <SettingsNavItem label={t("config.navHistory")} active={section === "history"} onClick={() => setSection("history")} />
+              {canEditEnv && groups.length > 0 && <div className="settings-nav-label">{t("nav.configuration")}</div>}
+              {canEditEnv && groups.map((group) => (
+                <SettingsNavItem
+                  key={group.title}
+                  label={group.title}
+                  count={group.fields.length}
+                  active={section === `env:${group.title}`}
+                  onClick={() => setSection(`env:${group.title}` as SettingsSection)}
+                />
+              ))}
+            </>
+          )}
         </nav>
-
         <div className="settings-content">
           {envError && <Alert>{envError}</Alert>}
-          {needle ? (
+          {q ? (
             matches.length === 0 ? (
-              <p className="about-text">{`Nothing in the configuration matches "${search.trim()}".`}</p>
+              <p className="about-text">{`${t("serverSettings.noMatch")} "${needle.trim()}".`}</p>
             ) : (
-              matches.map((group) => <EnvGroupPanel key={group.title} group={group} onSaved={loadEnv} showTitle />)
+              matches.map((group) => (
+                <EnvGroupPanel key={group.title} group={group} values={values} initialValues={initialValues} touched={touched} setValues={setValues} markTouched={markTouched} onSaved={handleEnvSaved} />
+              ))
             )
           ) : section === "status" ? (
             <ServicesTab />
@@ -118,12 +166,16 @@ export function ServerSettingsPage() {
             <IdentitySection />
           ) : section === "messages" ? (
             <LoginNotificationsSection />
-          ) : activeGroup && isStorageGroup(activeGroup) ? (
-            <StorageSettings group={activeGroup} onSaved={loadEnv} />
+          ) : section === "features" ? (
+            <ConfigFeatures search={search} />
+          ) : section === "secrets" ? (
+            <ConfigSecrets />
+          ) : section === "history" ? (
+            <ConfigHistory />
           ) : activeGroup ? (
-            <EnvGroupPanel key={activeGroup.title} group={activeGroup} onSaved={loadEnv} showTitle />
+            <EnvGroupPanel group={activeGroup} values={values} initialValues={initialValues} touched={touched} setValues={setValues} markTouched={markTouched} onSaved={handleEnvSaved} />
           ) : (
-            <LoadingSurface label={"Loading settings..."} />
+            <LoadingSurface label={t("common.loading")} />
           )}
         </div>
       </div>
@@ -131,144 +183,25 @@ export function ServerSettingsPage() {
   );
 }
 
-function SettingsNavItem({ icon, label, count, active, onClick }: { icon?: React.ReactNode; label: string; count?: number; active: boolean; onClick: () => void }) {
+function SettingsNavItem({ label, count, active, onClick }: { label: string; count?: number; active: boolean; onClick: () => void }) {
   return (
-    <button type="button" className={`settings-nav-item ${active ? "active" : ""}`.trim()} onClick={onClick} aria-current={active ? "page" : undefined} title={label}>
-      {icon && <span className="settings-nav-icon">{icon}</span>}
+    <button
+      type="button"
+      className={`settings-nav-item ${active ? "active" : ""}`.trim()}
+      onClick={onClick}
+      aria-current={active ? "page" : undefined}
+      title={label}
+    >
       <span className="settings-nav-text">{label}</span>
-      {count !== undefined && <span className="settings-nav-count">{count}</span>}
+      {typeof count === "number" && <span className="settings-nav-count">{count}</span>}
     </button>
-  );
-}
-
-// An icon per .env group, matched on its title (the titles come from the
-// server's .env.example sections). Unknown groups get a gear.
-const ENV_GROUP_ICONS: [RegExp, React.ReactNode][] = [
-  [/server|network/i, <Server />],
-  [/phone|sms/i, <Smartphone />],
-  [/smtp|outgoing email/i, <PaperPlane />],
-  [/email/i, <Envelope />],
-  [/link|branding/i, <LinkIcon />],
-  [/admin/i, <PersonGear />],
-  [/bot/i, <FaceRobot />],
-  [/database|postgres/i, <Database />],
-  [/web listener|public web/i, <Globe />],
-  [/openid|telegram login/i, <Key />],
-  [/passkey|webauthn/i, <Fingerprint />],
-  [/call/i, <Handset />],
-  [/stream/i, <BroadcastSignal />],
-  [/map/i, <MapPin />],
-  [/\bai\b/i, <MagicWand />],
-  [/moderation|verification/i, <ShieldCheck />],
-  [/storage|media/i, <HardDrive />],
-  [/premium|stars/i, <Star />],
-  [/update/i, <ArrowsRotateRight />],
-  [/donation|crypto|wallet/i, <Wallet />]
-];
-
-function envGroupIcon(title: string): React.ReactNode {
-  return ENV_GROUP_ICONS.find(([re]) => re.test(title))?.[1] ?? <Gear />;
-}
-
-const isBoolValue = (v: string) => v === "true" || v === "false";
-
-// EnvGroupPanel edits one .env group. Its Save sends only the keys whose value
-// differs from what was loaded, so saving one group never rewrites another.
-function EnvGroupPanel({ group, onSaved, showTitle }: { group: EnvGroup; onSaved: () => void; showTitle?: boolean }) {
-  const initial = useMemo(() => Object.fromEntries(group.fields.map((f) => [f.key, f.value])), [group]);
-  const [values, setValues] = useState<Record<string, string>>(initial);
-  useEffect(() => setValues(initial), [initial]);
-
-  const changed = useMemo(() => {
-    const out: Record<string, string> = {};
-    for (const f of group.fields) {
-      if ((values[f.key] ?? "") !== (initial[f.key] ?? "")) out[f.key] = values[f.key] ?? "";
-    }
-    return out;
-  }, [values, initial, group]);
-  const changedCount = Object.keys(changed).length;
-
-  return (
-    <section className="section-block settings-panel">
-      {showTitle && <SectionHead title={group.title} text={group.description || undefined} />}
-      <div className="settings-fields">
-        {group.fields.map((field) => {
-          const value = values[field.key] ?? "";
-          const effective = value || field.default_value;
-          const toggle = isBoolValue(effective) && (isBoolValue(field.default_value) || isBoolValue(value));
-          const dirty = field.key in changed;
-          return (
-            <div key={field.key} className={`settings-field ${dirty ? "dirty" : ""}`.trim()}>
-              <div className="settings-field-text">
-                <span className="settings-field-key mono">{field.key}</span>
-                {field.description && <span className="settings-field-desc">{field.description}</span>}
-              </div>
-              <div className="settings-field-control">
-                {toggle ? (
-                  <label className="switch">
-                    <input
-                      type="checkbox"
-                      checked={effective === "true"}
-                      onChange={(event) => setValues((prev) => ({ ...prev, [field.key]: event.target.checked ? "true" : "false" }))}
-                      aria-label={field.key}
-                    />
-                    <span className="switch-track" aria-hidden="true" />
-                  </label>
-                ) : (
-                  // These are server settings, never this operator's login:
-                  // a text field followed by a password field reads to the
-                  // browser and password managers as a sign-in form, and
-                  // they filled in the saved console username/password
-                  // (which then also showed up as unsaved changes).
-                  // "new-password" is the value browsers honour for
-                  // password fields; the data-* opt-outs cover 1Password,
-                  // LastPass and Bitwarden.
-                  <input
-                    type={field.sensitive ? "password" : "text"}
-                    name={`env-${field.key}`}
-                    value={value}
-                    placeholder={field.default_value || "not set"}
-                    onChange={(event) => setValues((prev) => ({ ...prev, [field.key]: event.target.value }))}
-                    aria-label={field.key}
-                    autoComplete={field.sensitive ? "new-password" : "off"}
-                    autoCorrect="off"
-                    autoCapitalize="off"
-                    spellCheck={false}
-                    data-1p-ignore=""
-                    data-lpignore="true"
-                    data-bwignore="true"
-                  />
-                )}
-              </div>
-            </div>
-          );
-        })}
-      </div>
-      <div className="settings-save-row">
-        <span className="settings-save-note">
-          {changedCount > 0
-            ? `${changedCount} unsaved change${changedCount === 1 ? "" : "s"} · applies on the next restart`
-            : "Saved to .env; changes apply on the next restart."}
-        </span>
-        {changedCount > 0 && (
-          <button className="btn" type="button" onClick={() => setValues(initial)}>{"Discard"}</button>
-        )}
-        <ActionButton
-          tone="warn"
-          label={changedCount > 0 ? `Save ${changedCount} change${changedCount === 1 ? "" : "s"}` : "Save"}
-          path="/api/actions/update-server-env"
-          payload={() => ({ values: changed })}
-          disabled={changedCount === 0}
-          onDone={onSaved}
-        />
-      </div>
-    </section>
   );
 }
 
 // --- Identity ---------------------------------------------------------
 
 function IdentitySection() {
+  const { t } = useI18n();
   const [identity, setIdentity] = useState<ServerIdentity | null>(null);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
@@ -292,12 +225,17 @@ function IdentitySection() {
 
   useEffect(() => { void load(); }, []);
 
+  // Tells the shell to re-read identity so the sidebar/tab rebrand at once.
+  function notifyIdentityChanged() {
+    window.dispatchEvent(new Event("telesrv:identity-changed"));
+  }
+
   return (
-    <section className="section-block">
-      <SectionHead title={"Server identity"} />
+    <section id="serversettings-identity" className="section-block scroll-anchor">
+      <SectionHead title={t("serverSettings.identityTitle")} />
       {error && <Alert>{error}</Alert>}
       {!identity ? (
-        <LoadingSurface label={"Loading identity..."} />
+        <LoadingSurface label={t("serverSettings.loadingIdentity")} />
       ) : (
         <div className="card-body identity-card">
           <div className="identity-layout">
@@ -305,38 +243,41 @@ function IdentitySection() {
               {identity.icon_ext && !iconFailed ? (
                 <img
                   className="avatar-photo-img"
-                  src={api.serverIconURL() + `&b=${iconBust}`}
+                  src={api.serverIconURL(iconBust)}
                   alt=""
                   style={{ width: 88, height: 88 }}
                   onError={() => setIconFailed(true)}
                 />
               ) : (
-                <div className="avatar-fallback server-icon-fallback" style={{ width: 88, height: 88 }}>
-                  <ImageOff size={26} />
-                </div>
+                <img
+                  className="avatar-photo-img server-icon-default"
+                  src={withBase("/logo.png")}
+                  alt=""
+                  style={{ width: 88, height: 88 }}
+                />
               )}
               <button
                 className="icon-btn avatar-edit-btn"
                 type="button"
-                aria-label={"Change server icon"}
-                title={"Change server icon"}
+                aria-label={t("serverSettings.changeIcon")}
+                title={t("serverSettings.changeIcon")}
                 onClick={() => setIconModalOpen(true)}
               >
                 <ImagePlus size={14} />
               </button>
             </div>
             <div className="server-identity-fields">
-              <label className="form-field"><span>{"Name"}</span><input value={name} maxLength={128} onChange={(event) => setName(event.target.value)} /></label>
-              <label className="form-field"><span>{"Description"}</span><textarea rows={4} value={description} maxLength={512} onChange={(event) => setDescription(event.target.value)} /></label>
+              <label className="form-field"><span>{t("serverSettings.name")}</span><input value={name} maxLength={128} onChange={(event) => setName(event.target.value)} /></label>
+              <label className="form-field"><span>{t("serverSettings.description")}</span><textarea rows={4} value={description} maxLength={512} onChange={(event) => setDescription(event.target.value)} /></label>
             </div>
           </div>
           <div className="gift-table-actions identity-save-row">
             <ActionButton
               tone="neutral"
-              label={"Save identity"}
+              label={t("serverSettings.saveIdentity")}
               path="/api/actions/set-server-identity"
               payload={() => ({ name, description })}
-              onDone={() => void load()}
+              onDone={() => { notifyIdentityChanged(); void load(); }}
             />
           </div>
         </div>
@@ -345,7 +286,7 @@ function IdentitySection() {
         <ServerIconModal
           hasIcon={!!identity?.icon_ext}
           onClose={() => setIconModalOpen(false)}
-          onDone={() => { setIconBust((n) => n + 1); setIconFailed(false); void load(); }}
+          onDone={() => { notifyIdentityChanged(); setIconBust((n) => n + 1); setIconFailed(false); void load(); }}
         />
       )}
     </section>
@@ -355,11 +296,13 @@ function IdentitySection() {
 // --- Login notifications ------------------------------------------------
 
 // LoginNotificationsSection edits the 777000 login-notification message's
-// per-method (phone/email) template -- a different concern from brand
-// identity above even though both live in the same identity.json (see
-// cmd/telesrv-admin/serversettings.go's handleSetWelcomeMessageTemplatesAPI
-// doc comment), so it gets its own card and its own save action.
+// per-method (phone/email) template and the login-code delivery message — a
+// different concern from brand identity above even though all three live in
+// the same identity.json (see serversettings.go's
+// handleSetWelcomeMessageTemplatesAPI / handleSetLoginCodeMessageTemplateAPI
+// doc comments), so it gets its own card and its own save actions.
 function LoginNotificationsSection() {
+  const { t } = useI18n();
   const [identity, setIdentity] = useState<ServerIdentity | null>(null);
   const [phoneTemplate, setPhoneTemplate] = useState("");
   const [emailTemplate, setEmailTemplate] = useState("");
@@ -384,43 +327,45 @@ function LoginNotificationsSection() {
   const phoneIsOverridden = phoneTemplate.trim() !== "";
   const emailIsOverridden = emailTemplate.trim() !== "";
   const codeIsOverridden = codeTemplate.trim() !== "";
-  // Mirrors the server-side check in handleSetLoginCodeMessageTemplateAPI --
-  // disable the save button instead of letting the operator submit a
+  // Mirrors the server-side check in handleSetLoginCodeMessageTemplateAPI —
+  // keep the save button closed instead of letting the operator submit a
   // template that would silently never deliver the actual OTP code.
   const codeOccurrences = (codeTemplate.match(/\{\{code\}\}/g) ?? []).length;
   const codeTemplateInvalid = codeIsOverridden && codeOccurrences !== 1;
 
   return (
-    <section className="section-block">
-      <SectionHead title={"Login notifications"} />
+    <section id="serversettings-login" className="section-block scroll-anchor">
+      <SectionHead title={t("serverSettings.loginTitle")} />
       {error && <Alert>{error}</Alert>}
       {!identity ? (
-        <LoadingSurface label={"Loading login notification templates..."} />
+        <LoadingSurface label={t("serverSettings.loadingTemplates")} />
       ) : (
         <div className="card-body">
-          <p style={{ color: "var(--muted)", marginTop: 0 }}>
-            {"Sent from the official system account on every completed sign-in. Use "}
+          <p className="muted-lead">
+            {t("serverSettings.loginDescBefore")}
             <code>{"{{server_name}}"}</code>
-            {" to insert the server's configured name."}
+            {t("serverSettings.loginDescAfter")}
           </p>
+          <p className="muted-lead">{t("serverSettings.loginPlaceholders")}</p>
           <label className="form-field">
             <span>
-              {"Phone sign-in template"}
+              {t("serverSettings.phoneTemplate")}
               {" "}
-              {phoneIsOverridden ? <span className="badge good">{"custom"}</span> : <span className="badge">{"default"}</span>}
+              {phoneIsOverridden ? <span className="badge good">{t("serverSettings.custom")}</span> : <span className="badge">{t("serverSettings.default")}</span>}
             </span>
             <textarea
-              rows={4}
+              className="template-textarea"
+              rows={8}
               value={phoneTemplate}
               onChange={(event) => setPhoneTemplate(event.target.value)}
               placeholder={identity.default_welcome_message_phone_template}
             />
           </label>
-          <div className="gift-table-actions">
+          <div className="gift-table-actions template-reset-row">
             <ActionButton
               tone="neutral"
               compact
-              label={"Reset to default"}
+              label={t("serverSettings.resetDefault")}
               path="/api/actions/set-welcome-message-templates"
               payload={() => ({ phone_template: "", email_template: emailTemplate })}
               disabled={!phoneIsOverridden}
@@ -429,22 +374,23 @@ function LoginNotificationsSection() {
           </div>
           <label className="form-field">
             <span>
-              {"Email sign-in template"}
+              {t("serverSettings.emailTemplate")}
               {" "}
-              {emailIsOverridden ? <span className="badge good">{"custom"}</span> : <span className="badge">{"default"}</span>}
+              {emailIsOverridden ? <span className="badge good">{t("serverSettings.custom")}</span> : <span className="badge">{t("serverSettings.default")}</span>}
             </span>
             <textarea
-              rows={4}
+              className="template-textarea"
+              rows={8}
               value={emailTemplate}
               onChange={(event) => setEmailTemplate(event.target.value)}
               placeholder={identity.default_welcome_message_email_template}
             />
           </label>
-          <div className="gift-table-actions">
+          <div className="gift-table-actions template-reset-row">
             <ActionButton
               tone="neutral"
               compact
-              label={"Reset to default"}
+              label={t("serverSettings.resetDefault")}
               path="/api/actions/set-welcome-message-templates"
               payload={() => ({ phone_template: phoneTemplate, email_template: "" })}
               disabled={!emailIsOverridden}
@@ -454,44 +400,45 @@ function LoginNotificationsSection() {
           <div className="gift-table-actions identity-save-row">
             <ActionButton
               tone="neutral"
-              label={"Save login notification templates"}
+              label={t("serverSettings.saveTemplates")}
               path="/api/actions/set-welcome-message-templates"
               payload={() => ({ phone_template: phoneTemplate, email_template: emailTemplate })}
               onDone={() => void load()}
             />
           </div>
-          <p style={{ color: "var(--muted)", marginTop: "1.5em", borderTop: "1px solid var(--line)", paddingTop: "1em" }}>
-            {"Sent from the official system account with every login code (SMS and email alike). Must contain "}
+          <p className="muted-lead code-lead">
+            {t("serverSettings.codeDescBefore")}
             <code>{"{{code}}"}</code>
-            {" exactly once -- that's where the actual code is inserted and bolded. "}
+            {t("serverSettings.codeDescMid")}
             <code>{"{{server_name}}"}</code>
-            {" is optional and may appear any number of times."}
+            {t("serverSettings.codeDescAfter")}
           </p>
           <label className="form-field">
             <span>
-              {"Login-code message template"}
+              {t("serverSettings.codeTemplate")}
               {" "}
-              {codeIsOverridden ? <span className="badge good">{"custom"}</span> : <span className="badge">{"default"}</span>}
+              {codeIsOverridden ? <span className="badge good">{t("serverSettings.custom")}</span> : <span className="badge">{t("serverSettings.default")}</span>}
             </span>
             <textarea
+              className="template-textarea"
               rows={5}
               value={codeTemplate}
               onChange={(event) => setCodeTemplate(event.target.value)}
               placeholder={identity.default_login_code_message_template}
             />
             {codeTemplateInvalid && (
-              <span style={{ color: "var(--danger-text)", fontSize: "0.85em" }}>
+              <span className="field-warning">
                 {codeOccurrences === 0
-                  ? "Must contain {{code}} exactly once -- it is currently missing."
-                  : `Must contain {{code}} exactly once -- it currently appears ${codeOccurrences} times.`}
+                  ? t("serverSettings.codeMissing")
+                  : t("serverSettings.codeCount", { count: codeOccurrences })}
               </span>
             )}
           </label>
-          <div className="gift-table-actions">
+          <div className="gift-table-actions template-reset-row">
             <ActionButton
               tone="neutral"
               compact
-              label={"Reset to default"}
+              label={t("serverSettings.resetDefault")}
               path="/api/actions/set-login-code-message-template"
               payload={() => ({ template: "" })}
               disabled={!codeIsOverridden}
@@ -501,7 +448,7 @@ function LoginNotificationsSection() {
           <div className="gift-table-actions identity-save-row">
             <ActionButton
               tone="neutral"
-              label={"Save login-code message template"}
+              label={t("serverSettings.saveCodeTemplate")}
               path="/api/actions/set-login-code-message-template"
               payload={() => ({ template: codeTemplate })}
               disabled={codeTemplateInvalid}
@@ -514,14 +461,14 @@ function LoginNotificationsSection() {
   );
 }
 
-// autoReason skips the "why is this changing" prompt in favor of a fixed
-// reason -- for the first-run wizard, where there is no prior state to
-// justify changing away from and no one else's icon to be overwriting.
-export function ServerIconModal({ hasIcon, onClose, onDone, autoReason }: { hasIcon: boolean; onClose: () => void; onDone: () => void; autoReason?: string }) {
+// ServerIconModal swaps the identity icon: multipart upload (the same shape
+// handleUploadServerIconAPI expects) or removal. Operates directly with
+// confirm=true — selecting a file is itself the operator's explicit intent.
+export function ServerIconModal({ hasIcon, onClose, onDone }: { hasIcon: boolean; onClose: () => void; onDone: () => void }) {
+  const { t } = useI18n();
   const [file, setFile] = useState<File | null>(null);
   const [previewURL, setPreviewURL] = useState("");
-  const [typedReason, setTypedReason] = useState("");
-  const reason = autoReason ?? typedReason;
+  const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -537,11 +484,11 @@ export function ServerIconModal({ hasIcon, onClose, onDone, autoReason }: { hasI
 
   async function submitUpload() {
     if (!file) {
-      setError("Choose an image file first.");
+      setError(t("serverSettings.chooseIconFirst"));
       return;
     }
     if (!reason.trim()) {
-      setError("Please enter an operation reason");
+      setError(t("action.reasonRequired"));
       return;
     }
     setBusy(true);
@@ -566,7 +513,7 @@ export function ServerIconModal({ hasIcon, onClose, onDone, autoReason }: { hasI
 
   async function submitRemove() {
     if (!reason.trim()) {
-      setError("Please enter an operation reason");
+      setError(t("action.reasonRequired"));
       return;
     }
     setBusy(true);
@@ -588,37 +535,35 @@ export function ServerIconModal({ hasIcon, onClose, onDone, autoReason }: { hasI
 
   return createPortal(
     <div className="modal-backdrop" role="presentation">
-      <section className="modal command-modal" role="dialog" aria-modal="true" aria-label={"Change server icon"}>
+      <section className="modal command-modal" role="dialog" aria-modal="true" aria-label={t("serverSettings.changeIcon")}>
         <div className="modal-head">
           <div>
-            <div className="eyebrow">{"Server identity"}</div>
-            <h2>{"Change server icon"}</h2>
+            <div className="eyebrow">{t("serverSettings.iconModalEyebrow")}</div>
+            <h2>{t("serverSettings.changeIcon")}</h2>
           </div>
-          <button className="icon-btn" type="button" onClick={onClose} disabled={busy} aria-label={"Close"}><X size={15} /></button>
+          <button className="icon-btn" type="button" onClick={onClose} disabled={busy} aria-label={t("common.close")}><X size={15} /></button>
         </div>
         <div className="command-body">
           <label className={`gift-file-picker ${file ? "has-file" : ""}`}>
             <input type="file" accept=".png,.jpg,.jpeg,.webp,.gif,image/png,image/jpeg,image/webp,image/gif" onChange={(event) => setFile(event.target.files?.[0] ?? null)} />
             {previewURL ? <img className="gift-file-icon" src={previewURL} alt="" style={{ objectFit: "cover" }} /> : <ImagePlus size={22} />}
-            <span className="gift-file-copy"><span className="gift-field-label">{"New icon"}</span><strong>{file ? file.name : "Choose a PNG, JPEG, WebP, or GIF image"}</strong></span>
-            <span className="gift-file-action">{file ? "Change file" : "Choose file"}</span>
+            <span className="gift-file-copy"><span className="gift-field-label">{t("serverSettings.newIcon")}</span><strong>{file ? file.name : t("serverSettings.chooseIcon")}</strong></span>
+            <span className="gift-file-action">{file ? t("serverSettings.changeFile") : t("serverSettings.chooseFile")}</span>
           </label>
-          {autoReason === undefined && (
-            <label className="gift-reason-field"><span>{"Audit reason"}</span><input value={typedReason} placeholder={"Briefly describe why the server icon is changing"} onChange={(event) => setTypedReason(event.target.value)} /></label>
-          )}
+          <label className="gift-reason-field"><span>{t("action.reason")}</span><input value={reason} placeholder={t("serverSettings.iconReasonPlaceholder")} onChange={(event) => setReason(event.target.value)} /></label>
           {error && <Alert>{error}</Alert>}
         </div>
         <div className="modal-actions">
-          <button className="btn" type="button" onClick={onClose} disabled={busy}>{"Close"}</button>
+          <button className="btn" type="button" onClick={onClose} disabled={busy}>{t("common.close")}</button>
           {hasIcon && (
             <button className="btn danger icon-text" type="button" onClick={() => void submitRemove()} disabled={busy}>
               {busy ? <Loader2 className="spin" size={15} /> : <Trash2 size={15} />}
-              {"Remove icon"}
+              {t("serverSettings.removeIcon")}
             </button>
           )}
           <button className="btn primary icon-text" type="button" onClick={() => void submitUpload()} disabled={busy}>
             {busy ? <Loader2 className="spin" size={15} /> : <Upload size={15} />}
-            {"Upload icon"}
+            {t("serverSettings.uploadIcon")}
           </button>
         </div>
       </section>
@@ -629,214 +574,94 @@ export function ServerIconModal({ hasIcon, onClose, onDone, autoReason }: { hasI
 
 // --- .env editor -----------------------------------------------------
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-// useAdminRestartWatcher backs the "the admin panel is bouncing itself"
-// flow after Restart/Update/saving the storage step: those actions stop the
-// server and make the admin process exit, and owpengram-ctl starts both again,
-// so from the browser's side this just means polling /api/session until a
-// *different* boot_id answers -- proof a genuinely new process is up, not just
-// that the old one is still slow -- and the server it started is listening
-// (server_ready), then reloading the page. A timeout surfaces as a message with a manual reload button
-// instead of spinning forever if something went wrong server-side.
-// Known owpengram-server startup log lines, mapped to an operator-facing
-// label -- the raw zap lines (phase=reactions elapsed=...) are meant for
-// logs/grep, not for someone watching a restart happen. An unrecognized
-// line still shows verbatim rather than being dropped, so a future log line
-// nobody added a mapping for yet doesn't just vanish from the view.
-const STARTUP_LOG_STEPS: { match: RegExp; label: string }[] = [
-  { match: /telesrv starting/, label: "Starting server process" },
-  { match: /PostgreSQL schema migrated/, label: "Applying database migrations" },
-  { match: /persistence dependencies ready/, label: "Connecting to Postgres" },
-  { match: /blob backend ready/, label: "Connecting to media storage" },
-  { match: /media seed phase complete phase=reactions/, label: "Seeded reactions" },
-  { match: /media seed phase complete phase=sticker_sets/, label: "Seeded sticker sets" },
-  { match: /media seed phase complete phase=effects/, label: "Seeded message effects" },
-  { match: /media seed phase complete phase=emoji_group_icons/, label: "Seeded emoji group icons" },
-  { match: /telesrv service ready/, label: "Server is up and serving" }
-];
-
-function friendlyStartupLogLine(line: string): string {
-  for (const step of STARTUP_LOG_STEPS) {
-    if (step.match.test(line)) return step.label;
-  }
-  return line;
-}
-
-export function useAdminRestartWatcher() {
-  const [waiting, setWaiting] = useState(false);
-  const [timedOut, setTimedOut] = useState(false);
-  const [logLines, setLogLines] = useState<string[]>([]);
-  const cancelled = useRef(false);
-
-  // 5 minutes: a new server may first have to start the embedded PostgreSQL
-  // (downloaded on its very first run), apply pending migrations and, on a
-  // fresh install, run the one-time media seed before it listens. A restart
-  // that genuinely hangs still surfaces via RestartOverlay's dismiss/reload
-  // controls, so a longer timeout only costs patience, never a stuck UI.
-  const watch = useCallback(async (timeoutMs = 300000, options?: { beforeReload?: () => Promise<void> | void }) => {
-    cancelled.current = false;
-    setTimedOut(false);
-    setWaiting(true);
-    setLogLines([]);
-    let baseline = "";
-    try {
-      baseline = (await api.session()).boot_id ?? "";
-    } catch {
-      // Falls through to polling anyway -- worst case it reloads on the
-      // first boot_id it manages to read, which is still correct.
-    }
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (cancelled.current) return;
-      await sleep(1500);
-      try {
-        const session = await api.session();
-        if (session.boot_id && session.boot_id !== baseline && session.server_ready !== false) {
-          // beforeReload runs against the new process (this session read
-          // already proved it's up) and can't fail the reload -- a reload
-          // an operator is staring at a spinner for shouldn't hang on it.
-          if (options?.beforeReload) {
-            await Promise.resolve(options.beforeReload()).catch(() => undefined);
-          }
-          // A restarted server is worth landing on the dashboard for,
-          // regardless of which tab was open when Restart/Update/Finish
-          // setup was clicked -- same replaceState-then-reload pattern
-          // LoginPage's onLogin uses for the same reason. replaceState
-          // (not pushState) so this doesn't add a "the tab that was open
-          // before the restart" entry to browser history either.
-          window.history.replaceState(null, "", "/");
-          window.location.reload();
-          return;
+function EnvGroupPanel({
+  group,
+  values,
+  initialValues,
+  touched,
+  setValues,
+  markTouched,
+  onSaved
+}: {
+  group: EnvGroup;
+  values: Record<string, string>;
+  initialValues: Record<string, string>;
+  touched: Record<string, boolean>;
+  setValues: Dispatch<SetStateAction<Record<string, string>>>;
+  markTouched: (key: string) => void;
+  onSaved: () => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <section className="section-block settings-panel">
+      <SectionHead
+        title={group.title}
+        text={group.description}
+        action={
+          <ActionButton
+            tone="warn"
+            label={t("serverSettings.saveEnv")}
+            path="/api/actions/update-server-env"
+            payload={() => {
+              const changed: Record<string, string> = {};
+              for (const field of group.fields) {
+                const next = values[field.key] ?? "";
+                if (next !== (initialValues[field.key] ?? "") || (field.sensitive && touched[field.key] && next === "")) {
+                  changed[field.key] = next;
+                }
+              }
+              return { values: changed };
+            }}
+            onDone={onSaved}
+          />
         }
-      } catch {
-        // Expected mid-bounce: the old process is dying or the new one
-        // hasn't opened its listener yet. Keep polling.
-      }
-      // Best-effort progress view of the *new* owpengram-server's own log --
-      // read by the admin process still answering this poll, a separate OS
-      // process from whatever is starting up. A failure here (log not
-      // written yet, admin process itself mid-bounce) just leaves the last
-      // known lines on screen instead of clearing them.
-      try {
-        const log = await api.serverStartupLog();
-        if (log.lines && log.lines.length > 0) {
-          setLogLines(log.lines.map(friendlyStartupLogLine));
-        }
-      } catch {
-        // Ignored -- see above.
-      }
-    }
-    setWaiting(false);
-    setTimedOut(true);
-  }, []);
-
-  const dismiss = useCallback(() => {
-    cancelled.current = true;
-    setWaiting(false);
-    setTimedOut(false);
-  }, []);
-
-  return { waiting, timedOut, watch, dismiss, logLines };
-}
-
-// No fixed detail line under the heading on purpose -- "restarting
-// owpengram-server and the admin panel" told the operator nothing they
-// didn't already know from having just clicked Restart/Update/Finish setup.
-// logLines (from useAdminRestartWatcher, polled off the new process's own
-// log) fills that spot instead once there's something real to say -- most
-// of a restart's wall-clock time is the new owpengram-server working
-// through migrations and, on a fresh install, the one-time media seed, and
-// an operator staring at a plain spinner for that long has no way to tell
-// "still working" from "stuck". Only the *current* step is shown by
-// default -- "Connecting to Postgres", not a scrolling transcript of every
-// step so far -- with the full history one click away behind "Show full
-// log" for whoever actually wants it, same collapsed-by-default pattern
-// the .env editor's groups use.
-export function RestartOverlay({ timedOut, onDismiss, logLines }: { timedOut: boolean; onDismiss: () => void; logLines?: string[] }) {
-  const [logExpanded, setLogExpanded] = useState(false);
-  const hasLog = !!logLines && logLines.length > 0;
-  // Before the new process has written its first log line at all -- the
-  // built-in PostgreSQL may still be starting (downloaded on its very first
-  // run) -- a blank spinner with no text reads as stuck rather than "still
-  // working". Say so explicitly instead of showing nothing.
-  const currentStatus = hasLog ? logLines[logLines.length - 1] : (timedOut ? undefined : "Starting...");
-  const log = hasLog && logExpanded && (
-    <ul className="restart-overlay-log">
-      {logLines.map((line, index) => <li key={index}>{line}</li>)}
-    </ul>
-  );
-  const logToggle = hasLog && logLines.length > 1 && (
-    <button
-      className="env-group-toggle restart-overlay-log-toggle"
-      type="button"
-      aria-expanded={logExpanded}
-      onClick={() => setLogExpanded((prev) => !prev)}
-    >
-      <span className="env-group-toggle-text">{logExpanded ? "Hide full log" : "Show full log"}</span>
-      <ChevronDown size={16} className={`env-group-chevron ${logExpanded ? "open" : ""}`} />
-    </button>
-  );
-  return createPortal(
-    <div className="modal-backdrop" role="presentation">
-      <section className="modal command-modal restart-overlay" role="dialog" aria-modal="true" aria-label={timedOut ? "Restart is taking longer than expected" : "Restarting"}>
-        {timedOut ? (
-          <div className="command-body restart-overlay-body">
-            <div className="restart-overlay-badge warn">
-              <RefreshCw size={26} />
-            </div>
-            <h2 className="restart-overlay-heading">{"Still restarting..."}</h2>
-            <Alert>{"The admin panel did not come back within the expected time. It may still be building/restarting -- reload manually in a bit, or check the server logs."}</Alert>
-            {currentStatus && <p className="restart-overlay-status">{currentStatus}</p>}
-            {logToggle}
-            {log}
-            <div className="gift-table-actions restart-overlay-actions">
-              <button className="btn" type="button" onClick={onDismiss}>{"Dismiss"}</button>
+      />
+      {group.fields.map((field) => (
+        <div key={field.key} className="form-field env-field">
+          <span className="mono">{field.key}</span>
+          {field.description && <span className="env-field-desc">{field.description}</span>}
+          <div className="env-field-row">
+            <input
+              type={field.sensitive ? "password" : "text"}
+              value={values[field.key] ?? ""}
+              placeholder={field.default_value}
+              onChange={(event) => {
+                setValues((prev) => ({ ...prev, [field.key]: event.target.value }));
+                markTouched(field.key);
+              }}
+            />
+            {field.sensitive && (
               <button
-                className="btn primary"
                 type="button"
+                className="btn compact-btn"
                 onClick={() => {
-                  window.history.replaceState(null, "", "/");
-                  window.location.reload();
+                  setValues((prev) => ({ ...prev, [field.key]: "" }));
+                  markTouched(field.key);
                 }}
               >
-                {"Reload now"}
+                {t("common.clear")}
               </button>
-            </div>
+            )}
           </div>
-        ) : (
-          <div className="command-body restart-overlay-body">
-            <div className="restart-overlay-badge">
-              <RefreshCw size={26} className="restart-overlay-spin" />
-            </div>
-            <h2 className="restart-overlay-heading">{"Restarting"}</h2>
-            <div className="loader-bar restart-overlay-progress" />
-            {currentStatus && <p className="restart-overlay-status">{currentStatus}</p>}
-            {logToggle}
-            {log}
-          </div>
-        )}
-      </section>
-    </div>,
-    document.body
+        </div>
+      ))}
+    </section>
   );
 }
+
+// --- Services tab (read-only status probes) ----------------------------
 
 type LiveTone = "good" | "warn" | "danger" | "idle";
 
 function liveDotIcon(tone: LiveTone) {
   switch (tone) {
     case "good": return <CircleCheck size={15} />;
-    case "warn": return <Loader2 className="spin" size={15} />;
     case "danger": return <CircleX size={15} />;
-    default: return <CircleOff size={15} />;
+    case "idle": return <CircleOff size={15} />;
+    default: return <Loader2 className="spin" size={15} />;
   }
 }
 
-// ServiceCard renders one live status tile -- a local process -- with a
-// status pill (dot + label) and up to one detail line.
 function ServiceCard({
   icon,
   name,
@@ -844,7 +669,7 @@ function ServiceCard({
   statusLabel,
   detail
 }: {
-  icon: React.ReactNode;
+  icon: ReactNode;
   name: string;
   tone: LiveTone;
   statusLabel: string;
@@ -855,7 +680,7 @@ function ServiceCard({
       <div className="service-card-icon">{icon}</div>
       <div className="service-card-body">
         <div className="service-card-name">{name}</div>
-        <div className="service-card-detail">{detail ?? " "}</div>
+        <div className="service-card-detail">{detail ?? "\u00a0"}</div>
       </div>
       <div className="service-card-status">
         {liveDotIcon(tone)}
@@ -865,191 +690,107 @@ function ServiceCard({
   );
 }
 
-// Live polling cadence for the Services tab. Fast enough that a
-// Restart/Update's effect on the process cards feels immediate.
-const LIVE_POLL_MS = 4000;
+const dockerServiceIcon: Record<string, ReactNode> = {
+  postgres: <Database size={18} />,
+  redis: <Layers size={18} />
+};
 
-// UpdateButton is a two-state control: "Check updates" (a plain git fetch +
-// commit count, no side effects) until a check finds the branch behind its
-// upstream, at which point it becomes "Update (<N>)" -- an ActionButton
-// running the real git pull + rebuild + restart through the same
-// reason/dry-run/confirm flow as Restart beside it. The check is not the
-// gate: it only reports how far behind the branch is, and pulling somebody
-// else's commits and relaunching the deployment deserves the same recorded
-// reason as every other action here. Auto-checks once on mount so the button
-// reflects reality without an operator having to click twice.
-function UpdateButton({ onUpdateStarted }: { onUpdateStarted: () => void }) {
-  const [behind, setBehind] = useState<number | null>(null);
-  const [message, setMessage] = useState("");
-  const [busy, setBusy] = useState(false);
+// dockerTone/dockerStatusLabel map `docker compose ps` output onto the same
+// card tones the reachability probes use: a container that is not running (or
+// is unhealthy) is a real problem; `starting` is transient, not a failure.
+function dockerTone(service: DockerService): LiveTone {
+  const state = service.state.toLowerCase();
+  const health = service.health.toLowerCase();
+  if (state !== "running") return "danger";
+  if (health === "unhealthy") return "danger";
+  if (health === "starting") return "warn";
+  return "good";
+}
+
+function dockerStatusLabel(service: DockerService): string {
+  const state = service.state.toLowerCase();
+  if (state !== "running") return service.state || "stopped";
+  if (service.health) return service.health.charAt(0).toUpperCase() + service.health.slice(1);
+  return "Running";
+}
+
+// ServicesTab reports reachability of the pieces this deployment depends on.
+// Unlike the reference there is no process/docker control to watch (restart is
+// a deploy script), so the screen is deliberately static-but-refreshable and
+// reads at a glance rather than being polled against an upcoming bounce. The
+// Compose container list is best-effort: the admin console normally runs
+// without a Docker socket, so an unavailable list is explained, not alarmed on.
+function ServicesTab() {
+  const { t } = useI18n();
+  const [status, setStatus] = useState<ServerStatus | null>(null);
   const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
 
-  const check = useCallback(async () => {
-    setBusy(true);
+  async function load(showSpinner: boolean) {
+    if (showSpinner) setBusy(true);
     setError("");
-    setMessage("");
     try {
-      const result = await api.checkServerUpdates();
-      setBehind(result.commits_behind);
-      setMessage(result.commits_behind > 0
-        ? `${result.commits_behind} new commit${result.commits_behind === 1 ? "" : "s"} pulled from GitHub.`
-        : "Already up to date.");
+      setStatus(await api.serverStatus());
     } catch (err) {
       setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
-  }, []);
-
-  useEffect(() => { void check(); }, [check]);
-
-  const commits = behind ?? 0;
-  const hasUpdates = commits > 0;
-
-  if (hasUpdates) {
-    return (
-      <ActionButton
-        compact
-        tone="danger"
-        icon={<Download size={15} />}
-        label={`Update (${commits})`}
-        path="/api/actions/update-server"
-        payload={() => ({})}
-        onDone={onUpdateStarted}
-      />
-    );
   }
 
-  return (
-    <button
-      className="btn compact-btn icon-text"
-      type="button"
-      disabled={busy}
-      title={error || message || undefined}
-      onClick={() => void check()}
-    >
-      {busy ? <Loader2 className="spin" size={15} /> : <RefreshCw size={15} />}
-      {"Check updates"}
-    </button>
-  );
-}
+  useEffect(() => { void load(false); }, []);
 
-function ServicesTab() {
-  const [status, setStatus] = useState<ServerStatus | null>(null);
-  const [statusError, setStatusError] = useState("");
-  const [host, setHost] = useState<DashboardResponse | null>(null);
-  const restartWatcher = useAdminRestartWatcher();
-  const { update } = useServerUpdate();
-  const pausedRef = useRef(false);
-  pausedRef.current = restartWatcher.waiting;
-
-  const load = useCallback(async () => {
-    if (pausedRef.current) return;
-    try {
-      setStatus(await api.serverStatus());
-      setStatusError("");
-    } catch (err) {
-      setStatusError(errorMessage(err));
-    }
-    // Host load comes with the overview's data; a failure just hides it.
-    api.dashboard().then(setHost).catch(() => undefined);
-  }, []);
-
-  useEffect(() => {
-    void load();
-    const id = window.setInterval(() => void load(), LIVE_POLL_MS);
-    return () => window.clearInterval(id);
-  }, [load]);
-
-  const loading = status === null && !statusError;
-  const allUp = Boolean(status?.ServerAlive && status?.AdminAlive);
-  const snap = host?.host;
-  const history = host?.host_history ?? [];
-  const memPct = snap?.Ready && snap.MemTotalBytes > 0 ? (snap.MemUsedBytes / snap.MemTotalBytes) * 100 : 0;
-  const diskPct = snap?.Ready && snap.DiskReady && snap.DiskTotalBytes > 0 ? ((snap.DiskTotalBytes - snap.DiskFreeBytes) / snap.DiskTotalBytes) * 100 : 0;
-  const releaseUpdate = update?.available ? update.latest : undefined;
+  const serviceState = (health?: { configured: boolean; ok: boolean; error?: string }): { tone: LiveTone; statusLabel: string; detail?: string } => {
+    if (!health?.configured) return { tone: "idle", statusLabel: t("serverSettings.serviceUnconfigured") };
+    if (health.ok) return { tone: "good", statusLabel: t("serverSettings.running") };
+    return { tone: "danger", statusLabel: t("serverSettings.serviceDown"), detail: health.error };
+  };
 
   return (
-    <>
-      {statusError && <Alert>{statusError}</Alert>}
-      {loading ? (
-        <LoadingSurface label={"Loading service status..."} />
+    <section id="serversettings-services" className="section-block scroll-anchor">
+      <SectionHead
+        title={t("serverSettings.servicesTitle")}
+        text={t("serverSettings.servicesHint")}
+        action={
+          <button className="btn compact-btn icon-text" type="button" disabled={busy} onClick={() => void load(true)}>
+            {busy ? <Loader2 size={15} className="spin" /> : <RefreshCw size={15} />}
+            {t("serverSettings.refresh")}
+          </button>
+        }
+      />
+      {error && <Alert>{error}</Alert>}
+      {!status ? (
+        <LoadingSurface label={t("serverSettings.servicesLoading")} />
       ) : (
-        <>
-          <section className={`status-hero ${allUp ? "up" : "down"}`}>
-            <span className="status-hero-dot" aria-hidden="true" />
-            <div className="status-hero-text">
-              <strong>{allUp ? "Everything is running" : status?.ServerAlive ? "The admin panel is not running" : "The server is stopped"}</strong>
-              {releaseUpdate && <span>{`${releaseUpdate} is available`}</span>}
-            </div>
-            <div className="status-hero-actions">
-              <UpdateButton onUpdateStarted={() => void restartWatcher.watch()} />
-              <ActionButton
-                compact
-                tone="primary"
-                label={"Restart"}
-                path="/api/actions/restart-server"
-                payload={() => ({})}
-                onDone={() => void restartWatcher.watch()}
-              />
-            </div>
-          </section>
-
-          {status && (
-            <section className="section-block settings-panel">
-              <SectionHead title={"Processes"} />
-              <div className="process-list">
-                <ProcessRow name={"Server"} detail={"MTProto, web client, public pages"} alive={status.ServerAlive} pid={status.ServerPID} />
-                <ProcessRow name={"Admin panel"} detail={"This console"} alive={status.AdminAlive} pid={status.AdminPID} />
-                <ProcessRow name={"Supervisor"} detail={"owpengram-ctl, restarts the others"} alive={status.CtlAlive} pid={status.CtlPID} />
-              </div>
-            </section>
-          )}
-
-          {snap?.Ready && (
-            <div className="status-host">
-              <section className="overview-card">
-                <header className="overview-card-head">
-                  <h2>{"CPU"}</h2>
-                  <span className="overview-value">{`${snap.CPUPercent.toFixed(0)}%`}</span>
-                </header>
-                <Sparkline values={history.map((s) => s.cpu)} max={100} height={52} label={"CPU load, last 15 minutes"} />
-              </section>
-              <section className="overview-card">
-                <header className="overview-card-head">
-                  <h2>{"Memory"}</h2>
-                  <span className="overview-value">{`${formatBytes(String(snap.MemUsedBytes))} / ${formatBytes(String(snap.MemTotalBytes))}`}</span>
-                </header>
-                <Sparkline values={history.map((s) => s.mem)} max={snap.MemTotalBytes || undefined} height={52} tone={memPct >= 90 ? "warn" : "brand"} label={"Memory used, last 15 minutes"} />
-              </section>
-              <section className="overview-card">
-                <header className="overview-card-head">
-                  <h2>{"Disk"}</h2>
-                  <span className="overview-value">{snap.DiskReady ? `${formatBytes(String(snap.DiskFreeBytes))} free` : "—"}</span>
-                </header>
-                <Meter percent={diskPct} />
-                <span className="overview-card-hint">{snap.DiskReady ? `${diskPct.toFixed(0)}% of ${formatBytes(String(snap.DiskTotalBytes))} used` : "No reading yet"}</span>
-              </section>
-            </div>
-          )}
-        </>
+        <div className="service-grid">
+          <ServiceCard
+            icon={<Server size={18} />}
+            name={t("serverSettings.host")}
+            tone="good"
+            statusLabel={t("serverSettings.running")}
+            detail={`${status.host.distro || status.host.hostname} \u00b7 ${status.host.os} ${status.host.arch} \u00b7 go ${status.host.go_version}`}
+          />
+          <ServiceCard
+            icon={<CircleOff size={18} />}
+            name={t("serverSettings.mtproto")}
+            {...serviceState(status.mtproto)}
+          />
+          {status.docker?.services?.map((service) => (
+            <ServiceCard
+              key={service.name}
+              icon={dockerServiceIcon[service.name] ?? <Container size={18} />}
+              name={service.name}
+              tone={dockerTone(service)}
+              statusLabel={dockerStatusLabel(service)}
+            />
+          ))}
+        </div>
       )}
-      {restartWatcher.waiting && <RestartOverlay timedOut={false} onDismiss={restartWatcher.dismiss} logLines={restartWatcher.logLines} />}
-      {restartWatcher.timedOut && <RestartOverlay timedOut={true} onDismiss={restartWatcher.dismiss} logLines={restartWatcher.logLines} />}
-    </>
-  );
-}
-
-function ProcessRow({ name, detail, alive, pid }: { name: string; detail: string; alive: boolean; pid: number }) {
-  return (
-    <div className={`process-row ${alive ? "up" : "down"}`}>
-      <span className="process-dot" aria-hidden="true" />
-      <div className="process-text">
-        <strong>{name}</strong>
-        <span>{detail}</span>
-      </div>
-      <span className="process-pid mono">{alive && pid ? `pid ${pid}` : ""}</span>
-      <span className={`badge ${alive ? "good" : "danger"}`}>{alive ? "Running" : "Stopped"}</span>
-    </div>
+      {status && !status.docker?.available && (
+        <p className="muted-lead">
+          {t("serverSettings.dockerUnavailable", { reason: status.docker?.error || "docker not reachable" })}
+        </p>
+      )}
+    </section>
   );
 }

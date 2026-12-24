@@ -1,220 +1,154 @@
-import { ArrowsRotateRight, ChevronLeft, ChevronRight, Magnifier, Plus } from "@gravity-ui/icons";
+import { BadgeCheck, Bot, ChevronLeft, ChevronRight, Loader2, Plus, RefreshCw, Search } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, errorMessage } from "../api";
-import { Avatar } from "../components/Avatar";
-import { CreateBotModal } from "../components/CreateBotModal";
-import { DataTable, FilterChip, type Column } from "../components/DataTable";
-import { Alert, Badge, PageFrame } from "../components/ui";
+import { Alert, Badge, EmptyRow, Metric, PageFrame, QueryPanel } from "../components/ui";
 import { ScamFakeBadges } from "../components/flags";
-import { displayUsername, formatDate, formatRelative } from "../lib/format";
-import { useDebounced } from "../lib/useDebounced";
+import { Avatar } from "../components/Avatar";
+import { useI18n } from "../i18n";
+import { displayUsername, formatDate } from "../lib/format";
 import type { Navigate } from "../routing";
-import type { BotListResponse, BotRow } from "../types";
-
-type Cursor = { beforeID: number };
-type BotPageSize = 20 | 50 | 100;
-type BotFilter = "verified" | "system" | "user";
-
-// Filters are applied by the server over every bot (and combine with the
-// search), so paging walks the filtered set. The key is the query flag.
-const FILTERS: { key: BotFilter; label: string }[] = [
-  { key: "verified", label: "Verified" },
-  { key: "system", label: "System" },
-  { key: "user", label: "User-made" }
-];
-
-const zeroCursor: Cursor = { beforeID: 0 };
+import type { BotListResponse } from "../types";
+import { CreateBotModal } from "./CreateBotModal";
 
 export function BotsPage({ navigate }: { navigate: Navigate }) {
+  const { t } = useI18n();
   const [q, setQ] = useState("");
-  const [limit, setLimit] = useState<BotPageSize>(50);
+  const [limit, setLimit] = useState("50");
   const [data, setData] = useState<BotListResponse | null>(null);
-  // history holds the cursor used to reach every page before the current
-  // one, so "Previous" can pop back without re-deriving offsets -- keyset
-  // pagination has no notion of "page N" to jump back to otherwise.
-  const [history, setHistory] = useState<Cursor[]>([]);
-  const [cursor, setCursor] = useState<Cursor>(zeroCursor);
+  const [filters, setFilters] = useState({ q: "", limit: "50" });
+  const [cursor, setCursor] = useState(0);
+  const [cursorHistory, setCursorHistory] = useState<number[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [createModalOpen, setCreateModalOpen] = useState(false);
-  const [filters, setFilters] = useState<Set<BotFilter>>(new Set());
-  // Search runs as the operator types, once the input settles.
-  const query = useDebounced(q.trim());
 
-  async function fetchPage(query: string, at: Cursor) {
+  const [createOpen, setCreateOpen] = useState(false);
+
+  async function loadPage(target: number, requestedFilters = filters, resetHistory = false) {
     setBusy(true);
     setError("");
-    const params = new URLSearchParams({ limit: String(limit) });
-    if (query.trim()) {
-      params.set("q", query.trim());
-    }
-    for (const f of FILTERS) if (filters.has(f.key)) params.set(f.key, "1");
-    if (at.beforeID) {
-      params.set("before_id", String(at.beforeID));
+    const params = new URLSearchParams({ limit: requestedFilters.limit });
+    if (requestedFilters.q) {
+      params.set("q", requestedFilters.q);
+    } else if (target > 0) {
+      params.set("before_id", String(target));
     }
     try {
       const result = await api.bots(params);
       setData(result);
-      return result;
+      setFilters(requestedFilters);
+      setCursor(target);
+      if (resetHistory) setCursorHistory([]);
+      return true;
     } catch (err) {
       setError(errorMessage(err));
-      return null;
+      return false;
     } finally {
       setBusy(false);
     }
   }
 
-  async function loadFresh() {
-    setHistory([]);
-    setCursor(zeroCursor);
-    await fetchPage(query, zeroCursor);
+  async function search() {
+    await loadPage(0, { q: q.trim(), limit }, true);
   }
 
-  async function loadNext() {
-    if (!data?.has_more) return;
-    const at = { beforeID: data.next_before_id };
-    const result = await fetchPage(query, at);
-    if (result) {
-      setHistory((prev) => [...prev, cursor]);
-      setCursor(at);
-    }
+  async function nextPage() {
+    if (!data?.listing || !data.has_more) return;
+    if (await loadPage(data.next_before_id)) setCursorHistory((history) => [...history, cursor]);
   }
 
-  async function loadPrev() {
-    if (history.length === 0) return;
-    const at = history[history.length - 1];
-    const result = await fetchPage(query, at);
-    if (result) {
-      setHistory((prev) => prev.slice(0, -1));
-      setCursor(at);
-    }
+  async function previousPage() {
+    const target = cursorHistory[cursorHistory.length - 1];
+    if (target === undefined) return;
+    if (await loadPage(target)) setCursorHistory((history) => history.slice(0, -1));
   }
 
   useEffect(() => {
-    void loadFresh();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, limit, filters]);
+    void loadPage(0, { q: "", limit: "50" }, true);
+  }, []);
 
   const rows = data?.rows ?? [];
-  const canGoPrev = history.length > 0 && !busy;
-  const canGoNext = Boolean(data?.has_more) && !busy;
-  const pageStart = history.length * limit;
-
-  function toggleFilter(key: BotFilter) {
-    setFilters((current) => {
-      const next = new Set(current);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
-  }
-
-  const columns: Column<BotRow>[] = [
-    {
-      key: "name",
-      label: "Bot",
-      sortValue: (row) => row.FirstName || row.Username,
-      render: (row) => (
-        <span className="cell-identity">
-          <Avatar id={row.ID} firstName={row.FirstName} username={row.Username} size={28} />
-          <span>
-            <span>{row.FirstName || displayUsername(row.Username) || "—"}</span>
-            {row.Username && <span className="cell-sub"> {displayUsername(row.Username)}</span>}
-          </span>
-        </span>
-      )
-    },
-    { key: "id", label: "ID", className: "mono muted-cell", sortValue: (row) => row.ID, render: (row) => row.ID },
-    {
-      key: "owner",
-      label: "Owner",
-      className: "mono",
-      sortValue: (row) => row.OwnerUserID,
-      render: (row) => (row.OwnerUserID > 0 ? row.OwnerUserID : <span className="muted-cell">—</span>)
-    },
-    {
-      key: "created",
-      label: "Created",
-      firstDir: "desc",
-      sortValue: (row) => new Date(row.CreatedAt).getTime() || 0,
-      render: (row) => <span title={formatDate(row.CreatedAt)}>{formatRelative(row.CreatedAt)}</span>
-    },
-    {
-      key: "status",
-      label: "Status",
-      render: (row) => (
-        <span className="cell-badges">
-          {row.System && <Badge tone="warn">{"System"}</Badge>}
-          {row.Verified && <Badge tone="good">{"Verified"}</Badge>}
-          <ScamFakeBadges scam={row.Scam} fake={row.Fake} />
-        </span>
-      )
-    }
-  ];
+  const verified = rows.filter((row) => row.Verified).length;
+  const systemCount = rows.filter((row) => row.System).length;
 
   return (
     <PageFrame
-      title={"Bots"}
+      title={t("bots.pageTitle")}
+      eyebrow={data?.listing === false ? t("bots.queryResults") : t("bots.recent")}
       actions={
-        <>
-          <button className="btn primary icon-text" type="button" onClick={() => setCreateModalOpen(true)}>
-            <Plus /> {"Create bot"}
+        <div className="toolbar">
+          <button className="btn" type="button" onClick={() => setCreateOpen(true)}><Plus size={15} /> {t("bots.create")}</button>
+          <button className="btn" type="button" onClick={() => loadPage(cursor)} disabled={busy}>
+            <RefreshCw size={15} /> {t("common.refresh")}
           </button>
-          <button className="icon-btn" type="button" aria-label={"Refresh"} title={"Refresh"} onClick={() => void loadFresh()} disabled={busy}>
-            <ArrowsRotateRight className={busy ? "spin" : undefined} />
-          </button>
-        </>
+        </div>
       }
     >
       {error && <Alert>{error}</Alert>}
-      <div className="list-controls">
-        <label className="searchbox">
-          <Magnifier />
-          <input value={q} onChange={(event) => setQ(event.target.value)} placeholder={"Search by name, username or ID"} aria-label={"Search bots"} />
-        </label>
-        {FILTERS.map((f) => (
-          <FilterChip key={f.key} label={f.label} active={filters.has(f.key)} count={data?.filter_counts?.[f.key]} onToggle={() => toggleFilter(f.key)} />
-        ))}
-      </div>
-      <DataTable
-        columns={columns}
-        rows={rows}
-        rowKey={(row) => row.ID}
-        onRowClick={(row) => navigate(`/bots/${row.ID}`)}
-        loading={busy && !data}
-        empty={query || filters.size > 0 ? "No bots match." : "No bots yet."}
-      />
-      <div className="table-footer">
-        <span>
-          {rows.length > 0 ? `${pageStart + 1}–${pageStart + rows.length}` : ""}
-          {!query && " · newest first"}
-        </span>
-        <div className="pager">
-          <span>{"Rows"}</span>
-          <select value={String(limit)} onChange={(event) => setLimit(Number(event.target.value) as BotPageSize)} aria-label={"Rows per page"}>
-            <option value="20">20</option>
-            <option value="50">50</option>
-            <option value="100">100</option>
-          </select>
-          <button className="icon-btn" type="button" aria-label={"Previous page"} onClick={() => void loadPrev()} disabled={!canGoPrev}>
-            <ChevronLeft />
-          </button>
-          <button className="icon-btn" type="button" aria-label={"Next page"} onClick={() => void loadNext()} disabled={!canGoNext}>
-            <ChevronRight />
-          </button>
-        </div>
+      <div className="metric-row">
+        <Metric label={t("bots.currentPage")} value={String(rows.length)} />
+        <Metric label={t("common.verified")} value={String(verified)} tone="good" />
+        <Metric label={t("bots.system")} value={String(systemCount)} />
       </div>
 
-      {createModalOpen && (
-        <CreateBotModal
-          onClose={() => setCreateModalOpen(false)}
-          // Deliberately does not close the modal -- the token is only ever
-          // shown once, inside ActionButton's own result panel, and closing
-          // immediately would yank it away before it can be copied. The
-          // operator closes both modals manually once they're done with it.
-          onCreated={() => void loadFresh()}
-        />
-      )}
+      {createOpen && <CreateBotModal onClose={() => setCreateOpen(false)} onCreated={() => loadPage(0, { q: "", limit }, true)} />}
+
+      <QueryPanel>
+        <form className="toolbar" onSubmit={(event) => { event.preventDefault(); void search(); }}>
+          <label className="searchbox">
+            <Search size={15} />
+            <input value={q} onChange={(event) => setQ(event.target.value)} placeholder={t("bots.searchPlaceholder")} />
+          </label>
+          <label className="field-inline">
+            <span>{t("common.limit")}</span>
+            <input className="small-input" value={limit} onChange={(event) => setLimit(event.target.value)} type="number" min="1" max="100" />
+          </label>
+          <button className="btn primary icon-text" type="submit" disabled={busy}>
+            {busy ? <Loader2 size={15} className="spin" /> : <Search size={15} />} {t("common.search")}
+          </button>
+          {data?.listing && cursorHistory.length > 0 && (
+            <button className="btn icon-text" type="button" onClick={() => previousPage()} disabled={busy}>
+              <ChevronLeft size={15} /> {t("messages.previousPage")}
+            </button>
+          )}
+          {data?.listing && data.has_more && (
+            <button className="btn icon-text" type="button" onClick={() => nextPage()} disabled={busy}>
+              <ChevronRight size={15} /> {t("messages.nextPage")}
+            </button>
+          )}
+        </form>
+      </QueryPanel>
+
+      <div className="table-wrap">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>{t("bots.botID")}</th>
+              <th>{t("common.username")}</th>
+              <th>{t("common.name")}</th>
+              <th>{t("bots.owner")}</th>
+              <th>{t("common.verified")}</th>
+              <th>{t("bots.type")}</th>
+              <th>{t("account.createdAt")}</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row) => (
+              <tr key={row.ID}>
+                <td className="mono">{row.ID}</td>
+                <td>{displayUsername(row.Username) || "-"}</td>
+                <td><span className="table-identity"><Avatar id={row.ID} label={`${row.FirstName} ${row.LastName}`.trim() || row.Username} />{`${row.FirstName} ${row.LastName}`.trim() || "-"}</span></td>
+                <td className="mono">{row.OwnerUserID > 0 ? row.OwnerUserID : "-"}</td>
+                <td>{row.Verified ? <Badge tone="good"><BadgeCheck size={12} /> {t("common.verified")}</Badge> : <Badge>{t("account.notVerified")}</Badge>} <ScamFakeBadges scam={row.Scam} fake={row.Fake} /></td>
+                <td>{row.System ? <Badge tone="warn">{t("bots.system")}</Badge> : <Badge>{t("bots.user")}</Badge>}</td>
+                <td>{formatDate(row.CreatedAt)}</td>
+                <td><button className="row-link" onClick={() => navigate(`/bots/${row.ID}`)}><Bot size={14} /> {t("common.detail")} <ChevronRight size={14} /></button></td>
+              </tr>
+            ))}
+            {rows.length === 0 && <EmptyRow colSpan={8} />}
+          </tbody>
+        </table>
+      </div>
     </PageFrame>
   );
 }

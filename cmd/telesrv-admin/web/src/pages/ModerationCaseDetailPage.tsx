@@ -1,11 +1,13 @@
-import { ArrowLeft, CheckCircle2, RefreshCw, ShieldCheck } from "../components/icons";
+import { ArrowLeft, CheckCircle2, ExternalLink, MessagesSquare, RefreshCw, ShieldCheck } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { api, errorMessage } from "../api";
-import { Alert, JsonBlock, LoadingSurface, PageFrame, SectionHead, SplitLayout, Summary } from "../components/ui";
-import { ReportEvidence } from "../components/chat/ReportEvidence";
+import { Alert, Badge, EmptyRow, JsonBlock, LoadingSurface, PageFrame, SectionHead, SplitLayout, Summary } from "../components/ui";
+import { useI18n, type TFunction } from "../i18n";
+import { permissionMessagesRead, useCan } from "../permissions";
 import { formatDate } from "../lib/format";
+import { loadPeerNames, peerLabel, userName, type PeerNames } from "../lib/peerNames";
 import type { Navigate } from "../routing";
-import type { ModerationCaseDetail, ModerationReport } from "../types";
+import type { ModerationCaseDetail, ModerationReport, ModerationReportItem } from "../types";
 import {
   CaseSeverity,
   CaseStatus,
@@ -16,6 +18,7 @@ import {
 type DecisionPreset = "no_violation" | "scam" | "fake" | "freeze" | "scam_freeze" | "fake_freeze" | "delete_messages" | "delete_account";
 
 export function ModerationCaseDetailPage({ id, navigate }: { id: number; navigate: Navigate }) {
+  const { t } = useI18n();
   const [detail, setDetail] = useState<ModerationCaseDetail | null>(null);
   const [report, setReport] = useState<ModerationReport | null>(null);
   const [reason, setReason] = useState("");
@@ -25,6 +28,7 @@ export function ModerationCaseDetailPage({ id, navigate }: { id: number; navigat
   const [revokeMessages, setRevokeMessages] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [names, setNames] = useState<PeerNames | null>(null);
 
   function selectReport(next: ModerationReport | null) {
     setReport(next);
@@ -35,6 +39,9 @@ export function ModerationCaseDetailPage({ id, navigate }: { id: number; navigat
       .filter((value) => Number.isSafeInteger(value) && value > 0);
     setMessageIDs(ids.join(", "));
     setOwnerUserID(String(next.ReporterUserID));
+    const userIds = next.Items.map((item) => (item.Peer?.Type === "user" ? Number(item.Peer?.ID ?? 0) : item.AuthorUserID));
+    const channelIds = next.Items.filter((item) => item.Peer?.Type === "channel").map((item) => Number(item.Peer?.ID ?? 0));
+    void loadPeerNames(userIds, channelIds).then(setNames).catch(() => undefined);
   }
 
   async function load() {
@@ -64,8 +71,8 @@ export function ModerationCaseDetailPage({ id, navigate }: { id: number; navigat
     [preset, detail?.Case.Target.Type, messageIDs, ownerUserID, revokeMessages]
   );
   const appealRemedy = useMemo(
-    () => detail ? requiredAppealRemedy(detail) : { actions: [], label: "None", blocked: false },
-    [detail]
+    () => detail ? requiredAppealRemedy(detail, t) : { actions: [], label: t("common.none"), blocked: false },
+    [detail, t]
   );
 
   async function claim() {
@@ -84,16 +91,16 @@ export function ModerationCaseDetailPage({ id, navigate }: { id: number; navigat
 
   async function decide() {
     if (!detail || !reason.trim()) {
-      setError("A review reason is required.");
+      setError(t("moderation.reasonRequired"));
       return;
     }
     if (preset === "delete_messages" && selectedActions.length === 0) {
       setError(detail.Case.Target.Type === "user"
-        ? "Private-message deletion requires valid evidence message IDs and the reporter's owner_user_id."
-        : "Channel-message deletion requires at least one valid evidence message ID.");
+        ? t("moderation.privateDeleteValidation")
+        : t("moderation.channelDeleteValidation"));
       return;
     }
-    if (!window.confirm(`Submit the “${decisionPresetLabel(preset)}” decision? The action will run through the durable action queue.`)) return;
+    if (!window.confirm(t("moderation.confirmDecision", { decision: decisionPresetLabel(t, preset) }))) return;
     setBusy(true);
     setError("");
     try {
@@ -114,10 +121,10 @@ export function ModerationCaseDetailPage({ id, navigate }: { id: number; navigat
 
   async function reviewAppeal(appealID: number, granted: boolean) {
     if (!detail || !reason.trim()) {
-      setError("An appeal review reason is required.");
+      setError(t("moderation.appealReasonRequired"));
       return;
     }
-    if (!window.confirm(granted ? "Grant this appeal?" : "Deny this appeal?")) return;
+    if (!window.confirm(granted ? t("moderation.confirmGrantAppeal") : t("moderation.confirmDenyAppeal"))) return;
     setBusy(true);
     try {
       const result = await api.reviewModerationAppeal(id, appealID, {
@@ -136,7 +143,7 @@ export function ModerationCaseDetailPage({ id, navigate }: { id: number; navigat
   }
 
   if (error && !detail) return <Alert>{error}</Alert>;
-  if (!detail) return <LoadingSurface label={"Loading moderation case…"} />;
+  if (!detail) return <LoadingSurface label={t("moderation.loadingCase")} />;
   const item = detail.Case;
   const canClaim = item.Status === "open" || item.Status === "in_review" || item.Status === "appeal_review";
   const canDecide = (item.Status === "in_review" || item.Status === "action_failed") && Boolean(item.AssignedTo);
@@ -145,15 +152,15 @@ export function ModerationCaseDetailPage({ id, navigate }: { id: number; navigat
 
   return (
     <PageFrame
-      title={`Review case #${item.ID}`}
-      eyebrow={"Moderation / Case detail"}
+      title={t("moderation.caseDetailTitle", { id: item.ID })}
+      eyebrow={t("moderation.caseDetailEyebrow")}
       actions={
         <>
           <button className="btn icon-text" onClick={() => navigate("/moderation")}>
-            <ArrowLeft size={15} /> {"Back to queue"}
+            <ArrowLeft size={15} /> {t("moderation.backToQueue")}
           </button>
           <button className="btn icon-text" onClick={load}>
-            <RefreshCw size={15} /> {"Refresh"}
+            <RefreshCw size={15} /> {t("common.refresh")}
           </button>
         </>
       }
@@ -164,9 +171,9 @@ export function ModerationCaseDetailPage({ id, navigate }: { id: number; navigat
           <div className="stacked-sections">
             <section className="entity-head">
               <div>
-                <div className="entity-title">{moderationTargetLabel(item.Target.Type, item.Target.ID)}</div>
+                <div className="entity-title">{moderationTargetLabel(t, item.Target.Type, item.Target.ID)}</div>
                 <div className="entity-subtitle">
-                  {`Version ${item.Version} · Updated ${formatDate(item.UpdatedAt)}`}
+                  {t("moderation.versionAndUpdated", { version: item.Version, time: formatDate(item.UpdatedAt) })}
                 </div>
               </div>
               <div className="entity-badges">
@@ -175,138 +182,155 @@ export function ModerationCaseDetailPage({ id, navigate }: { id: number; navigat
               </div>
             </section>
             <div className="summary-grid">
-              <Summary label={"Target"} value={moderationTargetLabel(item.Target.Type, item.Target.ID)} mono />
+              <Summary label={t("moderation.target")} value={moderationTargetLabel(t, item.Target.Type, item.Target.ID)} mono />
               <Summary
-                label={"Reports"}
-                value={`${item.ReportCount} reports from ${item.DistinctReporterCount} reporters`}
+                label={t("moderation.reportCount")}
+                value={t("moderation.reportCountValue", {
+                  reports: item.ReportCount,
+                  reporters: item.DistinctReporterCount
+                })}
               />
-              <Summary label={"Reviewer"} value={item.AssignedTo || "-"} />
+              <Summary label={t("moderation.assignee")} value={item.AssignedTo || "-"} />
               <Summary
-                label={"First / latest report"}
+                label={t("moderation.firstAndLatestReport")}
                 value={`${formatDate(item.FirstReportAt)} / ${formatDate(item.LastReportAt)}`}
               />
             </div>
             <section className="section-block">
-              <SectionHead title={"Reported content"} text={"What the reporter sent in, frozen at the moment of the report. Up to the latest 100 reports."} />
-              {detail.ReportIDs.length > 1 && (
-                <nav className="profile-tabs report-tabs" aria-label={"Reports in this case"}>
+              <SectionHead title={t("moderation.evidence")} text={t("moderation.evidenceHint")} />
+              <div className="detail-stack">
+                <div className="toolbar">
                   {detail.ReportIDs.map((reportID, index) => (
                     <button
                       key={reportID}
-                      type="button"
-                      className={report?.ID === reportID ? "active" : ""}
-                      aria-pressed={report?.ID === reportID}
+                      className={`btn${report?.ID === reportID ? " primary" : ""}`}
                       onClick={async () => selectReport(await api.moderationReport(reportID))}
                     >
-                      {`Report ${detail.ReportIDs.length - index}`}
-                      <span className="report-tab-id">{`#${reportID}`}</span>
+                      {t("moderation.reportTab", { index: index + 1, id: reportID })}
                     </button>
                   ))}
-                </nav>
-              )}
-              {report && (
-                <>
-                  <div className="report-meta">
-                    <span className="report-reason">{moderationEnumLabel("reason", report.Reason)}</span>
-                    <span>{`via ${moderationEnumLabel("source", report.Source)}`}</span>
-                    {report.Option && <span className="mono">{report.Option}</span>}
-                    <span>
-                      {"by "}
-                      <button type="button" className="link-btn" onClick={() => navigate(`/accounts/${report.ReporterUserID}`)}>
-                        {`user ${report.ReporterUserID}`}
-                      </button>
-                    </span>
-                    <span>{formatDate(report.CreatedAt)}</span>
-                  </div>
-                  {report.Comment && <blockquote className="report-comment">{report.Comment}</blockquote>}
-                  <ReportEvidence reportID={report.ID} navigate={navigate} />
-                  <details className="evidence-raw">
-                    <summary>{"Raw report data"}</summary>
-                    <JsonBlock value={JSON.stringify(report, null, 2)} />
-                  </details>
-                </>
-              )}
+                </div>
+                {report && (
+                  <>
+                    <div className="summary-grid">
+                      <Summary
+                        label={t("moderation.sourceAndReason")}
+                        value={`${moderationEnumLabel(t, "source", report.Source)} / ${moderationEnumLabel(t, "reason", report.Reason)}`}
+                      />
+                      <Summary label={t("moderation.reporter")} value={String(report.ReporterUserID)} mono />
+                      <Summary label={t("moderation.option")} value={report.Option} mono />
+                      <Summary label={t("common.time")} value={formatDate(report.CreatedAt)} />
+                    </div>
+                    {report.Comment && <p className="about-text">{report.Comment}</p>}
+                    <ReportEvidence t={t} report={report} navigate={navigate} names={names} />
+                  </>
+                )}
+              </div>
             </section>
             <section className="section-block">
-              <SectionHead title={"Decision and action audit"} text={"Actions run idempotently through a lease worker; failures retain their error and attempt count."} />
-              <JsonBlock value={JSON.stringify({ decisions: detail.Decisions, actions: detail.Actions }, null, 2)} />
+              <SectionHead title={t("moderation.decisionAudit")} text={t("moderation.decisionAuditHint")} />
+              <div className="detail-stack">
+                <DecisionAudit t={t} detail={detail} />
+              </div>
             </section>
             {detail.Appeals.length > 0 && (
               <section className="section-block">
-                <SectionHead title={"Appeals"} />
-                <JsonBlock value={JSON.stringify(detail.Appeals, null, 2)} />
+                <SectionHead title={t("moderation.appeals")} />
+                {detail.Appeals.map((appeal) => (
+                  <div className="stacked-sections" key={appeal.ID}>
+                    <div className="summary-grid">
+                      <Summary label={t("moderation.appellant")} value={String(appeal.AppellantUserID)} mono />
+                      <Summary
+                        label={t("moderation.appealStatus")}
+                        value={moderationEnumLabel(t, "appealStatus", appeal.Status)}
+                      />
+                      <Summary
+                        label={t("moderation.previousCaseStatus")}
+                        value={moderationEnumLabel(t, "status", appeal.PreviousCaseStatus)}
+                      />
+                      <Summary label={t("moderation.reviewer")} value={appeal.Reviewer || "-"} />
+                      <Summary label={t("common.time")} value={formatDate(appeal.CreatedAt)} />
+                      <Summary
+                        label={t("moderation.reviewedAt")}
+                        value={appeal.ReviewedAt ? formatDate(appeal.ReviewedAt) : "-"}
+                      />
+                    </div>
+                    {appeal.Text && <p className="about-text">{appeal.Text}</p>}
+                    {appeal.ReviewReason && <p className="about-text">{appeal.ReviewReason}</p>}
+                  </div>
+                ))}
               </section>
             )}
           </div>
         }
         side={
           <section className="action-dock">
-            <div className="dock-title">{"Case actions"}</div>
+            <div className="dock-title">{t("moderation.caseActions")}</div>
             {canClaim && (
               <button className="btn primary icon-text" disabled={busy} onClick={claim}>
-                <ShieldCheck size={15} /> {item.AssignedTo ? "Renew claim" : "Claim case"}
+                <ShieldCheck size={15} /> {item.AssignedTo ? t("moderation.renewClaim") : t("moderation.claimCase")}
               </button>
             )}
             <label className="field">
-              <span>{"Review reason"}</span>
+              <span>{t("moderation.reviewReason")}</span>
               <textarea value={reason} onChange={(event) => setReason(event.target.value)} rows={5} />
             </label>
             <label className="field">
-              <span>{"Decision template"}</span>
+              <span>{t("moderation.decisionPreset")}</span>
               <select value={preset} onChange={(event) => setPreset(event.target.value as DecisionPreset)}>
-                <option value="no_violation">{"No violation (dismiss report)"}</option>
-                <option value="scam">{"Mark as SCAM"}</option>
-                <option value="fake">{"Mark as FAKE"}</option>
-                <option value="freeze">{"Freeze account"}</option>
-                <option value="scam_freeze">{"SCAM + freeze"}</option>
-                <option value="fake_freeze">{"FAKE + freeze"}</option>
-                <option value="delete_messages">{"Delete messages covered by evidence"}</option>
-                <option value="delete_account">{"Delete account"}</option>
+                <option value="no_violation">{t("moderation.preset.noViolation")}</option>
+                <option value="scam">{t("moderation.preset.scam")}</option>
+                <option value="fake">{t("moderation.preset.fake")}</option>
+                <option value="freeze">{t("moderation.preset.freeze")}</option>
+                <option value="scam_freeze">{t("moderation.preset.scamFreeze")}</option>
+                <option value="fake_freeze">{t("moderation.preset.fakeFreeze")}</option>
+                <option value="delete_messages">{t("moderation.preset.deleteMessages")}</option>
+                <option value="delete_account">{t("moderation.preset.deleteAccount")}</option>
               </select>
             </label>
             {preset === "delete_messages" && (
               <>
                 <label className="field">
-                  <span>{"Evidence message IDs (comma-separated)"}</span>
+                  <span>{t("moderation.evidenceMessageIDs")}</span>
                   <input value={messageIDs} onChange={(event) => setMessageIDs(event.target.value)} placeholder="101, 102" />
                 </label>
                 {item.Target.Type === "user" && (
                   <>
                     <label className="field">
-                      <span>{"Private-chat owner_user_id"}</span>
+                      <span>{t("moderation.privateOwnerUserID")}</span>
                       <input value={ownerUserID} onChange={(event) => setOwnerUserID(event.target.value)} inputMode="numeric" />
                     </label>
                     <label className="field checkbox-field">
                       <input type="checkbox" checked={revokeMessages} onChange={(event) => setRevokeMessages(event.target.checked)} />
-                      <span>{"Revoke for both sides"}</span>
+                      <span>{t("moderation.revokeForBoth")}</span>
                     </label>
                   </>
                 )}
-                <Alert>{"The server will verify again that every message ID exists in this case's immutable report evidence."}</Alert>
+                <Alert>{t("moderation.evidenceValidationHint")}</Alert>
               </>
             )}
             {item.Status === "action_failed" && preset === "no_violation" && (
-              <Alert>{"The action was partially executed and cannot be changed directly to no violation. Select a new action to retry while retaining the previous failure audit."}</Alert>
+              <Alert>{t("moderation.failedActionHint")}</Alert>
             )}
             {canDecide && (
               <button className="btn danger icon-text" disabled={busy || !canSubmitDecision} onClick={decide}>
                 <CheckCircle2 size={15} /> {item.Status === "action_failed"
-                  ? "Retry action"
-                  : "Submit decision"}
+                  ? t("moderation.retryAction")
+                  : t("moderation.submitDecision")}
               </button>
             )}
             {pendingAppeal && item.AssignedTo && (
               <>
-                <div className="dock-title">{`Appeal review #${pendingAppeal.ID}`}</div>
-                <Summary label={"Automatic remedy after approval"} value={appealRemedy.label} />
+                <div className="dock-title">{t("moderation.appealReviewTitle", { id: pendingAppeal.ID })}</div>
+                <Summary label={t("moderation.automaticRemedy")} value={appealRemedy.label} />
                 {appealRemedy.blocked && (
-                  <Alert>{"The case contains a completed irreversible deletion. It cannot be marked as approved and restored; deny it or escalate for manual handling."}</Alert>
+                  <Alert>{t("moderation.irreversibleAppealHint")}</Alert>
                 )}
                 <button className="btn" disabled={busy} onClick={() => reviewAppeal(pendingAppeal.ID, false)}>
-                  {"Deny appeal"}
+                  {t("moderation.denyAppeal")}
                 </button>
                 <button className="btn primary" disabled={busy || appealRemedy.blocked} onClick={() => reviewAppeal(pendingAppeal.ID, true)}>
-                  {"Grant appeal"}
+                  {t("moderation.grantAppeal")}
                 </button>
               </>
             )}
@@ -314,6 +338,222 @@ export function ModerationCaseDetailPage({ id, navigate }: { id: number; navigat
         }
       />
     </PageFrame>
+  );
+}
+
+// ReportEvidence renders the report's attached evidence as a table (kind,
+// peer, ids, author) with each frozen snapshot tucked behind a disclosure.
+// Reported messages are shown in full -- body wrapped, media hinted -- and the
+// message itself is one click away in the Messages console when the operator
+// has messages.read. Media held as evidence gets its own small table so an
+// operator can act on it.
+function ReportEvidence({ t, report, navigate, names }: {
+  t: TFunction;
+  report: ModerationReport;
+  navigate: Navigate;
+  names: PeerNames | null;
+}) {
+  const canReadMessages = useCan(permissionMessagesRead);
+  // A message can show up more than once across report items; collapse identical
+  // (kind, peer, id) entries so the evidence list has no duplicates.
+  const evidenceItems = report.Items.filter(
+    (item, index) =>
+      // Service messages (channel created, pinned, etc.) are not the reported
+      // user content and must not show as evidence.
+      !(item.Kind === "message" && messageEvidenceIsService(item.Evidence)) &&
+      report.Items.findIndex(
+        (other) =>
+          other.Kind === item.Kind &&
+          other.ItemID === item.ItemID &&
+          other.SecondaryID === item.SecondaryID &&
+          other.Peer?.Type === item.Peer?.Type &&
+          other.Peer?.ID === item.Peer?.ID
+      ) === index
+  );
+  const kindLabel = (kind: string) => moderationEnumLabel(t, "itemKind", kind);
+  return (
+    <div className="detail-stack">
+      {evidenceItems.map((evidence, index) => {
+        const body = messageEvidenceBody(evidence.Evidence);
+        const media = messageEvidenceMedia(evidence.Evidence);
+        const openLink = messageConsoleLink(report, evidence);
+        const ordinal = report.Items.indexOf(evidence);
+        const holds = report.MediaHolds.filter((hold) => hold.ItemIndex === ordinal);
+        const mediaHold = holds.find((hold) => hold.StorageKey.endsWith(":x")) ?? holds[0];
+        const label =
+          evidence.Kind === "message"
+            ? evidence.Peer?.Type === "channel"
+              ? t("moderation.channelMessage")
+              : t("moderation.privateMessage")
+            : kindLabel(evidence.Kind);
+        return (
+          <div className="evidence-item" key={`${evidence.Kind}-${index}`}>
+            <div className="evidence-head">
+              <span className="evidence-kind">{label}</span>
+              {evidence.Peer && <span className="evidence-chat">{peerLabel(names, evidence.Peer.Type, Number(evidence.Peer.ID))}</span>}
+              {evidence.ItemID ? <span className="evidence-id">{`#${evidence.ItemID}`}</span> : null}
+            </div>
+            <div className="chat-row in">
+              <div className={`chat-bubble${media && !body ? " media-only" : ""}`}>
+                {mediaHold && canReadMessages && mediaHold.Kind === "photo" ? (
+                  <img className="evidence-media-img" src={api.mediaURL(mediaHold.StorageKey)} alt="" loading="lazy" />
+                ) : mediaHold && canReadMessages ? (
+                  <a className="msg-preview-media" href={api.mediaURL(mediaHold.StorageKey)} target="_blank" rel="noreferrer">{t("common.download")}</a>
+                ) : media ? (
+                  <div className="evidence-media-placeholder">{media}</div>
+                ) : null}
+                {body && <div className="chat-text">{body}</div>}
+                <div className="chat-meta">
+                  {evidence.AuthorUserID ? <span>{`${t("messages.fromLabel")} ${userName(names, evidence.AuthorUserID)}`}</span> : null}
+                </div>
+              </div>
+            </div>
+            {(openLink && canReadMessages) && (
+              <div className="evidence-actions">
+                <button className="evidence-open" type="button" onClick={() => navigate(openLink)}>
+                  <ExternalLink size={12} /> {t("moderation.openMessage")}
+                </button>
+              </div>
+            )}
+          </div>
+        );
+      })}
+      {evidenceItems.length === 0 && <div className="empty-panel">{t("common.noResults")}</div>}
+      <details className="section-block">
+        <summary>{t("moderation.rawReportData")}</summary>
+        <JsonBlock value={JSON.stringify({ items: report.Items, media_holds: report.MediaHolds }, null, 2)} />
+      </details>
+    </div>
+  );
+}
+
+// messageEvidenceBody pulls the reported content out of a frozen snapshot so
+// the operator sees what was actually reported instead of having to open the
+// raw JSON disclosure: message items expose their text in `body`,
+// reaction items nest the message under `message.body`, and stories carry the
+// text as `caption`. Anything else has no displayable message.
+function messageEvidenceBody(evidence: unknown): string | null {
+  if (!evidence || typeof evidence !== "object") return null;
+  const snapshot = evidence as Record<string, unknown>;
+  const candidates: unknown[] = [snapshot.body];
+  const message = snapshot.message;
+  if (message && typeof message === "object") {
+    candidates.push((message as Record<string, unknown>).body);
+  }
+  candidates.push(snapshot.caption);
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim()) return candidate;
+  }
+  return null;
+}
+
+// messageEvidenceMedia returns the media kind hint (photo, document, poll, ...)
+// when the snapshot carries media but no body, so an attachment-only reported
+// message still reads as a message instead of an empty cell.
+function messageEvidenceMedia(evidence: unknown): string | null {
+  if (!evidence || typeof evidence !== "object") return null;
+  const snapshot = evidence as Record<string, unknown>;
+  if (snapshot.media && typeof snapshot.media === "object") {
+    const kind = (snapshot.media as Record<string, unknown>).kind;
+    if (typeof kind === "string" && kind) return kind;
+  }
+  return null;
+}
+
+// messageEvidenceIsService reports whether a frozen snapshot is a service
+// message (an `action` such as channel_create) rather than user content.
+function messageEvidenceIsService(evidence: unknown): boolean {
+  if (!evidence || typeof evidence !== "object") return false;
+  return (evidence as Record<string, unknown>).action != null;
+}
+
+// messageConsoleLink deep-links a reported message into the Messages console
+// (both gated by messages.read): private messages were loaded from the
+// reporter's box, so the report's reporter id is the box owner; channel
+// messages address the detail page with the channel peer id. Anything that is
+// not a message item cannot be opened there.
+function messageConsoleLink(report: ModerationReport, evidence: ModerationReportItem): string | null {
+  if (evidence.Kind !== "message" || !evidence.Peer || !evidence.ItemID) return null;
+  if (evidence.Peer.Type === "channel") {
+    return `/messages/groups/detail?channel_id=${evidence.Peer.ID}&msg_id=${evidence.ItemID}`;
+  }
+  if (evidence.Peer.Type === "user" && report.ReporterUserID > 0) {
+    return `/messages/private/detail?owner_user_id=${report.ReporterUserID}&msg_id=${evidence.ItemID}`;
+  }
+  return null;
+}
+
+// DecisionAudit replaces the decisions/actions JSON dump with two tables: the
+// decision record (who decided what, and why) and the durable action queue
+// (status, attempts, last error, and the payload behind a disclosure).
+function DecisionAudit({ t, detail }: { t: TFunction; detail: ModerationCaseDetail }) {
+  return (
+    <div className="detail-stack">
+      <div className="table-wrap">
+        <table className="data-table">
+          <thead><tr>
+            <th>{t("moderation.decisionKind")}</th>
+            <th>{t("audit.actor")}</th>
+            <th>{t("audit.reason")}</th>
+            <th>{t("common.time")}</th>
+          </tr></thead>
+          <tbody>
+            {detail.Decisions.map((decision) => (
+              <tr key={decision.ID}>
+                <td>
+                  <Badge tone={decision.Kind === "violation" ? "warn" : "good"}>
+                    {moderationEnumLabel(t, "kind", decision.Kind)}
+                  </Badge>
+                </td>
+                <td>{decision.Actor || "-"}</td>
+                <td>{decision.Reason || "-"}</td>
+                <td>{formatDate(decision.CreatedAt)}</td>
+              </tr>
+            ))}
+            {detail.Decisions.length === 0 && <EmptyRow colSpan={4} />}
+          </tbody>
+        </table>
+      </div>
+      <div className="dock-title">{t("moderation.actionKind")}</div>
+      <div className="table-wrap">
+        <table className="data-table">
+          <thead><tr>
+            <th>{t("moderation.actionKind")}</th>
+            <th>{t("common.status")}</th>
+            <th>{t("moderation.attempts")}</th>
+            <th>{t("moderation.lastError")}</th>
+            <th>{t("moderation.payload")}</th>
+            <th>{t("common.time")}</th>
+          </tr></thead>
+          <tbody>
+            {detail.Actions.map((action) => (
+              <tr key={action.ID}>
+                <td className="mono">{action.Kind}</td>
+                <td>
+                  <Badge tone={action.Status === "succeeded" ? "good" : action.Status === "failed" ? "danger" : "warn"}>
+                    {moderationEnumLabel(t, "actionStatus", action.Status)}
+                  </Badge>
+                </td>
+                <td>{action.Attempts}</td>
+                <td>{action.LastError || "-"}</td>
+                <td>
+                  {action.Payload && Object.keys(action.Payload).length > 0
+                    ? (
+                      <details>
+                        <summary>{t("moderation.payload")}</summary>
+                        <JsonBlock value={JSON.stringify(action.Payload, null, 2)} />
+                      </details>
+                    )
+                    : "-"}
+                </td>
+                <td>{formatDate(action.CreatedAt)}</td>
+              </tr>
+            ))}
+            {detail.Actions.length === 0 && <EmptyRow colSpan={6} />}
+          </tbody>
+        </table>
+      </div>
+    </div>
   );
 }
 
@@ -360,7 +600,7 @@ function parseMessageIDs(raw: string): number[] {
   return [...new Set(values)];
 }
 
-function requiredAppealRemedy(detail: ModerationCaseDetail): {
+function requiredAppealRemedy(detail: ModerationCaseDetail, t: TFunction): {
   actions: Array<{ kind: string; payload: Record<string, unknown> }>;
   label: string;
   blocked: boolean;
@@ -395,25 +635,25 @@ function requiredAppealRemedy(detail: ModerationCaseDetail): {
   const labels: string[] = [];
   if (flagsActive) {
     actions.push({ kind: "clear_peer_flags", payload: {} });
-    labels.push("Clear SCAM / FAKE");
+    labels.push(t("moderation.remedy.clearFlags"));
   }
   if (freezeActive) {
     actions.push({ kind: "unfreeze_account", payload: {} });
-    labels.push("Unfreeze account");
+    labels.push(t("moderation.remedy.unfreeze"));
   }
-  return { actions, label: labels.join(" + ") || "No recovery action needed", blocked: irreversible };
+  return { actions, label: labels.join(" + ") || t("moderation.remedy.none"), blocked: irreversible };
 }
 
-function decisionPresetLabel(preset: DecisionPreset): string {
-  const labels: Record<DecisionPreset, string> = {
-    no_violation: "No violation (dismiss report)",
-    scam: "Mark as SCAM",
-    fake: "Mark as FAKE",
-    freeze: "Freeze account",
-    scam_freeze: "SCAM + freeze",
-    fake_freeze: "FAKE + freeze",
-    delete_messages: "Delete messages covered by evidence",
-    delete_account: "Delete account"
+function decisionPresetLabel(t: TFunction, preset: DecisionPreset): string {
+  const keys: Record<DecisionPreset, string> = {
+    no_violation: "noViolation",
+    scam: "scam",
+    fake: "fake",
+    freeze: "freeze",
+    scam_freeze: "scamFreeze",
+    fake_freeze: "fakeFreeze",
+    delete_messages: "deleteMessages",
+    delete_account: "deleteAccount"
   };
-  return labels[preset];
+  return t(`moderation.preset.${keys[preset]}`);
 }

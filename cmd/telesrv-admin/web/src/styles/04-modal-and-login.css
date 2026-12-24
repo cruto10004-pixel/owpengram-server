@@ -63,33 +63,6 @@
   gap: 8px;
 }
 
-.add-server-link-modal {
-  width: min(920px, 100%);
-  max-height: min(880px, calc(100vh - 48px));
-}
-
-.add-server-link-field {
-  display: grid;
-  gap: 8px;
-  padding: 14px;
-  background: var(--panel-subtle);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-}
-
-.add-server-link-field textarea {
-  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
-  font-size: 12px;
-  word-break: break-all;
-  resize: vertical;
-}
-
-.add-server-link-hint {
-  margin: 0;
-  color: var(--muted-2);
-  font-size: 12.5px;
-}
-
 .command-body {
   display: grid;
   min-height: 0;
@@ -97,26 +70,6 @@
   gap: 12px;
   overflow: auto;
   padding: 14px 18px;
-}
-
-/* Groups a long form (e.g. minting a collectible username) into clearly
-   labeled steps instead of one flat wall of fields, so it's obvious what's
-   required (username, owner, price) versus optional (marketplace record). */
-.mint-field-group {
-  display: grid;
-  gap: 8px;
-  padding: 12px;
-  background: var(--panel-subtle);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-}
-
-.mint-field-group-label {
-  color: var(--text-soft);
-  font-size: 12px;
-  font-weight: 800;
-  text-transform: uppercase;
-  letter-spacing: .04em;
 }
 
 .command-step {
@@ -203,6 +156,22 @@
   gap: 8px;
 }
 
+/* A label longer than the fixed 92px column wraps to one word per line, which is
+   unreadable -- "Server Stars per 1 Telegram Star" became a four-line stack on a
+   phone. The column also holds short labels the console uses everywhere, so it
+   widens to fit a full label where there is room and collapses to a single
+   column on narrow screens rather than breaking the words up. */
+.result-line {
+  grid-template-columns: minmax(92px, max-content) minmax(0, 1fr);
+}
+
+@media (max-width: 760px) {
+  .result-line {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+}
+
 .result-line span {
   color: var(--muted);
 }
@@ -213,41 +182,6 @@
 
 .result-message {
   color: var(--text-soft);
-}
-
-.secret-reveal {
-  display: grid;
-  gap: 6px;
-  padding: 10px;
-  background: var(--warn-tint);
-  border: 1px solid var(--warn-border);
-  border-radius: var(--radius);
-}
-
-.secret-reveal-label {
-  color: var(--warn);
-  font-size: 12px;
-  font-weight: 800;
-}
-
-.secret-reveal-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.secret-reveal-value {
-  overflow: hidden;
-  flex: 1 1 auto;
-  padding: 6px 10px;
-  color: var(--text-soft);
-  letter-spacing: .12em;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  font-size: 13px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .modal-actions {
@@ -359,22 +293,12 @@
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow);
-  /* The rest of the panel (chrome excluded) is scoped up from the admin
-     panel's normal 13px/dense sizing -- everywhere else on this site is a
-     data-table console meant to be scanned, but this screen is one form,
-     seen once per session, at whatever size someone's monitor happens to
-     be. */
+  /* The rest of the panel is scoped up from the admin panel's normal
+     13px/dense sizing -- everywhere else on this site is a data-table console
+     meant to be scanned, but this screen is one form, seen once per session,
+     at whatever size someone's monitor happens to be. */
   font-size: 15px;
 }
-
-.login-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-
 
 .login-panel .brand-mark {
   width: 44px;
@@ -390,6 +314,21 @@
   font-size: 13px;
 }
 
+.login-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.login-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 .login-chip {
   display: inline-flex;
   min-height: 24px;
@@ -400,6 +339,17 @@
   border: 1px solid var(--brand-tint-border);
   border-radius: 999px;
   font-size: 12px;
+}
+
+.login-copy h1 {
+  margin: 0;
+  color: var(--heading);
+  font-size: 22px;
+}
+
+.login-copy p {
+  margin: 8px 0 0;
+  color: var(--muted);
 }
 
 .form-stack {
@@ -414,132 +364,6 @@
 
 .form-stack input {
   width: 100%;
-}
-
-.login-panel .form-stack input {
-  height: 46px;
-  padding: 0 14px;
-}
-
-.login-panel .btn {
-  min-height: 44px;
-  font-size: 15px;
-}
-
-/* Login form: username and password are two panels of equal width, slid
-   horizontally by translateX on the track rather than shown/hidden, so
-   moving between them reads as one continuous field instead of a page
-   swap. The clipping .login-wizard is what makes the off-screen step
-   invisible; aria-hidden + tabIndex={-1} in the component keep it out of
-   the tab order and screen readers while it's off-screen. */
-.login-wizard {
-  overflow: hidden;
-}
-
-.login-wizard-track {
-  display: flex;
-  transition: transform 220ms ease;
-}
-
-.login-wizard-step {
-  flex: 0 0 100%;
-  min-width: 0;
-}
-
-/* Back sits beside Log in rather than squeezed against the "Password"
-   label -- as a normal-height text+icon button it has a real click target
-   and room to breathe, instead of a 22px icon crowding the label above a
-   400px-wide field. */
-.login-wizard-actions {
-  display: flex;
-  gap: 10px;
-}
-
-.login-wizard-actions .btn.primary {
-  flex: 1 1 auto;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .login-wizard-track {
-    transition: none;
-  }
-}
-
-/* First-run setup wizard (components/SetupWizard.tsx) -- built on the same
-   .login-page/.login-panel shell as the sign-in screen, just wider: this one
-   holds a name+description+icon row and env fields, not two single inputs. */
-.setup-wizard-panel {
-  width: min(640px, 100%);
-  max-height: min(760px, calc(100vh - 48px));
-  overflow-y: auto;
-}
-
-.wizard-steps {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.wizard-steps .command-step {
-  flex: 1 1 0;
-  justify-content: center;
-  min-width: 0;
-  padding: 0 6px;
-  font-size: 12.5px;
-}
-
-.wizard-steps .command-step strong {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.wizard-step-body {
-  display: grid;
-  gap: 14px;
-}
-
-.wizard-step-body > p {
-  margin: 0;
-  color: var(--text-soft);
-}
-
-.wizard-step-body > p.wizard-step-hint {
-  color: var(--muted);
-  font-size: 13px;
-}
-
-.wizard-step-body > p.wizard-welcome-greeting {
-  color: var(--heading);
-  font-size: 24px;
-  font-weight: 800;
-}
-
-.wizard-identity-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 16px;
-}
-
-.wizard-identity-row .server-identity-fields {
-  flex: 1 1 auto;
-  display: grid;
-  gap: 10px;
-}
-
-.wizard-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 10px;
-}
-
-@media (max-width: 560px) {
-  .wizard-steps .command-step strong {
-    display: none;
-  }
-  .wizard-identity-row {
-    flex-direction: column;
-  }
 }
 
 .boot-screen {
@@ -618,6 +442,213 @@
   white-space: nowrap;
 }
 
+.muted {
+  color: var(--muted);
+}
+
+/* A tall command modal with a scrolling body, for forms with long content --
+	e.g. the operator permission editor. The confirm row stays pinned at the
+	bottom instead of being pushed off screen by the checklist. */
+.modal.command-modal.narrow {
+  max-width: 520px;
+}
+
+.operator-identity {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.operator-identity .form-field input {
+  width: 100%;
+  min-width: 0;
+}
+
+.permission-groups {
+  display: grid;
+  max-height: 52vh;
+  overflow-y: auto;
+  gap: 10px;
+  padding: 2px;
+}
+
+.permission-group {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel-subtle);
+}
+
+.permission-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.permission-group-head > div {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+}
+
+.permission-group-head strong {
+  color: var(--heading);
+  font-size: 13px;
+  line-height: 1.25;
+}
+
+.permission-group-head small {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.permission-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 6px 12px;
+}
+
+.permission-item {
+  display: flex;
+  align-items: start;
+  gap: 8px;
+  padding: 8px;
+  cursor: pointer;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  transition: background .12s ease, border-color .12s ease;
+}
+
+.permission-item:hover {
+  background: var(--panel);
+  border-color: var(--line);
+}
+
+.permission-item input[type="checkbox"] {
+  flex: 0 0 auto;
+  width: 15px;
+  height: 15px;
+  margin: 2px 0 0;
+  padding: 0;
+  accent-color: var(--brand);
+  cursor: pointer;
+}
+
+.permission-item input[type="checkbox"]:disabled {
+  cursor: default;
+}
+
+.permission-copy {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+
+.permission-copy strong {
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.permission-copy small {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.permission-item.standalone {
+  margin-top: 4px;
+  border-color: var(--line);
+  background: var(--panel-subtle);
+}
+
+/* Right chips shown in table cells: the human-readable name with the raw
+	permission string as its tooltip. */
+.chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.chip {
+  display: inline-block;
+  max-width: 220px;
+  overflow: hidden;
+  padding: 2px 8px;
+  color: var(--brand-tint-text);
+  background: var(--brand-tint);
+  border: 1px solid var(--brand-tint-border);
+  border-radius: 999px;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chip-row .chip {
+  margin-top: 2px;
+}
+
+/* The operators table reuses the badge styles for status; keep the tiny chip
+	flavour there too since one row can carry several. */
+.status-chip {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.status-chip.good {
+  color: var(--good);
+  background: var(--good-tint);
+  border: 1px solid var(--good-border);
+}
+
+.status-chip.bad {
+  color: var(--danger);
+  background: var(--danger-tint);
+  border: 1px solid var(--danger-border);
+}
+
+/* Audit log page: filters on one line, expandable detail rows, and a wider
+	reason cell that truncates instead of wrapping mid-table. */
+.filter-toolbar {
+  align-items: end;
+}
+
+.filter-toolbar .form-field {
+  min-width: 150px;
+}
+
+.audit-table .truncate {
+  max-width: 340px;
+}
+
+.audit-row .expand-btn {
+  width: 20px;
+  height: 20px;
+  margin-right: 6px;
+  vertical-align: middle;
+}
+
+.audit-detail td {
+  padding: 12px 16px;
+  background: var(--panel-subtle);
+}
+
+.audit-detail .json-block {
+  margin: 0;
+}
+
+.audit-detail .alert {
+  margin-bottom: 10px;
+}
+
 /* The drifting icon field behind the sign-in card. Sits above the blurred orbs
    and below the panel, so the two background layers read as one scene.
    Fills whichever .app-background contains it. */
@@ -634,14 +665,8 @@
   position: absolute;
   top: 0;
   left: 0;
-  /* A safe size until the script lays the field out; an unsized inline SVG
-     would otherwise fill its container's whole width. */
-  width: 32px;
-  height: 32px;
-  opacity: 0.2;
   will-change: transform;
 }
-
 
 /* The background wrapper. On the sign-in screen it fills that screen; behind
    the workspace it is pinned to the viewport so it does not scroll away under
@@ -683,164 +708,4 @@
 .workspace > .content {
   position: relative;
   z-index: 1;
-}
-
-/* ---------------------------------------------------------------------------
-   Sign-in card
-
-   A stage band across the top of the card with the monkey standing on it, the
-   server's identity centred underneath, then the form. The monkey used to sit
-   between the header row and the fields, which cut the card in half and left a
-   hole in the middle of it. Scoped to .login-signin because .login-panel is
-   also the first-run wizard's shell.
-   --------------------------------------------------------------------------- */
-
-.login-panel.login-signin {
-  gap: 18px;
-  /* No padding at the top: the hero band is flush with the card's edges and
-     brings its own. overflow:hidden is what makes the band's corners follow
-     the card's rounding. */
-  padding: 0 30px 30px;
-  overflow: hidden;
-}
-
-.login-hero {
-  position: relative;
-  display: grid;
-  justify-items: center;
-  margin: 0 -30px;
-  padding: 20px 0 0;
-  background:
-    radial-gradient(135% 110% at 50% 8%, var(--brand-tint) 0%, transparent 68%),
-    linear-gradient(180deg, var(--panel-strong) 0%, var(--panel) 100%);
-  border-bottom: 1px solid var(--line);
-}
-
-
-
-/* The light the monkey stands in, and its shadow on the ledge -- both drawn
-   here rather than baked into the animation, so they follow the palette. */
-.login-hero::after {
-  content: "";
-  position: absolute;
-  bottom: 0;
-  left: 50%;
-  width: 150px;
-  height: 16px;
-  transform: translate(-50%, 45%);
-  background: radial-gradient(50% 50% at 50% 50%, rgba(0, 0, 0, 0.45) 0%, transparent 72%);
-  pointer-events: none;
-}
-
-/* Palm fronds tucked into the hero's corners, behind the monkey -- a hint of
-   jungle rather than a scene. Two layers per side (back/front) for depth: the
-   back one a touch smaller and more transparent, the front one closer to the
-   edge and a little stronger, so the corner reads instead of a flat smear. */
-.login-hero-foliage {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  z-index: 0;
-  overflow: hidden;
-  pointer-events: none;
-}
-
-.login-hero-foliage-back path {
-  fill: var(--brand-2);
-  opacity: 0.28;
-}
-
-.login-hero-foliage-front path {
-  fill: var(--brand);
-  opacity: 0.4;
-}
-
-.login-monkey {
-  position: relative;
-  z-index: 1;
-  width: 150px;
-  height: 150px;
-  /* Overlaps the ledge line by a couple of pixels so it reads as standing on
-     it rather than floating above it. */
-  margin-bottom: -4px;
-}
-
-/* lottie's canvas renderer can put a scale transform on its canvas (it sets
-   transform-origin for that) while it re-measures, and for a moment the monkey
-   was drawn over the whole screen. The canvas is pinned to its box with no
-   transform, and every layer is clipped, so it cannot paint outside 150px. */
-.login-monkey canvas {
-  position: absolute;
-  inset: 0;
-  width: 100% !important;
-  height: 100% !important;
-  transform: none !important;
-}
-
-.login-monkey,
-.login-monkey > div {
-  overflow: hidden;
-  contain: paint;
-}
-
-.login-monkey > div {
-  position: absolute;
-  inset: 0;
-}
-
-/* The server's own name and icon, centred under the stage. */
-.login-identity {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 11px;
-  padding-top: 4px;
-}
-
-.login-identity .brand-mark {
-  flex: none;
-  width: 40px;
-  height: 40px;
-  display: grid;
-  place-items: center;
-  overflow: hidden;
-  border-radius: 50%;
-}
-
-.login-identity .brand-mark img {
-  display: block;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-}
-
-.login-identity strong {
-  display: block;
-  font-size: 19px;
-  line-height: 1.15;
-  letter-spacing: -0.01em;
-}
-
-.login-identity small {
-  display: block;
-  margin-top: 3px;
-  color: var(--muted);
-  font-size: 13px;
-}
-
-@media (max-width: 480px) {
-  .login-panel.login-signin {
-    padding: 0 20px 24px;
-  }
-
-  .login-hero {
-    margin: 0 -20px;
-    padding-top: 16px;
-  }
-
-  .login-monkey {
-    width: 118px;
-    height: 118px;
-  }
 }

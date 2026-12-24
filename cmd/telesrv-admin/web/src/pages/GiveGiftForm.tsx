@@ -1,10 +1,10 @@
-import { CheckCircle2, CircleAlert, Gift, Loader2, Sparkles, User, Users } from "../components/icons";
+import { CheckCircle2, CircleAlert, Gift, Loader2, Play, User, Users } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { api, errorMessage } from "../api";
 import { ChannelPicker, UserPicker } from "../components/EntityPicker";
-import { LottiePreview } from "./StarGiftCatalogPage";
 import { Alert, JsonBlock } from "../components/ui";
-import type { AccountRow, ChannelRow, CommandResult, StarGiftCatalogRow, StarGiftCollectibleAttributeRow, StarGiftCollectiblePreview } from "../types";
+import { useI18n } from "../i18n";
+import type { AccountRow, ChannelRow, CommandResult, StarGiftCollectibleAttributeRow, StarGiftCollectiblePreview, StarGiftRow } from "../types";
 
 const SYSTEM_SENDER = "777000";
 
@@ -15,14 +15,14 @@ function attrLabel(attr: StarGiftCollectibleAttributeRow): string {
   return `${attr.name || `#${attr.id}`}${rarity}`;
 }
 
-export function GiveGiftForm({ gift, onDone }: { gift: StarGiftCatalogRow; onDone?: () => void }) {
+export function GiveGiftForm({ gift, onDone }: { gift: StarGiftRow; onDone?: () => void }) {
+  const { t } = useI18n();
   const [kind, setKind] = useState<RecipientKind>("user");
   const [user, setUser] = useState<AccountRow | null>(null);
   const [channel, setChannel] = useState<ChannelRow | null>(null);
   const [message, setMessage] = useState("");
   const [hideName, setHideName] = useState(false);
   const [upgrade, setUpgrade] = useState(false);
-  const [pickAttrs, setPickAttrs] = useState(false);
   const [preview, setPreview] = useState<StarGiftCollectiblePreview | null>(null);
   const [previewError, setPreviewError] = useState("");
   const [modelID, setModelID] = useState("0");
@@ -40,7 +40,6 @@ export function GiveGiftForm({ gift, onDone }: { gift: StarGiftCatalogRow; onDon
   // recipient/sender/message are intentionally preserved for fast re-issuing.
   useEffect(() => {
     setUpgrade(false);
-    setPickAttrs(false);
     setPreview(null);
     setPreviewError("");
     setModelID("0");
@@ -64,9 +63,9 @@ export function GiveGiftForm({ gift, onDone }: { gift: StarGiftCatalogRow; onDon
     return {
       gift_id: gift.GiftID,
       // Gifts are always sent from the official system account (777000).
-      sender_user_id: SYSTEM_SENDER,
-      user_id: kind === "user" ? String(recipientID) : "0",
-      channel_id: kind === "channel" ? String(recipientID) : "0",
+      sender_user_id: Number(SYSTEM_SENDER),
+      user_id: kind === "user" ? recipientID : 0,
+      channel_id: kind === "channel" ? recipientID : 0,
       hide_name: hideName,
       message: message.trim(),
       upgrade: upgradable,
@@ -79,28 +78,21 @@ export function GiveGiftForm({ gift, onDone }: { gift: StarGiftCatalogRow; onDon
   }
 
   const previewPayload = useMemo(() => buildPayload(false), [gift.GiftID, kind, recipientID, message, hideName, upgrade, modelID, patternID, backdropID, reason]);
-  // A dry-run result staged for the *current* form -- editing anything after
-  // it clears result, so this is never stale confirmation of an old choice.
   const canConfirm = result?.dry_run && !result.error;
-
-  function invalidateStaged() {
-    setResult(null);
-    setError("");
-  }
 
   async function run(confirm: boolean) {
     if (recipientID <= 0) {
-      setError("Select a recipient first");
+      setError(t("giveGift.recipientRequired"));
       return;
     }
     if (!reason.trim()) {
-      setError("Please enter an operation reason");
+      setError(t("action.reasonRequired"));
       return;
     }
     setBusy(true);
     setError("");
     try {
-      const commandResult = await api.action("/api/actions/give-star-gift", buildPayload(confirm));
+      const commandResult = await api.action("/api/actions/give-gift", buildPayload(confirm));
       setResult(commandResult);
       if (confirm && !commandResult.error) {
         onDone?.();
@@ -112,130 +104,115 @@ export function GiveGiftForm({ gift, onDone }: { gift: StarGiftCatalogRow; onDon
     }
   }
 
-  // One button drives both steps: the first click stages a dry-run and shows
-  // what would happen, the second (now armed) click confirms it. Anything
-  // edited in between un-arms it, so a stale preview can never be confirmed
-  // by accident.
-  const mainAction = canConfirm ? "confirm" : "dry-run";
-
   return (
-    <div className="give-form">
-      <header className="give-hero">
-        <div className="give-hero-art">
-          <LottiePreview giftID={gift.GiftID} revision={gift.Revision} />
+    <div className="give-gift-form">
+      <div className="give-gift-summary">
+        <Gift size={16} />
+        <div>
+          <strong>{gift.Title || `Gift #${gift.GiftID}`}</strong>
+          <span className="mono">#{gift.GiftID} · ⭐ {gift.Stars}</span>
         </div>
-        <div className="give-hero-info">
-          <span className="give-hero-eyebrow">{"Sending"}</span>
-          <h2>{gift.Title || `Gift #${gift.GiftID}`}</h2>
-          <div className="give-hero-facts">
-            <span className="give-hero-price">{`★ ${Number(gift.Stars).toLocaleString()}`}</span>
-            <span>{`converts to ★ ${Number(gift.ConvertStars).toLocaleString()}`}</span>
-            <span className="mono">{`#${gift.GiftID}`}</span>
-            {!gift.Enabled && <span className="give-hero-off">{"disabled in the store"}</span>}
-          </div>
-          <p>{"Free of charge, delivered from the system account 777000."}</p>
-        </div>
-      </header>
+      </div>
 
-      <section className="give-step">
-        <h3><span>1</span>{"Recipient"}</h3>
-        <div className="give-seg" role="group" aria-label={"Recipient type"}>
-          <button type="button" className={kind === "user" ? "active" : ""} onClick={() => { setKind("user"); invalidateStaged(); }}>
-            <User size={15} /> {"User"}
-          </button>
-          <button type="button" className={kind === "channel" ? "active" : ""} onClick={() => { setKind("channel"); setUpgrade(false); invalidateStaged(); }}>
-            <Users size={15} /> {"Channel"}
-          </button>
-        </div>
-        {kind === "user"
-          ? <UserPicker label={""} value={user} onChange={(row) => { setUser(row); invalidateStaged(); }} />
-          : <ChannelPicker label={""} value={channel} onChange={(row) => { setChannel(row); invalidateStaged(); }} />}
-      </section>
+      <div className="give-gift-tabs" role="group" aria-label={t("giveGift.recipientKind")}>
+        <button type="button" className={`btn ${kind === "user" ? "primary" : ""}`} onClick={() => { setKind("user"); setResult(null); }}>
+          <User size={15} /> {t("giveGift.recipientUser")}
+        </button>
+        <button type="button" className={`btn ${kind === "channel" ? "primary" : ""}`} onClick={() => { setKind("channel"); setUpgrade(false); setResult(null); }}>
+          <Users size={15} /> {t("giveGift.recipientChannel")}
+        </button>
+      </div>
 
-      <section className="give-step">
-        <h3><span>2</span>{"Options"}</h3>
-        {kind === "user" && (
+      {kind === "user"
+        ? <UserPicker label={t("giveGift.pickUser")} value={user} onChange={(row) => { setUser(row); setResult(null); }} />
+        : <ChannelPicker label={t("giveGift.pickChannel")} value={channel} onChange={(row) => { setChannel(row); setResult(null); }} />}
+
+      <label className="form-field">
+        <span>{t("giveGift.sender")}</span>
+        <input value={SYSTEM_SENDER} disabled readOnly />
+        <small className="field-hint">{t("giveGift.senderHint")}</small>
+      </label>
+
+      <label className="form-field">
+        <span>{t("giveGift.message")}</span>
+        <textarea value={message} rows={2} maxLength={128} onChange={(event) => { setMessage(event.target.value); setResult(null); }} placeholder={t("giveGift.messagePlaceholder")} />
+      </label>
+
+      <label className="gift-switch">
+        <input type="checkbox" checked={hideName} onChange={(event) => { setHideName(event.target.checked); setResult(null); }} />
+        <span className="gift-switch-track" aria-hidden="true"><span /></span>
+        <span>{t("giveGift.hideName")}</span>
+      </label>
+
+      {kind === "user" && (
+        <>
           <label className="gift-switch">
-            <input type="checkbox" checked={upgrade} onChange={(event) => { setUpgrade(event.target.checked); if (!event.target.checked) { setPickAttrs(false); setModelID("0"); setPatternID("0"); setBackdropID("0"); } invalidateStaged(); }} />
+            <input type="checkbox" checked={upgrade} onChange={(event) => { setUpgrade(event.target.checked); if (!event.target.checked) { setModelID("0"); setPatternID("0"); setBackdropID("0"); } setResult(null); }} />
             <span className="gift-switch-track" aria-hidden="true"><span /></span>
-            <span>{"Deliver as an upgraded collectible"}</span>
+            <span>{t("giveGift.upgrade")}</span>
           </label>
-        )}
-        {upgrade && previewError && <Alert>{previewError}</Alert>}
-        {upgrade && preview && (
-          <div className="give-attrs">
-            <p className="give-note"><Sparkles size={13} /> {"Model, pattern and backdrop are drawn at random from the published pool."}</p>
-            {!pickAttrs
-              ? <button className="btn compact-btn" type="button" onClick={() => setPickAttrs(true)}>{"Choose specific attributes"}</button>
-              : (
-                <div className="give-attrs-grid">
-                  <label>
-                    <span>{"Model"}</span>
-                    <select value={modelID} onChange={(event) => { setModelID(event.target.value); invalidateStaged(); }}>
-                      <option value="0">{"Random"}</option>
-                      {(preview.models ?? []).map((attr) => <option key={attr.id} value={attr.id}>{attrLabel(attr)}</option>)}
-                    </select>
-                  </label>
-                  <label>
-                    <span>{"Pattern"}</span>
-                    <select value={patternID} onChange={(event) => { setPatternID(event.target.value); invalidateStaged(); }}>
-                      <option value="0">{"Random"}</option>
-                      {(preview.patterns ?? []).map((attr) => <option key={attr.id} value={attr.id}>{attrLabel(attr)}</option>)}
-                    </select>
-                  </label>
-                  <label>
-                    <span>{"Backdrop"}</span>
-                    <select value={backdropID} onChange={(event) => { setBackdropID(event.target.value); invalidateStaged(); }}>
-                      <option value="0">{"Random"}</option>
-                      {(preview.backdrops ?? []).map((attr) => <option key={attr.id} value={attr.id}>{attrLabel(attr)}</option>)}
-                    </select>
-                  </label>
-                </div>
-              )}
-          </div>
-        )}
-        <label className="give-field">
-          <span>{"Message to the recipient (optional)"}</span>
-          <textarea value={message} rows={2} maxLength={128} onChange={(event) => { setMessage(event.target.value); invalidateStaged(); }} placeholder={"Shown with the gift"} />
-        </label>
-        <label className="gift-switch">
-          <input type="checkbox" checked={hideName} onChange={(event) => { setHideName(event.target.checked); invalidateStaged(); }} />
-          <span className="gift-switch-track" aria-hidden="true"><span /></span>
-          <span>{"Hide the sender's name"}</span>
-        </label>
-      </section>
+          {upgrade && <p className="give-gift-upgrade-note">{t("giveGift.upgradeNote")}</p>}
+          {upgrade && previewError && <Alert>{previewError}</Alert>}
+          {upgrade && preview && (
+            <div className="gift-fields-grid give-gift-attrs">
+              <label>
+                <span>{t("giveGift.model")}</span>
+                <select value={modelID} onChange={(event) => { setModelID(event.target.value); setResult(null); }}>
+                  <option value="0">{t("giveGift.random")}</option>
+                  {(preview.models ?? []).map((attr) => <option key={attr.id} value={attr.id}>{attrLabel(attr)}</option>)}
+                </select>
+              </label>
+              <label>
+                <span>{t("giveGift.pattern")}</span>
+                <select value={patternID} onChange={(event) => { setPatternID(event.target.value); setResult(null); }}>
+                  <option value="0">{t("giveGift.random")}</option>
+                  {(preview.patterns ?? []).map((attr) => <option key={attr.id} value={attr.id}>{attrLabel(attr)}</option>)}
+                </select>
+              </label>
+              <label>
+                <span>{t("giveGift.backdrop")}</span>
+                <select value={backdropID} onChange={(event) => { setBackdropID(event.target.value); setResult(null); }}>
+                  <option value="0">{t("giveGift.random")}</option>
+                  {(preview.backdrops ?? []).map((attr) => <option key={attr.id} value={attr.id}>{attrLabel(attr)}</option>)}
+                </select>
+              </label>
+            </div>
+          )}
+        </>
+      )}
 
-      <section className="give-step">
-        <h3><span>3</span>{"Reason"}</h3>
-        <label className="give-field">
-          <span>{"Goes to the audit log"}</span>
-          <textarea value={reason} rows={2} onChange={(event) => { setReason(event.target.value); invalidateStaged(); }} placeholder={"e.g. Giveaway winner, November contest"} />
-        </label>
-      </section>
+      <label className="form-field">
+        <span>{t("action.reason")}</span>
+        <textarea value={reason} rows={2} onChange={(event) => setReason(event.target.value)} placeholder={t("action.reasonPlaceholder")} />
+      </label>
+
+      <div className="command-preview">
+        <div className="preview-head">{t("action.requestPreview")}</div>
+        <JsonBlock value={JSON.stringify(previewPayload, null, 2)} />
+      </div>
 
       {error && <Alert>{error}</Alert>}
       {result && (
-        <div className={`give-result ${result.error ? "bad" : canConfirm ? "staged" : "done"}`}>
-          {result.error ? <CircleAlert size={16} /> : <CheckCircle2 size={16} />}
-          <strong>{result.error ? result.error : canConfirm ? "Checked — press “Confirm and send” to deliver it" : result.message || "Delivered"}</strong>
+        <div className="result-box">
+          <div className="result-title">
+            {result.error ? <CircleAlert size={16} /> : <CheckCircle2 size={16} />}
+            <strong>{result.message || result.error || t("action.result")}</strong>
+          </div>
+          <div className="result-line"><span>{t("action.commandID")}</span><strong>{result.command_id}</strong></div>
+          <div className="result-line"><span>{t("action.status")}</span><strong>{result.status}</strong></div>
+          <div className="result-line"><span>{t("action.dryRun")}</span><strong>{result.dry_run ? t("common.yes") : t("common.no")}</strong></div>
+          {result.details && <JsonBlock value={JSON.stringify(result.details, null, 2)} />}
         </div>
       )}
-      {result?.details && (
-        <details className="raw-details">
-          <summary>{"Details"}</summary>
-          <JsonBlock value={JSON.stringify(result.details, null, 2)} />
-        </details>
-      )}
-      <details className="raw-details">
-        <summary>{"Request JSON"}</summary>
-        <JsonBlock value={JSON.stringify(previewPayload, null, 2)} />
-      </details>
 
-      <div className="give-actions">
-        <span className="give-actions-hint">{canConfirm ? "Step 2 of 2: send it" : "Step 1 of 2: a dry run checks everything first"}</span>
-        <button className={`btn icon-text ${canConfirm ? "primary" : ""}`} type="button" onClick={() => run(mainAction === "confirm")} disabled={busy || recipientID <= 0 || !reason.trim()}>
-          {busy ? <Loader2 size={15} className="spin" /> : <Gift size={15} />}
-          {mainAction === "confirm" ? "Confirm and send" : "Check"}
+      <div className="give-gift-form-actions">
+        <button className="btn icon-text" type="button" onClick={() => run(false)} disabled={busy}>
+          {busy ? <Loader2 size={15} className="spin" /> : <Play size={15} />}
+          {result ? t("action.runAgain") : t("action.runDry")}
+        </button>
+        <button className="btn primary icon-text" type="button" onClick={() => run(true)} disabled={busy || !canConfirm}>
+          <Gift size={15} />
+          {t("giveGift.confirm")}
         </button>
       </div>
     </div>

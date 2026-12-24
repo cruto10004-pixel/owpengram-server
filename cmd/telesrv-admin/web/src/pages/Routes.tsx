@@ -1,212 +1,225 @@
-import type { ReactNode } from "react";
+import { routePermission } from "../nav";
+import { PermissionDenied, usePermissions } from "../permissions";
 import { type Navigate, type RouteState } from "../routing";
 import { AccountDetailPage } from "./AccountDetailPage";
-import { AccountsPage } from "./AccountsPage";
-import { SharedDevicesPage } from "./SharedDevicesPage";
-import { CollectibleUsernameDetailPage } from "./CollectibleUsernameDetailPage";
-import { CollectibleUsernamesPage } from "./CollectibleUsernamesPage";
-import { ChannelDetailPage } from "./ChannelDetailPage";
-import { ChannelsPage } from "./ChannelsPage";
-import { BotDetailPage } from "./BotDetailPage";
-import { BotsPage } from "./BotsPage";
-import { BroadcastsPage } from "./BroadcastsPage";
-import { Dashboard } from "./Dashboard";
-import { MessagesPage } from "./MessagesPage";
-import { StickerSetsPage } from "./StickerSetsPage";
-import { GifCatalogPage } from "./GifCatalogPage";
-import { AdminUsersPage } from "./AdminUsersPage";
-import { AuditLogPage } from "./AuditLogPage";
-import { PremiumPlansPage } from "./PremiumPlansPage";
-import { DonationsPage } from "./DonationsPage";
 import { AccountRatingDetailPage } from "./AccountRatingDetailPage";
 import { AccountRatingsPage } from "./AccountRatingsPage";
-import { StarGiftCatalogPage } from "./StarGiftCatalogPage";
-import { GiveGiftsPage } from "./GiveGiftsPage";
-import { ServerSettingsPage } from "./ServerSettingsPage";
-import { ModerationCaseDetailPage } from "./ModerationCaseDetailPage";
-import { ModerationCasesPage } from "./ModerationCasesPage";
-import { StoragePage } from "./StoragePage";
+import { AccountsPage } from "./AccountsPage";
+import { AdminUsersPage } from "./AdminUsersPage";
+import { AuditLogPage } from "./AuditLogPage";
+import { AuctionsPage } from "./AuctionsPage";
+import { BotDetailPage } from "./BotDetailPage";
+import { BotsPage } from "./BotsPage";
 import { BotVerificationPage } from "./BotVerificationPage";
 import { BotVerificationRequestPage } from "./BotVerificationRequestPage";
+import { BroadcastsPage } from "./BroadcastsPage";
+import { ChannelDetailPage } from "./ChannelDetailPage";
+import { ChannelsPage } from "./ChannelsPage";
+import { CollectiblePhonesPage } from "./CollectiblePhonesPage";
+import { CollectibleUsernameDetailPage } from "./CollectibleUsernameDetailPage";
+import { CollectibleUsernamesPage } from "./CollectibleUsernamesPage";
+import { Dashboard } from "./Dashboard";
+import { DonationsPage } from "./DonationsPage";
+import { EmojiPage } from "./EmojiPage";
+import { GifCatalogPage } from "./GifCatalogPage";
+import { GiftsPage } from "./GiftsPage";
+import { GiveGiftsPage } from "./GiveGiftsPage";
+import { GroupMessageDetailPage } from "./GroupMessageDetailPage";
+import { MessageDetailPage } from "./MessageDetailPage";
+import { MessagesPage } from "./MessagesPage";
+import { ModerationCaseDetailPage } from "./ModerationCaseDetailPage";
+import { ModerationCasesPage } from "./ModerationCasesPage";
+import { NameAuctionsPage } from "./NameAuctionsPage";
+import { NftGiftsPage } from "./NftGiftsPage";
+import { PaymentsPage } from "./PaymentsPage";
+import { PremiumPlansPage } from "./PremiumPlansPage";
+import { PricesPage } from "./PricesPage";
+import { ServerSettingsPage } from "./ServerSettingsPage";
+import { SharedDevicesPage } from "./SharedDevicesPage";
+import { StarsDetailPage } from "./StarsDetailPage";
+import { StarsPage } from "./StarsPage";
+import { StickerSetsPage } from "./StickerSetsPage";
+import { StoragePage } from "./StoragePage";
 import { VerificationDetailPage } from "./VerificationDetailPage";
 import { VerificationPage } from "./VerificationPage";
-import {
-  DonationsHiddenGate,
-  PermissionGate,
-  ThirdPartyVerificationHiddenGate,
-  permissionAccountsRead,
-  permissionAdminsManage,
-  permissionAuditRead,
-  permissionBotVerificationReview,
-  permissionBotsRead,
-  permissionBroadcastsRead,
-  permissionChannelsRead,
-  permissionContentRead,
-  permissionDashboardRead,
-  permissionMessagesRead,
-  permissionModerationReview,
-  permissionPremiumManage,
-  permissionDonationsManage,
-  permissionRatingsRead,
-  permissionServerManage,
-  permissionStarGiftsRead,
-  permissionStarGiftsManage,
-  permissionStorageRead,
-  permissionUsernamesRead,
-  permissionVerificationReview
-} from "../permissions";
 
 export function Routes({ route, navigate }: { route: RouteState; navigate: Navigate }) {
-  // Every section is wrapped in the right it needs. Without this the page
-  // rendered, fired its request, and showed the backend's "permission X is
-  // required" as a red bar over an empty table -- an error where a refusal
-  // belongs. Gating here means the request is never made either.
-  const gate = (permission: string, node: ReactNode) => (
-    <PermissionGate navigate={navigate} permission={permission}>{node}</PermissionGate>
-  );
+  // One gate for the whole surface, decided by the nav table, instead of a
+  // PermissionGate around each of the forty branches below. Those wrappers were
+  // added one at a time and a dozen sections never got one, so a session
+  // without accounts.read still saw Accounts in the sidebar and then got a bare
+  // 403 from every endpoint on the page instead of the explanation
+  // PermissionDenied exists to give. Deriving the answer from the same table
+  // the sidebar renders makes the two impossible to disagree.
+  const required = routePermission(route.path);
+  const { can } = usePermissions();
+  if (required && !can(required)) {
+    return <PermissionDenied permission={required} />;
+  }
+  return <RouteView route={route} navigate={navigate} />;
+}
+
+function RouteView({ route, navigate }: { route: RouteState; navigate: Navigate }) {
   const accountID = route.path.match(/^\/accounts\/(\d+)$/)?.[1];
   const channelID = route.path.match(/^\/channels\/(\d+)$/)?.[1];
   const botID = route.path.match(/^\/bots\/(\d+)$/)?.[1];
   const moderationCaseID = route.path.match(/^\/moderation\/(\d+)$/)?.[1];
   // int64 ids stay strings so large values never lose precision.
   const collectibleUsernameID = route.path.match(/^\/collectible-usernames\/(\d+)$/)?.[1];
+  const ratingUserID = route.path.match(/^\/account-ratings\/(\d+)$/)?.[1];
   const verificationID = route.path.match(/^\/verification\/(\d+)$/)?.[1];
-  const accountRatingUserID = route.path.match(/^\/account-ratings\/(\d+)$/)?.[1];
   // Third-party verification: a separate section with its own rights, matched before
   // the official one so neither prefix can shadow the other.
   const botVerificationRequestID = route.path.match(/^\/bot-verification\/(\d+)$/)?.[1];
   if (botVerificationRequestID) {
-    return (
-      <ThirdPartyVerificationHiddenGate navigate={navigate}>
-        <PermissionGate navigate={navigate} permission={permissionBotVerificationReview}>
-          <BotVerificationRequestPage id={botVerificationRequestID} navigate={navigate} />
-        </PermissionGate>
-      </ThirdPartyVerificationHiddenGate>
-    );
+    return <BotVerificationRequestPage id={botVerificationRequestID} navigate={navigate} />;
   }
   if (route.path === "/bot-verification") {
-    return (
-      <ThirdPartyVerificationHiddenGate navigate={navigate}>
-        <PermissionGate navigate={navigate} permission={permissionBotVerificationReview}>
-          <BotVerificationPage navigate={navigate} />
-        </PermissionGate>
-      </ThirdPartyVerificationHiddenGate>
-    );
+    return <BotVerificationPage navigate={navigate} />;
   }
-  // The detail match has to be tested before the exact "/verification" branch, and
-  // the whole section is wrapped in the permission gate so a direct URL explains
-  // itself instead of rendering an empty queue.
+  // The detail match has to be tested before the exact "/verification" branch.
   if (verificationID) {
-    return (
-      <PermissionGate navigate={navigate} permission={permissionVerificationReview}>
-        <VerificationDetailPage id={verificationID} navigate={navigate} />
-      </PermissionGate>
-    );
+    return <VerificationDetailPage id={verificationID} navigate={navigate} />;
   }
   if (route.path === "/verification") {
-    return (
-      <PermissionGate navigate={navigate} permission={permissionVerificationReview}>
-        <VerificationPage navigate={navigate} />
-      </PermissionGate>
-    );
-  }
-  if (collectibleUsernameID) {
-    return gate(permissionUsernamesRead, <CollectibleUsernameDetailPage id={collectibleUsernameID} navigate={navigate} />);
-  }
-  if (route.path === "/collectible-usernames") {
-    return gate(permissionUsernamesRead, <CollectibleUsernamesPage navigate={navigate} />);
-  }
-  if (route.path === "/storage") {
-    return gate(permissionStorageRead, <StoragePage navigate={navigate} />);
-  }
-  if (accountID) {
-    return gate(permissionAccountsRead, <AccountDetailPage id={Number(accountID)} navigate={navigate} initialTab={route.search.get("tab")} />);
-  }
-  if (channelID) {
-    return gate(permissionChannelsRead, <ChannelDetailPage id={Number(channelID)} navigate={navigate} initialTab={route.search.get("tab")} />);
-  }
-  if (botID) {
-    return gate(permissionBotsRead, <BotDetailPage id={Number(botID)} navigate={navigate} />);
-  }
-  if (moderationCaseID) {
-    return gate(permissionModerationReview, <ModerationCaseDetailPage id={Number(moderationCaseID)} navigate={navigate} />);
-  }
-  if (route.path === "/accounts/shared-devices") {
-    return gate(permissionAccountsRead, <SharedDevicesPage navigate={navigate} />);
-  }
-  if (route.path === "/accounts") {
-    return gate(permissionAccountsRead, <AccountsPage navigate={navigate} />);
-  }
-  if (route.path === "/channels") {
-    return gate(permissionChannelsRead, <ChannelsPage navigate={navigate} />);
-  }
-  if (route.path === "/bots") {
-    return gate(permissionBotsRead, <BotsPage navigate={navigate} />);
-  }
-  if (route.path === "/moderation") {
-    return gate(permissionModerationReview, <ModerationCasesPage navigate={navigate} />);
-  }
-  if (route.path === "/broadcasts") {
-    return gate(permissionBroadcastsRead, <BroadcastsPage />);
-  }
-  if (route.path === "/emoji") {
-    return gate(permissionContentRead, <StickerSetsPage kind="emoji" />);
-  }
-	if (route.path === "/stickers") {
-		return gate(permissionContentRead, <StickerSetsPage kind="stickers" />);
-	}
-  if (route.path === "/gif-catalog") {
-    return gate(permissionContentRead, <GifCatalogPage />);
+    return <VerificationPage navigate={navigate} />;
   }
   if (route.path === "/admin-users") {
-    return (
-      <PermissionGate navigate={navigate} permission={permissionAdminsManage}>
-        <AdminUsersPage />
-      </PermissionGate>
-    );
+    return <AdminUsersPage />;
   }
   if (route.path === "/audit-log") {
-    return gate(permissionAuditRead, <AuditLogPage />);
-  }
-  if (route.path === "/premium") {
-    return gate(permissionPremiumManage, <PremiumPlansPage />);
+    return <AuditLogPage />;
   }
   if (route.path === "/donations") {
-    return (
-      <DonationsHiddenGate navigate={navigate}>
-        {gate(permissionDonationsManage, <DonationsPage />)}
-      </DonationsHiddenGate>
-    );
+    return <DonationsPage navigate={navigate} />;
   }
-  if (accountRatingUserID) {
-    return gate(permissionRatingsRead, <AccountRatingDetailPage userID={accountRatingUserID} navigate={navigate} />);
+  if (route.path === "/prices") {
+    return <PricesPage navigate={navigate} />;
   }
-  if (route.path === "/account-ratings") {
-    return gate(permissionRatingsRead, <AccountRatingsPage navigate={navigate} />);
-  }
-  if (route.path === "/star-gift-catalog") {
-    return gate(permissionStarGiftsRead, <StarGiftCatalogPage />);
-  }
-  if (route.path === "/give-gifts") {
-    return gate(permissionStarGiftsManage, <GiveGiftsPage />);
+  if (route.path === "/payments") {
+    return <PaymentsPage />;
   }
   if (route.path === "/server-settings") {
+    return <ServerSettingsPage search={route.search} />;
+  }
+  const starsUserID = route.path.match(/^\/stars\/(\d+)$/)?.[1];
+  if (starsUserID) {
+    return <StarsDetailPage userID={starsUserID} navigate={navigate} />;
+  }
+  if (route.path === "/stars") {
+    return <StarsPage navigate={navigate} />;
+  }
+  if (collectibleUsernameID) {
+    return <CollectibleUsernameDetailPage id={collectibleUsernameID} navigate={navigate} />;
+  }
+  if (ratingUserID) {
+    return <AccountRatingDetailPage userID={ratingUserID} navigate={navigate} />;
+  }
+  if (route.path === "/collectible-usernames") {
+    return <CollectibleUsernamesPage navigate={navigate} />;
+  }
+  if (route.path === "/collectible-phones") {
+    return <CollectiblePhonesPage navigate={navigate} />;
+  }
+  if (route.path === "/nft-gifts") {
+    return <NftGiftsPage navigate={navigate} />;
+  }
+  if (route.path === "/name-auctions") {
+    return <NameAuctionsPage />;
+  }
+  if (route.path === "/account-ratings") {
+    return <AccountRatingsPage navigate={navigate} />;
+  }
+  if (route.path === "/storage") {
+    return <StoragePage navigate={navigate} />;
+  }
+  if (route.path === "/monetization" || route.path === "/premium" || route.path === "/star-issue") {
+    // "/star-issue" used to be a page of its own holding a single button. That
+    // button lives on the Stars & Premium page now, so the old URL opens the
+    // same place instead of falling through to the dashboard.
+    return <PremiumPlansPage navigate={navigate} />;
+  }
+  if (accountID) {
+    return <AccountDetailPage id={Number(accountID)} navigate={navigate} />;
+  }
+  if (channelID) {
+    return <ChannelDetailPage id={Number(channelID)} navigate={navigate} />;
+  }
+  if (botID) {
+    return <BotDetailPage id={Number(botID)} navigate={navigate} />;
+  }
+  if (moderationCaseID) {
+    return <ModerationCaseDetailPage id={Number(moderationCaseID)} navigate={navigate} />;
+  }
+  if (route.path === "/accounts") {
+    return <AccountsPage navigate={navigate} />;
+  }
+  if (route.path === "/accounts/shared-devices") {
+    return <SharedDevicesPage navigate={navigate} />;
+  }
+  if (route.path === "/channels") {
+    return <ChannelsPage navigate={navigate} />;
+  }
+  if (route.path === "/bots") {
+    return <BotsPage navigate={navigate} />;
+  }
+  if (route.path === "/broadcasts") {
+    return <BroadcastsPage />;
+  }
+  if (route.path === "/moderation") {
+    return <ModerationCasesPage navigate={navigate} />;
+  }
+  if (route.path === "/emoji/documents") {
+    return <EmojiPage navigate={navigate} />;
+  }
+  if (route.path === "/emoji") {
+    return <StickerSetsPage kind="emoji" navigate={navigate} />;
+  }
+  if (route.path === "/stickers") {
+    return <StickerSetsPage kind="stickers" navigate={navigate} />;
+  }
+  if (route.path === "/gif-catalog") {
+    return <GifCatalogPage navigate={navigate} />;
+  }
+  if (route.path === "/gifts") {
+    return <GiftsPage navigate={navigate} />;
+  }
+  if (route.path === "/give-gifts") {
+    return <GiveGiftsPage navigate={navigate} />;
+  }
+  if (route.path === "/auctions") {
+    return <AuctionsPage navigate={navigate} />;
+  }
+  if (route.path === "/messages/detail" || route.path === "/messages/private/detail") {
     return (
-      <PermissionGate navigate={navigate} permission={permissionServerManage}>
-        <ServerSettingsPage />
-      </PermissionGate>
+      <MessageDetailPage
+        ownerUserID={Number(route.search.get("owner_user_id") || "0")}
+        msgID={Number(route.search.get("msg_id") || "0")}
+        navigate={navigate}
+      />
+    );
+  }
+  if (route.path === "/messages/groups/detail") {
+    return (
+      <GroupMessageDetailPage
+        channelID={Number(route.search.get("channel_id") || "0")}
+        msgID={Number(route.search.get("msg_id") || "0")}
+        navigate={navigate}
+      />
     );
   }
   // Both tabs keep their own path so a link to one still opens on it -- the
   // tab is a view of /messages, not a hidden bit of component state.
-  if (route.path === "/messages" || route.path.startsWith("/messages/")) {
-    return gate(permissionMessagesRead, (
+  if (route.path === "/messages" || route.path === "/messages/private" || route.path === "/messages/groups") {
+    return (
       <MessagesPage
         navigate={navigate}
-        tab={route.path.startsWith("/messages/groups") ? "groups" : "private"}
-        onTab={(tab) => navigate(tab === "groups" ? "/messages/groups" : "/messages/private")}
+        tab={route.path === "/messages/groups" ? "groups" : "private"}
+        path={route.path}
       />
-    ));
+    );
   }
-  return gate(permissionDashboardRead, <Dashboard navigate={navigate} />);
+  // "/statistics" used to be its own page; it is now folded into the overview,
+  // so the old URL still lands on the overview rather than 404ing on a bookmark.
+  return <Dashboard navigate={navigate} />;
 }

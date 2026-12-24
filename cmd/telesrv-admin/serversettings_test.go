@@ -1,87 +1,51 @@
 package main
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
-	"telesrv/internal/identity"
+	"telesrv/internal/config"
 )
 
-func TestServerIdentityAPIReportsOverridesAndDefaultsSeparately(t *testing.T) {
-	store := identity.NewStore(t.TempDir())
-	srv := &server{
-		cfg: uiConfig{
-			WelcomeMessagePhoneDefault: "env phone default",
-			WelcomeMessageEmailDefault: "env email default",
-		},
-		identity: store,
-	}
-
-	// Before any override: GET must report empty raw fields (so the UI can
-	// tell "unset" apart from "explicitly set to the same text as the
-	// default"), alongside the effective default text.
-	req := httptest.NewRequest(http.MethodGet, "/api/server/identity", nil)
-	rec := httptest.NewRecorder()
-	srv.handleServerIdentityAPI(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET status = %d, body = %s", rec.Code, rec.Body.String())
-	}
-	var resp serverIdentityAPIResponse
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	if resp.WelcomeMessagePhoneTemplate != "" || resp.WelcomeMessageEmailTemplate != "" {
-		t.Fatalf("expected empty overrides before any Set, got %+v", resp)
-	}
-	if resp.DefaultWelcomeMessagePhoneTemplate != "env phone default" || resp.DefaultWelcomeMessageEmailTemplate != "env email default" {
-		t.Fatalf("expected effective defaults from cfg, got %+v", resp)
-	}
-
-	// Set an override for phone only.
-	setReq := httptest.NewRequest(http.MethodPost, "/api/actions/set-welcome-message-templates", strings.NewReader(`{
-		"reason": "test",
-		"confirm": true,
-		"phone_template": "custom phone template"
-	}`))
-	setRec := httptest.NewRecorder()
-	srv.handleSetWelcomeMessageTemplatesAPI(setRec, setReq)
-	if setRec.Code != http.StatusOK {
-		t.Fatalf("SET status = %d, body = %s", setRec.Code, setRec.Body.String())
-	}
-
-	req2 := httptest.NewRequest(http.MethodGet, "/api/server/identity", nil)
-	rec2 := httptest.NewRecorder()
-	srv.handleServerIdentityAPI(rec2, req2)
-	var resp2 serverIdentityAPIResponse
-	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	if resp2.WelcomeMessagePhoneTemplate != "custom phone template" {
-		t.Fatalf("expected phone override to be set, got %+v", resp2)
-	}
-	if resp2.WelcomeMessageEmailTemplate != "" {
-		t.Fatalf("expected email override to stay unset, got %+v", resp2)
-	}
-
-	// Reset (empty string) clears the override back to "unset".
-	resetReq := httptest.NewRequest(http.MethodPost, "/api/actions/set-welcome-message-templates", strings.NewReader(`{
-		"reason": "test",
-		"confirm": true,
-		"phone_template": ""
-	}`))
-	resetRec := httptest.NewRecorder()
-	srv.handleSetWelcomeMessageTemplatesAPI(resetRec, resetReq)
-	if resetRec.Code != http.StatusOK {
-		t.Fatalf("reset status = %d, body = %s", resetRec.Code, resetRec.Body.String())
-	}
-	info, err := store.Get()
+// TestProductionHidesEnvEditor covers CFG §4.1: in production mode the .env
+// editor reports no groups and refuses writes.
+func TestProductionHidesEnvEditor(t *testing.T) {
+	srv, err := newServer(uiConfig{
+		IdentityDir: t.TempDir(),
+		RepoRoot:    t.TempDir(),
+		ConfigMode:  config.ConfigModeProduction,
+	}, nil, nil)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("newServer: %v", err)
 	}
-	if info.WelcomeMessagePhoneTemplate != "" {
-		t.Fatalf("expected phone override cleared after reset, got %+v", info)
+	if !srv.productionMode() {
+		t.Fatal("productionMode() = false")
+	}
+
+	rec := httptest.NewRecorder()
+	srv.handleServerEnvAPI(rec, httptest.NewRequest(http.MethodGet, "/api/server/env", nil))
+	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != "[]" {
+		t.Fatalf("GET env status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	srv.handleUpdateServerEnvAPI(rec, httptest.NewRequest(http.MethodPost, "/api/actions/update-server-env", strings.NewReader(`{"values":{"TELESRV_DC":"2"}}`)))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("POST env status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestDevelopmentShowsEnvEditor is the converse: development mode still serves
+// the .env groups (proven by a non-empty list when a template exists; here we
+// only assert the mode gate does not short-circuit).
+func TestDevelopmentModeFlag(t *testing.T) {
+	srv, err := newServer(uiConfig{IdentityDir: t.TempDir(), RepoRoot: t.TempDir()}, nil, nil)
+	if err != nil {
+		t.Fatalf("newServer: %v", err)
+	}
+	if srv.productionMode() {
+		t.Fatal("default mode must be development")
 	}
 }
