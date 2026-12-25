@@ -10,13 +10,16 @@ import (
 	"telesrv/internal/domain"
 )
 
-// BotStore 是 store.BotStore 的内存实现。bot 的 users 行经注入的 UserStore 创建，
-// 与 postgres 实现（单事务建 users+bots 两行）保持可见性一致。
-// 内置 service bots 的 bots 行预置（token 为空 = 不可登录），对齐迁移种子。
+// BotStore is the in-memory implementation of store.BotStore. A bot's users row is
+// created through the injected UserStore, keeping visibility consistent with the postgres
+// implementation (both users+bots rows in a single transaction).
+// Built-in service bots' bots rows are pre-seeded (empty token = cannot log in), matching the migration seed.
 type BotStore struct {
 	mu             sync.RWMutex
 	users          *UserStore
 	byID           map[int64]domain.BotProfile
+	commandScopes  map[botCommandScopeKey][]domain.BotCommand
+	menuOverrides  map[[2]int64]domain.BotMenuButton
 	states         map[[2]int64]domain.BotChatState
 	permissions    map[[2]int64]bool
 	appsByID       map[int64]domain.BotApp
@@ -29,11 +32,35 @@ type BotStore struct {
 	requestButtons map[requestedButtonKey]domain.BotRequestedWebViewButton
 	emojiPerms     map[[2]int64]bool
 	customMethod   map[string]domain.BotWebViewCustomMethodQuery
+	invoices       *botInvoiceLedger
+	defaultAdmin   map[[2]int64]domain.ChannelAdminRights
+	invoiceLinks   map[string]domain.BotInvoiceLink
+	invoiceLinkSeq int64
 }
 
 type botAppShortKey struct {
 	botUserID int64
 	shortName string
+}
+
+type botCommandScopeKey struct {
+	botUserID int64
+	scopeType string
+	peerType  string
+	peerID    int64
+	viewerID  int64
+	langCode  string
+}
+
+func botCommandScopeKeyFor(botUserID int64, scope domain.BotCommandScope) botCommandScopeKey {
+	return botCommandScopeKey{
+		botUserID: botUserID,
+		scopeType: string(scope.Kind),
+		peerType:  string(scope.Peer.Type),
+		peerID:    scope.Peer.ID,
+		viewerID:  scope.UserID,
+		langCode:  scope.LangCode,
+	}
 }
 
 type requestedButtonKey struct {
@@ -42,11 +69,13 @@ type requestedButtonKey struct {
 	reqID     string
 }
 
-// NewBotStore 创建内存 BotStore。
+// NewBotStore creates an in-memory BotStore.
 func NewBotStore(users *UserStore) *BotStore {
 	s := &BotStore{
 		users:          users,
 		byID:           make(map[int64]domain.BotProfile),
+		commandScopes:  make(map[botCommandScopeKey][]domain.BotCommand),
+		menuOverrides:  make(map[[2]int64]domain.BotMenuButton),
 		states:         make(map[[2]int64]domain.BotChatState),
 		permissions:    make(map[[2]int64]bool),
 		appsByID:       make(map[int64]domain.BotApp),
@@ -58,6 +87,9 @@ func NewBotStore(users *UserStore) *BotStore {
 		requestButtons: make(map[requestedButtonKey]domain.BotRequestedWebViewButton),
 		emojiPerms:     make(map[[2]int64]bool),
 		customMethod:   make(map[string]domain.BotWebViewCustomMethodQuery),
+		invoices:       newBotInvoiceLedger(),
+		defaultAdmin:   make(map[[2]int64]domain.ChannelAdminRights),
+		invoiceLinks:   make(map[string]domain.BotInvoiceLink),
 	}
 	s.byID[domain.BotFatherUserID] = botFatherSeedProfile()
 	s.byID[domain.StickersBotUserID] = stickersSeedProfile()
@@ -76,9 +108,10 @@ func botFatherSeedProfile() domain.BotProfile {
 		Description: "BotFather is the one bot to rule them all. Use it to create new bot accounts and manage your existing bots.",
 		Commands: []domain.BotCommand{
 			{Command: "newbot", Description: "create a new bot"},
-			{Command: "mybots", Description: "list your bots"},
-			{Command: "token", Description: "show a bot's token"},
-			{Command: "revoke", Description: "revoke a bot's token"},
+			{Command: "mybots", Description: "edit your bots"},
+			{Command: "token", Description: "get authorization token"},
+			{Command: "revoke", Description: "revoke bot access token"},
+			{Command: "deletebot", Description: "delete a bot"},
 			{Command: "setlogin", Description: "configure Telegram Login"},
 			{Command: "logininfo", Description: "show Telegram Login configuration"},
 			{Command: "resetloginsecret", Description: "rotate an OIDC Client Secret"},
@@ -128,9 +161,10 @@ func (s *BotStore) CreateBotAccount(ctx context.Context, user domain.User, profi
 	if user.BotInfoVersion < 1 {
 		user.BotInfoVersion = 1
 	}
-	// 持 BotStore.mu 跨「复核计数 → 建 users 行 → 写 profile」，与 postgres 的
-	// advisory lock + 事务内复核对齐，封死 count-then-insert TOCTOU。锁顺序
-	// BotStore.mu → UserStore.mu（UserStore 不反向引用 BotStore，无死锁）。
+	// Hold BotStore.mu across "re-check the count -> create the users row -> write the
+	// profile", matching postgres's advisory lock + in-transaction re-check and closing
+	// the count-then-insert TOCTOU. Lock order is BotStore.mu -> UserStore.mu
+	// (UserStore never references BotStore back, so no deadlock).
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	owned := 0
@@ -228,8 +262,9 @@ func (s *BotStore) UpdateBotTokenSecret(_ context.Context, botUserID int64, secr
 	return nil
 }
 
-// editProfile 在 BotStore.mu 内改 bots 行字段，随后 bump users 的 bot_info_version。
-// 与 postgres 不同（非单事务），但 memory 仅测试替身、元数据更新低频，可接受。
+// editProfile changes bots row fields under BotStore.mu, then bumps the users
+// bot_info_version. Unlike postgres (not a single transaction), but memory is only a
+// test double and metadata updates are infrequent, so this is acceptable.
 func (s *BotStore) editProfile(botUserID int64, fn func(p *domain.BotProfile)) (int, error) {
 	s.mu.Lock()
 	p, ok := s.byID[botUserID]
@@ -251,6 +286,141 @@ func (s *BotStore) UpdateBotCommands(_ context.Context, botUserID int64, command
 	return s.editProfile(botUserID, func(p *domain.BotProfile) {
 		p.Commands = append([]domain.BotCommand(nil), commands...)
 	})
+}
+
+func (s *BotStore) UpdateBotScopedCommands(ctx context.Context, botUserID int64, scope domain.BotCommandScope, commands []domain.BotCommand) (int, error) {
+	normalized, ok := domain.NormalizeBotCommandScope(scope)
+	if !ok {
+		return 0, domain.ErrBotCommandInvalid
+	}
+	if normalized.IsDefault() {
+		return s.UpdateBotCommands(ctx, botUserID, commands)
+	}
+	key := botCommandScopeKeyFor(botUserID, normalized)
+	s.mu.Lock()
+	if _, exists := s.byID[botUserID]; !exists {
+		s.mu.Unlock()
+		return 0, domain.ErrBotNotFound
+	}
+	if len(commands) == 0 {
+		delete(s.commandScopes, key)
+	} else {
+		if _, exists := s.commandScopes[key]; !exists {
+			count := 0
+			for existingKey := range s.commandScopes {
+				if existingKey.botUserID == botUserID {
+					count++
+				}
+			}
+			if count >= domain.MaxBotCommandScopesPerBot {
+				s.mu.Unlock()
+				return 0, domain.ErrBotCommandInvalid
+			}
+		}
+		s.commandScopes[key] = append([]domain.BotCommand(nil), commands...)
+	}
+	s.mu.Unlock()
+	version, ok := s.users.bumpBotInfoVersion(botUserID)
+	if !ok {
+		return 0, domain.ErrBotNotFound
+	}
+	return version, nil
+}
+
+func (s *BotStore) GetBotScopedCommands(_ context.Context, botUserID int64, scope domain.BotCommandScope) ([]domain.BotCommand, error) {
+	normalized, ok := domain.NormalizeBotCommandScope(scope)
+	if !ok {
+		return nil, domain.ErrBotCommandInvalid
+	}
+	if normalized.IsDefault() {
+		s.mu.RLock()
+		p, exists := s.byID[botUserID]
+		s.mu.RUnlock()
+		if !exists {
+			return nil, domain.ErrBotNotFound
+		}
+		return append([]domain.BotCommand(nil), p.Commands...), nil
+	}
+	key := botCommandScopeKeyFor(botUserID, normalized)
+	s.mu.RLock()
+	commands := append([]domain.BotCommand(nil), s.commandScopes[key]...)
+	s.mu.RUnlock()
+	return commands, nil
+}
+
+// ListBotScopedCommands returns every persisted non-default/scoped command row
+// for one bot so callers can resolve scopes in memory.
+func (s *BotStore) ListBotScopedCommands(_ context.Context, botUserID int64) ([]domain.BotScopedCommand, error) {
+	if botUserID <= 0 {
+		return nil, domain.ErrBotNotFound
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if _, ok := s.byID[botUserID]; !ok {
+		return nil, domain.ErrBotNotFound
+	}
+	out := make([]domain.BotScopedCommand, 0)
+	for key, commands := range s.commandScopes {
+		if key.botUserID != botUserID || len(commands) == 0 {
+			continue
+		}
+		scope := domain.BotCommandScope{
+			Kind:     domain.BotCommandScopeKind(key.scopeType),
+			Peer:     domain.Peer{Type: domain.PeerType(key.peerType), ID: key.peerID},
+			UserID:   key.viewerID,
+			LangCode: key.langCode,
+		}
+		normalized, ok := domain.NormalizeBotCommandScope(scope)
+		if !ok {
+			continue
+		}
+		out = append(out, domain.BotScopedCommand{
+			Scope:    normalized,
+			Commands: append([]domain.BotCommand(nil), commands...),
+		})
+	}
+	return out, nil
+}
+
+func (s *BotStore) UpdateBotMenuButtonForUser(_ context.Context, botUserID, userID int64, button domain.BotMenuButton) (int, error) {
+	if userID <= 0 {
+		return 0, domain.ErrBotMenuButtonInvalid
+	}
+	s.mu.Lock()
+	if _, exists := s.byID[botUserID]; !exists {
+		s.mu.Unlock()
+		return 0, domain.ErrBotNotFound
+	}
+	key := [2]int64{botUserID, userID}
+	if _, exists := s.menuOverrides[key]; !exists {
+		count := 0
+		for overrideKey := range s.menuOverrides {
+			if overrideKey[0] == botUserID {
+				count++
+			}
+		}
+		if count >= domain.MaxBotMenuButtonOverridesPerBot {
+			s.mu.Unlock()
+			return 0, domain.ErrBotMenuButtonInvalid
+		}
+	}
+	s.menuOverrides[key] = button
+	s.mu.Unlock()
+	version, ok := s.users.bumpBotInfoVersion(botUserID)
+	if !ok {
+		return 0, domain.ErrBotNotFound
+	}
+	return version, nil
+}
+
+func (s *BotStore) GetBotMenuButtonForUser(_ context.Context, botUserID, userID int64) (domain.BotMenuButton, bool, error) {
+	if botUserID <= 0 || userID <= 0 {
+		return domain.BotMenuButton{}, false, nil
+	}
+	s.mu.RLock()
+	button, ok := s.menuOverrides[[2]int64{botUserID, userID}]
+	s.mu.RUnlock()
+	return button, ok, nil
 }
 
 func (s *BotStore) UpdateBotInfo(_ context.Context, botUserID int64, upd domain.BotInfoUpdate) (int, error) {
@@ -291,6 +461,128 @@ func (s *BotStore) SetBotNochats(_ context.Context, botUserID int64, nochats boo
 
 func (s *BotStore) SetBotChatHistory(_ context.Context, botUserID int64, chatHistory bool) (int, error) {
 	return s.editProfile(botUserID, func(p *domain.BotProfile) { p.ChatHistory = chatHistory })
+}
+
+func (s *BotStore) UpdateBotSettings(_ context.Context, botUserID int64, upd domain.BotSettingsUpdate) (int, error) {
+	return s.editProfile(botUserID, func(p *domain.BotProfile) {
+		if upd.SetInlineMode {
+			p.InlineMode = upd.InlineMode
+		}
+		if upd.SetInlinePlaceholder {
+			p.InlinePlaceholder = upd.InlinePlaceholder
+		}
+		if upd.SetInlineGeo {
+			p.InlineGeo = upd.InlineGeo
+		}
+		if upd.SetInlineFeedback {
+			p.InlineFeedback = upd.InlineFeedback
+		}
+		if upd.SetNochats {
+			p.Nochats = upd.Nochats
+		}
+		if upd.SetChatHistory {
+			p.ChatHistory = upd.ChatHistory
+		}
+		if upd.SetBusiness {
+			p.Business = upd.Business
+		}
+		if upd.SetCanManageBots {
+			p.CanManageBots = upd.CanManageBots
+		}
+		if upd.SetGuestchat {
+			p.Guestchat = upd.Guestchat
+		}
+		if upd.SetGuard {
+			p.Guard = upd.Guard
+		}
+		if upd.SetForumView {
+			p.ForumView = upd.ForumView
+		}
+		if upd.SetForumCanManageTopics {
+			p.ForumCanManageTopics = upd.ForumCanManageTopics
+		}
+		if upd.SetForumSidebar {
+			p.ForumSidebar = upd.ForumSidebar
+		}
+		if upd.SetBotToBotCommunicationMode {
+			p.BotToBotCommunicationMode = upd.BotToBotCommunicationMode
+		}
+		if upd.SetCallbackMode {
+			p.CallbackMode = upd.CallbackMode
+		}
+	})
+}
+
+// SetBotDefaultAdminRights stores the bot's default administrator rights for the
+// group/channel scope.
+func (s *BotStore) SetBotDefaultAdminRights(_ context.Context, botUserID int64, forChannels bool, rights domain.ChannelAdminRights) error {
+	if botUserID == 0 {
+		return domain.ErrBotNotFound
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.defaultAdmin[[2]int64{botUserID, boolToInt64(forChannels)}] = rights
+	return nil
+}
+
+// GetBotDefaultAdminRights returns the stored set; found is false when unset.
+func (s *BotStore) GetBotDefaultAdminRights(_ context.Context, botUserID int64, forChannels bool) (domain.ChannelAdminRights, bool, error) {
+	if botUserID == 0 {
+		return domain.ChannelAdminRights{}, false, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rights, ok := s.defaultAdmin[[2]int64{botUserID, boolToInt64(forChannels)}]
+	return rights, ok, nil
+}
+
+func boolToInt64(v bool) int64 {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+// CreateBotInvoiceLink stores a message-less invoice link.
+func (s *BotStore) CreateBotInvoiceLink(_ context.Context, link domain.BotInvoiceLink) (domain.BotInvoiceLink, error) {
+	if !link.Valid() {
+		return domain.BotInvoiceLink{}, domain.ErrBotInvoiceInvalid
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.invoiceLinks[link.Slug]; exists {
+		return domain.BotInvoiceLink{}, domain.ErrBotInvoiceInvalid
+	}
+	s.invoiceLinkSeq++
+	link.ID = s.invoiceLinkSeq
+	s.invoiceLinks[link.Slug] = link
+	return link, nil
+}
+
+// BotInvoiceLinkBySlug resolves a message-less invoice link by its slug.
+func (s *BotStore) BotInvoiceLinkBySlug(_ context.Context, slug string) (domain.BotInvoiceLink, bool, error) {
+	if slug == "" {
+		return domain.BotInvoiceLink{}, false, domain.ErrBotInvoiceInvalid
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	link, ok := s.invoiceLinks[slug]
+	return link, ok, nil
+}
+
+// BotInvoiceLinkByCharge resolves a message-less invoice link by its charge id.
+func (s *BotStore) BotInvoiceLinkByCharge(_ context.Context, chargeID string) (domain.BotInvoiceLink, bool, error) {
+	if chargeID == "" {
+		return domain.BotInvoiceLink{}, false, domain.ErrBotInvoiceInvalid
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, link := range s.invoiceLinks {
+		if link.ChargeID == chargeID {
+			return link, true, nil
+		}
+	}
+	return domain.BotInvoiceLink{}, false, nil
 }
 
 func (s *BotStore) CanBotSendMessage(_ context.Context, botUserID, userID int64) (bool, error) {
@@ -679,7 +971,7 @@ func (s *BotStore) PutWebViewCustomMethodQuery(_ context.Context, query domain.B
 	return nil
 }
 
-// GetBotProfile 是 GetBot 的同步只读快照（editProfile 前置存在性检查用）。
+// GetBotProfile is a synchronous read-only snapshot of GetBot (used for the existence pre-check in editProfile).
 func (s *BotStore) GetBotProfile(botUserID int64) (domain.BotProfile, bool) {
 	s.mu.RLock()
 	p, ok := s.byID[botUserID]

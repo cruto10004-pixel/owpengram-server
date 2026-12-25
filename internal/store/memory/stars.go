@@ -8,8 +8,8 @@ import (
 	"telesrv/internal/domain"
 )
 
-// StarsStore 是 store.StarsStore 的内存实现，复刻 postgres 版的原子语义
-// （在单个互斥锁下完成读-检查-写，等价于 SELECT ... FOR UPDATE）。
+// StarsStore is the in-memory implementation of store.StarsStore, replicating the postgres
+// version's atomic semantics (read-check-write under a single mutex, equivalent to SELECT ... FOR UPDATE).
 type StarsStore struct {
 	mu     sync.Mutex
 	states map[int64]*starsState
@@ -17,13 +17,12 @@ type StarsStore struct {
 }
 
 type starsState struct {
-	balance   int64
-	granted   bool
-	claimedAt time.Time                 // 月度免费领取（ClaimMonthly）的上次领取时刻，零值表示从未领取
-	txns      []domain.StarsTransaction // 追加序，读时倒序
+	balance int64
+	granted bool
+	txns    []domain.StarsTransaction // append order, reversed on read
 }
 
-// NewStarsStore 创建内存 StarsStore。
+// NewStarsStore creates an in-memory StarsStore.
 func NewStarsStore() *StarsStore {
 	return &StarsStore{states: make(map[int64]*starsState)}
 }
@@ -192,6 +191,133 @@ func (s *StarsStore) ListTransactions(_ context.Context, userID int64, query dom
 	}
 	page.Transactions = out
 	return page, nil
+}
+
+func (s *StarsStore) TransactionsByIDs(_ context.Context, userID int64, ids []int64) ([]domain.StarsTransaction, error) {
+	if userID == 0 || len(ids) == 0 {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.states[userID]
+	if st == nil {
+		return nil, nil
+	}
+	byID := make(map[int64]domain.StarsTransaction, len(st.txns))
+	for _, txn := range st.txns {
+		byID[txn.ID] = txn
+	}
+	out := make([]domain.StarsTransaction, 0, len(ids))
+	seen := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, duplicate := seen[id]; duplicate {
+			continue
+		}
+		seen[id] = struct{}{}
+		if txn, ok := byID[id]; ok {
+			out = append(out, txn)
+		}
+	}
+	return out, nil
+}
+
+func (s *StarsStore) PaidMessagesRevenue(_ context.Context, ownerUserID, payerUserID int64) (int64, error) {
+	if ownerUserID <= 0 || payerUserID <= 0 {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.states[ownerUserID]
+	if st == nil {
+		return 0, nil
+	}
+	var total int64
+	for _, txn := range st.txns {
+		if txn.Reason != domain.StarsReasonPaidMessage || txn.Amount <= 0 ||
+			txn.Peer.Type != domain.PeerTypeUser || txn.Peer.ID != payerUserID {
+			continue
+		}
+		total += txn.Amount
+	}
+	return total, nil
+}
+
+func (s *StarsStore) PaidMessagesChannelRevenue(_ context.Context, payerUserID, channelID int64) (int64, error) {
+	if payerUserID <= 0 || channelID <= 0 {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.states[payerUserID]
+	if st == nil {
+		return 0, nil
+	}
+	var total int64
+	for _, txn := range st.txns {
+		if txn.Reason != domain.StarsReasonPaidMessage || txn.Amount >= 0 ||
+			txn.Peer.Type != domain.PeerTypeChannel || txn.Peer.ID != channelID {
+			continue
+		}
+		total += (-txn.Amount * domain.PaidMessagesChannelCommissionPermille) / 1000
+	}
+	return total, nil
+}
+
+// ChargePrivatePaidMessage debits the sender, credits the recipient creator
+// share, and appends both paid_message ledger rows under one lock, matching
+// chargePaidMessageStarsTx in the PostgreSQL store.
+func (s *StarsStore) ChargePrivatePaidMessage(_ context.Context, senderUserID, recipientUserID, amount int64, date int) (*domain.PaidStarsCharge, error) {
+	if senderUserID == 0 || recipientUserID == 0 || senderUserID == recipientUserID || amount <= 0 {
+		return nil, domain.ErrStarsInvalidAmount
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sender := s.states[senderUserID]
+	if sender == nil || sender.balance < amount {
+		return nil, domain.ErrStarsInsufficient
+	}
+	sender.balance -= amount
+	s.appendTxn(sender, senderUserID, -amount, domain.StarsReasonPaidMessage,
+		domain.Peer{Type: domain.PeerTypeUser, ID: recipientUserID}, date, "Paid message", "")
+	credited := amount * domain.PaidMessagesChannelCommissionPermille / 1000
+	recipient := s.states[recipientUserID]
+	if recipient == nil {
+		recipient = &starsState{}
+		s.states[recipientUserID] = recipient
+	}
+	recipient.balance += credited
+	if credited > 0 {
+		s.appendTxn(recipient, recipientUserID, credited, domain.StarsReasonPaidMessage,
+			domain.Peer{Type: domain.PeerTypeUser, ID: senderUserID}, date, "Paid message", "")
+	}
+	return &domain.PaidStarsCharge{
+		Amount:           amount,
+		SenderBalance:    sender.balance,
+		RecipientBalance: recipient.balance,
+	}, nil
+}
+
+// ChargeChannelPaidMessage debits the sender for a paid monoforum message
+// against the parent broadcast channel. The channel balance itself lives in
+// ChannelStore.channelStarsBalances; this method records the debit ledger row
+// that PaidMessagesChannelRevenue derives the creator share from.
+func (s *StarsStore) ChargeChannelPaidMessage(_ context.Context, senderUserID, channelID, amount int64, date int) (domain.StarsBalance, error) {
+	if senderUserID == 0 || channelID == 0 || amount <= 0 {
+		return domain.StarsBalance{}, domain.ErrStarsInvalidAmount
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sender := s.states[senderUserID]
+	if sender == nil || sender.balance < amount {
+		return domain.StarsBalance{}, domain.ErrStarsInsufficient
+	}
+	sender.balance -= amount
+	s.appendTxn(sender, senderUserID, -amount, domain.StarsReasonPaidMessage,
+		domain.Peer{Type: domain.PeerTypeChannel, ID: channelID}, date, "Paid message", "")
+	return domain.StarsBalance{UserID: senderUserID, Balance: sender.balance, Granted: sender.granted}, nil
 }
 
 func (s *StarsStore) appendTxn(st *starsState, userID, amount int64, reason domain.StarsTransactionReason, peer domain.Peer, date int, title, desc string) {

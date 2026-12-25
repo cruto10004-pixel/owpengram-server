@@ -29,9 +29,9 @@ environment variable before starting the server.
 
 Review at least these values in `.env`:
 
-- `TELESRV_LISTEN` is the MTProto bind address. Use `0.0.0.0:2398` when
-  external clients must connect to this host, or `127.0.0.1:2398` for
-  same-machine testing only.
+- `TELESRV_LISTEN` is the MTProto bind address. `.env.example` defaults to
+  `127.0.0.1:2398` so the copied development configuration is loopback-only;
+  use `0.0.0.0:2398` only when external clients must connect to this host.
 - `TELESRV_ADVERTISE_IP` must be a client-reachable IPv4 or IPv6 address, not a
   DNS name. Use `127.0.0.1` only when the patched client runs on the same
   machine. Use a LAN or public IP for phones, other computers, or remote tests.
@@ -39,7 +39,14 @@ Review at least these values in `.env`:
   used in generated public links. Put hostnames here, not in
   `TELESRV_ADVERTISE_IP`.
 - `TELESRV_DEV_AUTH_CODE=12345` is convenient for local development but must not
-  be exposed as a production login code.
+  be exposed as a production login code. The fixed-code `development` OTP
+  provider only starts on a loopback `TELESRV_LISTEN` with
+  `TELESRV_ALLOW_INSECURE_DEVELOPMENT_AUTH=true` (both enabled in
+  `.env.example` for local development) and is refused in production
+  configuration mode. Before binding a non-loopback listener, switch to
+  `TELESRV_PHONE_CODE_DELIVERY_PROVIDER=webhook` with a configured
+  `TELESRV_OTP_WEBHOOK_URL`, and never reverse-proxy or port-forward a listener
+  that still runs the fixed development code.
 
 ## 3. Choose the database
 
@@ -90,3 +97,41 @@ After startup, confirm:
 
 For the complete configuration reference, see
 [`docs/configuration.en.md`](configuration.en.md).
+
+## 6. Importing the official Star-gift catalog (optional)
+
+The admin panel can import official gifts explicitly and hash-verified, but it
+reads them from a snapshot directory rather than from Telegram directly —
+pointed at by `TELESRV_OFFICIAL_GIFTS_DIR` (`data/official-gifts` by default).
+An empty or absent directory just means the import screen has nothing to offer;
+nothing else in the panel depends on it.
+
+To fill one, run `cmd/giftfetch`. It needs an authorized **user** session, which
+you get with a QR login — no phone number, no SMS code:
+
+```sh
+SESSION=/root/.giftfetch.session go run ./cmd/giftfetch -login-qr
+# scan the code: Telegram -> Settings -> Devices -> Link Desktop Device
+
+SESSION=/root/.giftfetch.session go run ./cmd/giftfetch \
+    -out /opt/gramsrv/data/official-gifts
+```
+
+The session file is a live account credential; keep it outside the repository
+and out of version control. Full flag reference, the snapshot layout and the
+validation the fetcher performs are in [`docs/giftfetch.md`](giftfetch.md).
+
+## 7. Sticker, emoji and reaction seeds (optional)
+
+Without a seed directory (`TELESRV_STICKER_SEED_DIR`, `data/sticker-seed` by
+default) the server has no reactions, custom emoji or sticker sets. Export them
+from official Telegram with `cmd/stickerfetch`, using the same kind of session:
+
+```sh
+SESSION=/root/.giftfetch.session go run ./cmd/stickerfetch data/sticker-seed reactions
+SESSION=/root/.giftfetch.session go run ./cmd/stickerfetch -timeout 3h \
+    data/sticker-seed/telegram_emoji_export featured_emoji
+```
+
+The directory layout, all set specs and the thumbnail requirements are in
+[`docs/stickerfetch.md`](stickerfetch.md).

@@ -18,6 +18,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/owpengram/owpengram-td/tg"
+	"github.com/owpengram/owpengram-td/tlprofile"
+	"golang.org/x/sync/errgroup"
+
 	"telesrv/internal/admin"
 	"telesrv/internal/config"
 	"telesrv/internal/domain"
@@ -100,6 +104,12 @@ func (s *server) routes() http.Handler {
 	// logout is a state change, and an invalid session is cleared by the gate
 	// itself, so nothing is stranded by protecting it.
 	mux.Handle("POST /api/logout", s.scopedRoute(permissionSessionOnly, http.HandlerFunc(s.handleAPILogout)))
+	// Unauthenticated on purpose: the login screen shows which server it is,
+	// and the name/icon are already public from owpengram-server's own client
+	// endpoints. See publicbranding.go.
+	mux.HandleFunc("GET /api/public/branding", s.handlePublicBrandingAPI)
+	mux.HandleFunc("GET /api/public/icon", s.handlePublicIconAPI)
+
 	mux.Handle("GET /api/session", s.scopedRoute(permissionSessionOnly, http.HandlerFunc(s.handleSession)))
 
 	// Operator accounts. Every one of these is gated on admins.manage -- the
@@ -111,24 +121,19 @@ func (s *server) routes() http.Handler {
 	mux.Handle("POST /api/actions/create-admin-operator", s.requireAdminsManage(http.HandlerFunc(s.handleCreateAdminUserAPI)))
 	mux.Handle("POST /api/actions/set-admin-operator-access", s.requireAdminsManage(http.HandlerFunc(s.handleUpdateAdminUserAPI)))
 	mux.Handle("POST /api/actions/set-admin-operator-password", s.requireAdminsManage(http.HandlerFunc(s.handleSetAdminUserPasswordAPI)))
-
-	// The global action log. Supervisory, so it gets its own right rather than
-	// riding on the sections it covers.
-	mux.Handle("GET /api/audit-logs", s.scopedRoute(permissionAuditRead, http.HandlerFunc(s.handleAuditLogsAPI)))
-
 	mux.Handle("GET /api/dashboard", s.scopedRoute(permissionDashboardRead, http.HandlerFunc(s.handleDashboardAPI)))
 	mux.Handle("GET /api/stats", s.scopedRoute(permissionDashboardRead, http.HandlerFunc(s.handleStatsAPI)))
 	mux.Handle("GET /api/accounts", s.scopedRoute(permissionAccountsRead, http.HandlerFunc(s.handleAccountsAPI)))
+	mux.Handle("GET /api/accounts/stats", s.scopedRoute(permissionAccountsRead, http.HandlerFunc(s.handleAccountsStatsAPI)))
 	mux.Handle("GET /api/accounts/shared-devices", s.scopedRoute(permissionAccountsRead, http.HandlerFunc(s.handleSharedDeviceGroupsAPI)))
+	mux.Handle("GET /api/broadcasts", s.scopedRoute(permissionBroadcastsRead, http.HandlerFunc(s.handleBroadcastsAPI)))
 	mux.Handle("GET /api/accounts/{id}", s.scopedRoute(permissionAccountsRead, http.HandlerFunc(s.handleAccountDetailAPI)))
 	mux.Handle("GET /api/accounts/{id}/avatar", s.scopedRoute(permissionAccountsRead, http.HandlerFunc(s.handleAccountAvatarAPI)))
 	mux.Handle("GET /api/channels", s.scopedRoute(permissionChannelsRead, http.HandlerFunc(s.handleChannelsAPI)))
 	mux.Handle("GET /api/channels/{id}", s.scopedRoute(permissionChannelsRead, http.HandlerFunc(s.handleChannelDetailAPI)))
 	mux.Handle("GET /api/channels/{id}/avatar", s.scopedRoute(permissionChannelsRead, http.HandlerFunc(s.handleChannelAvatarAPI)))
 	mux.Handle("GET /api/bots", s.scopedRoute(permissionBotsRead, http.HandlerFunc(s.handleBotsAPI)))
-	mux.Handle("GET /api/broadcasts", s.scopedRoute(permissionBroadcastsRead, http.HandlerFunc(s.handleBroadcastsAPI)))
 	mux.Handle("GET /api/bots/{id}", s.scopedRoute(permissionBotsRead, http.HandlerFunc(s.handleBotDetailAPI)))
-	mux.Handle("GET /api/premium/plans", s.premiumManage(s.handlePremiumPlansAPI))
 	mux.Handle("GET /api/emoji", s.scopedRoute(permissionContentRead, http.HandlerFunc(s.handleEmojiAPI)))
 	mux.Handle("GET /api/emoji/{id}/animation", s.scopedRoute(permissionContentRead, http.HandlerFunc(s.handleEmojiAnimationAPI)))
 	mux.Handle("GET /api/stickers", s.scopedRoute(permissionContentRead, http.HandlerFunc(s.handleStickerSetsAPI)))
@@ -176,6 +181,8 @@ func (s *server) routes() http.Handler {
 	mux.Handle("GET /api/moderation/cases", s.scopedRoute(permissionModerationReview, http.HandlerFunc(s.handleModerationCasesAPI)))
 	mux.Handle("GET /api/moderation/cases/{id}", s.scopedRoute(permissionModerationReview, http.HandlerFunc(s.handleModerationCaseAPI)))
 	mux.Handle("GET /api/moderation/reports/{id}", s.scopedRoute(permissionModerationReview, http.HandlerFunc(s.handleModerationReportAPI)))
+	mux.Handle("GET /api/moderation/reports/{id}/evidence", s.scopedRoute(permissionModerationReview, http.HandlerFunc(s.handleModerationReportEvidenceAPI)))
+	mux.Handle("GET /api/moderation/reports/{id}/media", s.scopedRoute(permissionModerationReview, http.HandlerFunc(s.handleModerationReportMediaAPI)))
 	mux.Handle("POST /api/moderation/cases/{id}/claim", s.scopedRoute(permissionModerationReview, http.HandlerFunc(s.handleClaimModerationCaseAPI)))
 	mux.Handle("POST /api/moderation/cases/{id}/decide", s.scopedRoute(permissionModerationReview, http.HandlerFunc(s.handleDecideModerationCaseAPI)))
 	mux.Handle("POST /api/moderation/cases/{id}/appeals/{appeal_id}/review", s.scopedRoute(permissionModerationReview, http.HandlerFunc(s.handleReviewModerationAppealAPI)))
@@ -204,17 +211,28 @@ func (s *server) routes() http.Handler {
 	mux.Handle("POST /api/actions/set-account-username", s.scopedRoute(permissionAccountsManage, http.HandlerFunc(s.handleSetUsernameAPI)))
 	mux.Handle("POST /api/actions/set-account-profile", s.scopedRoute(permissionAccountsManage, http.HandlerFunc(s.handleSetProfileAPI)))
 	mux.Handle("POST /api/actions/set-account-phone", s.scopedRoute(permissionAccountsManage, http.HandlerFunc(s.handleSetPhoneAPI)))
-	mux.Handle("POST /api/actions/set-account-login-email", s.scopedRoute(permissionAccountsManage, http.HandlerFunc(s.handleSetLoginEmailAPI)))
 	mux.Handle("POST /api/actions/set-account-avatar", s.scopedRoute(permissionAccountsManage, http.HandlerFunc(s.handleSetAccountAvatarAPI)))
+	mux.Handle("POST /api/actions/set-account-avatar-video", s.scopedRoute(permissionAccountsManage, http.HandlerFunc(s.handleSetAccountAvatarVideoAPI)))
+	mux.Handle("POST /api/actions/set-account-login-email", s.scopedRoute(permissionAccountsManage, http.HandlerFunc(s.handleSetLoginEmailAPI)))
 	mux.Handle("POST /api/actions/set-account-color", s.scopedRoute(permissionAccountsManage, http.HandlerFunc(s.handleSetUserColorAPI)))
 	mux.Handle("POST /api/actions/set-account-emoji-status", s.scopedRoute(permissionAccountsManage, http.HandlerFunc(s.handleSetUserEmojiStatusAPI)))
+	mux.Handle("POST /api/actions/set-channel-avatar", s.scopedRoute(permissionChannelsManage, http.HandlerFunc(s.handleSetChannelAvatarAPI)))
 	mux.Handle("POST /api/actions/set-channel-settings", s.scopedRoute(permissionChannelsManage, http.HandlerFunc(s.handleSetChannelSettingsAPI)))
 	mux.Handle("POST /api/actions/set-channel-username", s.scopedRoute(permissionChannelsManage, http.HandlerFunc(s.handleSetChannelUsernameAPI)))
 	mux.Handle("POST /api/actions/set-channel-color", s.scopedRoute(permissionChannelsManage, http.HandlerFunc(s.handleSetChannelColorAPI)))
 	mux.Handle("POST /api/actions/set-channel-emoji-status", s.scopedRoute(permissionChannelsManage, http.HandlerFunc(s.handleSetChannelEmojiStatusAPI)))
-	mux.Handle("POST /api/actions/set-channel-avatar", s.scopedRoute(permissionChannelsManage, http.HandlerFunc(s.handleSetChannelAvatarAPI)))
 	mux.Handle("POST /api/actions/create-bot", s.scopedRoute(permissionBotsManage, http.HandlerFunc(s.handleCreateBotAPI)))
 	mux.Handle("POST /api/actions/create-broadcast", s.scopedRoute(permissionBroadcastsSend, http.HandlerFunc(s.handleCreateBroadcastAPI)))
+	mux.Handle("POST /api/actions/delete-bot", s.scopedRoute(permissionBotsManage, http.HandlerFunc(s.handleDeleteBotAPI)))
+	mux.Handle("POST /api/actions/export-bot-token", s.scopedRoute(permissionBotTokenRead, http.HandlerFunc(s.handleExportBotTokenAPI)))
+	mux.Handle("POST /api/actions/set-channel-verified", s.scopedRoute(permissionVerificationReview, http.HandlerFunc(s.handleSetChannelVerifiedAPI)))
+	mux.Handle("POST /api/actions/revoke-sessions", s.scopedRoute(permissionAccountsManage, http.HandlerFunc(s.handleRevokeSessionsAPI)))
+	mux.Handle("POST /api/actions/delete-messages", s.scopedRoute(permissionMessagesManage, http.HandlerFunc(s.handleDeleteMessagesAPI)))
+	mux.Handle("POST /api/actions/delete-history", s.scopedRoute(permissionMessagesManage, http.HandlerFunc(s.handleDeleteHistoryAPI)))
+	mux.Handle("GET /api/stickers", s.scopedRoute(permissionContentRead, http.HandlerFunc(s.handleStickerSetsAPI)))
+	mux.Handle("GET /api/stickers/{id}/documents", s.scopedRoute(permissionContentRead, http.HandlerFunc(s.handleStickerSetDocumentsAPI)))
+	mux.Handle("GET /api/stickers/documents/{id}/animation", s.scopedRoute(permissionContentRead, http.HandlerFunc(s.handleStickerDocumentAnimationAPI)))
+	mux.Handle("GET /api/gif-catalog/documents/{id}/preview", s.scopedRoute(permissionContentRead, http.HandlerFunc(s.handleGifCatalogDocumentPreviewAPI)))
 	mux.Handle("POST /api/actions/set-sticker-set-archived", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleSetStickerSetArchivedAPI)))
 	mux.Handle("POST /api/actions/set-sticker-set-sort-order", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleSetStickerSetSortOrderAPI)))
 	mux.Handle("POST /api/actions/rename-sticker-set", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleRenameStickerSetAPI)))
@@ -222,10 +240,22 @@ func (s *server) routes() http.Handler {
 	mux.Handle("POST /api/actions/create-sticker-set", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleCreateStickerSetAPI)))
 	mux.Handle("POST /api/actions/add-sticker-to-set", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleAddStickerToSetAPI)))
 	mux.Handle("POST /api/actions/remove-sticker-from-set", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleRemoveStickerFromSetAPI)))
+	mux.Handle("GET /api/gif-catalog", s.scopedRoute(permissionContentRead, http.HandlerFunc(s.handleGifCatalogAPI)))
 	mux.Handle("POST /api/actions/create-gif-catalog-entry", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleCreateGifCatalogEntryAPI)))
+	mux.Handle("POST /api/actions/create-star-gift-catalog-entry", s.scopedRoute(permissionStarGiftsManage, http.HandlerFunc(s.handleCreateStarGiftCatalogEntryAPI)))
+	mux.Handle("POST /api/actions/set-star-gift-catalog-enabled", s.scopedRoute(permissionStarGiftsManage, http.HandlerFunc(s.handleSetStarGiftCatalogEnabledAPI)))
+	mux.Handle("POST /api/actions/set-star-gift-catalog-sort-order", s.scopedRoute(permissionStarGiftsManage, http.HandlerFunc(s.handleSetStarGiftCatalogSortOrderAPI)))
+	mux.Handle("POST /api/actions/publish-star-gift-collectibles", s.scopedRoute(permissionStarGiftsManage, http.HandlerFunc(s.handlePublishStarGiftCollectiblesAPI)))
+	mux.Handle("POST /api/actions/give-star-gift", s.scopedRoute(permissionStarGiftsManage, http.HandlerFunc(s.handleGiveStarGiftAPI)))
+	mux.Handle("POST /api/actions/upload-gift-pack", s.scopedRoute(permissionStarGiftsManage, http.HandlerFunc(s.handleUploadGiftPackAPI)))
+	mux.Handle("POST /api/actions/delete-gift-pack", s.scopedRoute(permissionStarGiftsManage, http.HandlerFunc(s.handleDeleteGiftPackAPI)))
+	mux.Handle("POST /api/actions/import-gift-pack", s.scopedRoute(permissionStarGiftsManage, http.HandlerFunc(s.handleImportGiftPackAPI)))
 	mux.Handle("POST /api/actions/set-gif-catalog-enabled", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleSetGifCatalogEnabledAPI)))
 	mux.Handle("POST /api/actions/set-gif-catalog-sort-order", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleSetGifCatalogSortOrderAPI)))
 	mux.Handle("POST /api/actions/set-gif-catalog-category", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleSetGifCatalogCategoryAPI)))
+	mux.Handle("POST /api/actions/auto-categorize-gif-catalog", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleAutoCategorizeGifCatalogAPI)))
+	mux.Handle("POST /api/actions/delete-uncategorized-gifs", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleDeleteUncategorizedGifsAPI)))
+	mux.Handle("POST /api/actions/storage-manual-purge", s.scopedRoute(permissionStorageManage, http.HandlerFunc(s.handleStorageManualPurgeAPI)))
 	mux.Handle("POST /api/actions/delete-gif-catalog-entry", s.scopedRoute(permissionContentManage, http.HandlerFunc(s.handleDeleteGifCatalogEntryAPI)))
 	mux.Handle("POST /api/actions/delete-bot", s.scopedRoute(permissionBotsManage, http.HandlerFunc(s.handleDeleteBotAPI)))
 	mux.Handle("POST /api/actions/export-bot-token", s.scopedRoute(permissionBotTokenRead, http.HandlerFunc(s.handleExportBotTokenAPI)))
@@ -243,16 +273,9 @@ func (s *server) routes() http.Handler {
 	mux.Handle("POST /api/actions/give-gift", s.scopedRoute(permissionGiftsManage, http.HandlerFunc(s.handleGiveGiftAPI)))
 	mux.Handle("POST /api/actions/set-nft-gift-wallet", s.scopedRoute(permissionGiftsManage, http.HandlerFunc(s.handleSetNftGiftWalletAPI)))
 	mux.Handle("POST /api/actions/mint-collectible-username", s.scopedRoute(permissionUsernamesManage, http.HandlerFunc(s.handleMintCollectibleUsernameAPI)))
-	mux.Handle("POST /api/actions/mint-collectible-phone", s.scopedRoute(permissionPhonesManage, http.HandlerFunc(s.handleMintCollectiblePhoneAPI)))
-	mux.Handle("POST /api/actions/update-collectible-phone-price", s.scopedRoute(permissionPhonesManage, http.HandlerFunc(s.handleUpdateCollectiblePhonePriceAPI)))
-	mux.Handle("POST /api/actions/transfer-collectible-phone", s.scopedRoute(permissionPhonesManage, http.HandlerFunc(s.handleTransferCollectiblePhoneAPI)))
-	mux.Handle("POST /api/actions/revoke-collectible-phone", s.scopedRoute(permissionPhonesManage, http.HandlerFunc(s.handleRevokeCollectiblePhoneAPI)))
-	mux.Handle("POST /api/actions/delete-collectible-phone", s.scopedRoute(permissionPhonesManage, http.HandlerFunc(s.handleDeleteCollectiblePhoneAPI)))
 	mux.Handle("POST /api/actions/transfer-collectible-username", s.scopedRoute(permissionUsernamesManage, http.HandlerFunc(s.handleTransferCollectibleUsernameAPI)))
 	mux.Handle("POST /api/actions/revoke-collectible-username", s.scopedRoute(permissionUsernamesManage, http.HandlerFunc(s.handleRevokeCollectibleUsernameAPI)))
 	mux.Handle("POST /api/actions/delete-collectible-username", s.scopedRoute(permissionUsernamesManage, http.HandlerFunc(s.handleDeleteCollectibleUsernameAPI)))
-	mux.Handle("POST /api/actions/recompute-account-rating", s.scopedRoute(permissionRatingsManage, http.HandlerFunc(s.handleRecomputeAccountRatingAPI)))
-	mux.Handle("POST /api/actions/adjust-account-rating", s.scopedRoute(permissionRatingsManage, http.HandlerFunc(s.handleAdjustAccountRatingAPI)))
 	// Official platform verification. Every route needs verification.review;
 	// clearing an existing badge needs verification.revoke on top of it.
 	mux.Handle("GET /api/verification/applications", s.verificationRead(s.handleVerificationApplicationsAPI))
@@ -284,15 +307,12 @@ func (s *server) routes() http.Handler {
 	mux.Handle("POST /api/actions/upsert-verification-icon", s.botVerificationManage(s.handleUpsertVerificationIconAPI))
 	mux.Handle("POST /api/actions/set-verification-icon-active", s.botVerificationManage(s.handleSetVerificationIconActiveAPI))
 	mux.Handle("POST /api/actions/revoke-custom-verification", s.botVerificationManage(s.handleRevokeCustomVerificationAPI))
-
-	// Server Settings. One right for the whole surface (see
-	// permissionServerManage in security.go), and -- unlike the sections above
-	// -- none of these handlers touch internal/admin or Postgres: they operate
-	// on local files (the identity.json store and .env) or probe local
-	// services, so there is no admin_commands row to write and the action
-	// result is built by serverCommandResult without going through
-	// runOperatorCommand.
+	// Server Settings -- see serversettings.go. Everything here operates
+	// directly on local files/processes (no RPC hop to owpengram-server's
+	// in-process admin API), so it works even for actions (Restart/Update)
+	// that owpengram-server could never safely perform on itself.
 	mux.Handle("GET /api/server/identity", s.serverManage(s.handleServerIdentityAPI))
+	mux.Handle("GET /api/server/add-server-link", s.serverManage(s.handleAddServerLinkAPI))
 	mux.Handle("GET /api/server/icon", s.serverManage(s.handleServerIconAPI))
 	mux.Handle("POST /api/actions/set-server-identity", s.serverManage(s.handleSetServerIdentityAPI))
 	mux.Handle("POST /api/actions/set-welcome-message-templates", s.serverManage(s.handleSetWelcomeMessageTemplatesAPI))
@@ -444,20 +464,6 @@ func (s *server) handleDashboardAPI(w http.ResponseWriter, r *http.Request) {
 
 type actorKey struct{}
 
-type operatorIDKey struct{}
-
-// operatorIDFromContext returns the admin_console_users id of the acting
-// session, 0 for the break-glass login. requireAuthAPI always stores it, so a
-// missing value is unreachable in practice; 0 is the safe reading for the
-// last-manager guard because the break-glass session never has a row being
-// edited.
-func operatorIDFromContext(ctx context.Context) int64 {
-	if id, ok := ctx.Value(operatorIDKey{}).(int64); ok {
-		return id
-	}
-	return 0
-}
-
 func actorFromContext(ctx context.Context) string {
 	if actor, ok := ctx.Value(actorKey{}).(string); ok && actor != "" {
 		return actor
@@ -483,11 +489,10 @@ func (s *server) handleApp(w http.ResponseWriter, r *http.Request) {
 }
 
 type loginRequest struct {
-	// Username selects a named account in admin_console_users. "admin" (the
-	// break-glass operator) checks the secret against TELESRV_ADMIN_UI_PASSWORD
-	// / _TOKEN instead, which keeps the pre-accounts login working and doubles
-	// as the way back in if the database is unreachable or every named account
-	// is locked out.
+	// Username selects a named account in admin_console_users. Left empty, the
+	// credential is checked against TELESRV_ADMIN_UI_PASSWORD / _TOKEN instead,
+	// which keeps the pre-accounts login working and doubles as the way back in
+	// if the database is unreachable or every named account is locked out.
 	Username string `json:"username"`
 	Secret   string `json:"secret"`
 }
@@ -523,9 +528,6 @@ func (s *server) handleAPILogin(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusUnauthorized, "invalid credential")
 		return
 	}
-	if identity.userID > 0 && s.read != nil {
-		s.read.touchAdminConsoleLogin(r.Context(), identity.userID)
-	}
 	csrfToken, err := newCSRFToken()
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, err.Error())
@@ -555,14 +557,26 @@ func (s *server) handleAPILogin(w http.ResponseWriter, r *http.Request) {
 	})
 	setCSRFCookie(w, csrfToken, sessionTTL)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"actor":       identity.actor,
-		"permissions": permissions.List(),
-		"csrf_token":  csrfToken,
+		"actor":                         identity.actor,
+		"permissions":                   permissions.List(),
+		"csrf_token":                    csrfToken,
+		"hide_third_party_verification": s.cfg.HideThirdPartyVerification,
+		"donations_enabled":             s.cfg.DonationsEnabled,
 	})
 }
 
 func (s *server) validSecret(secret string) bool {
 	if s.cfg.Password != "" && subtle.ConstantTimeCompare([]byte(secret), []byte(s.cfg.Password)) == 1 {
+		// The password quickstart auto-generates for the very first login
+		// (see identity.Store.TemporaryPasswordMatches) is only good until
+		// the first-run wizard finishes -- one login's worth of "how do I
+		// even get in", not a credential anyone actually chose to keep
+		// around. A password an operator set on purpose, whether by saving
+		// one from Server Settings or editing .env by hand, never matches
+		// the stored generated value, so this never touches it.
+		if s.identity.TemporaryPasswordMatches(s.cfg.Password) && !s.identity.SetupPending() {
+			return false
+		}
 		return true
 	}
 	if s.cfg.Token != "" && subtle.ConstantTimeCompare([]byte(secret), []byte(s.cfg.Token)) == 1 {
@@ -576,10 +590,27 @@ func (s *server) handleAPILogout(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// supportedTLLayers returns every MTProto TL schema layer this server binary
+// can admit and encode for, oldest first. Probes tlprofile.ResolveProfile
+// (the vendored td package's registry) rather than hardcoding a range here,
+// so this stays correct as new profiles get added upstream without a
+// second place to remember to update. tg.Layer is always the newest one and
+// is included by construction, since ResolveProfile(tg.Layer) must succeed.
+func supportedTLLayers() []int {
+	var layers []int
+	for n := 1; n <= tg.Layer; n++ {
+		if _, ok := tlprofile.ResolveProfile(n); ok {
+			layers = append(layers, n)
+		}
+	}
+	return layers
+}
+
 // handleSession is what the panel asks on load. It reports the permissions the
 // session carries, so the UI can hide a section the operator may not use rather
 // than letting them walk into a 403.
 func (s *server) handleSession(w http.ResponseWriter, r *http.Request) {
+	build := currentBuildMetadata()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"actor":       actorFromContext(r.Context()),
 		"permissions": permissionsFromContext(r.Context()).List(),
@@ -611,22 +642,18 @@ func (s *server) handleStarGiftsAPI(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"Gifts": rows})
-}
-
-// handleStarGiftAuctionsAPI backs the auctions tab: the live state of every
-// operator-authored auction and scheduled drop.
-func (s *server) handleStarGiftAuctionsAPI(w http.ResponseWriter, r *http.Request) {
-	if s.read == nil {
-		writeAPIError(w, http.StatusServiceUnavailable, "read store is not configured")
-		return
+	resp := map[string]any{
+		"counts":  counts,
+		"storage": storage,
 	}
-	rows, err := s.read.ListStarGiftAuctions(r.Context())
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, err.Error())
-		return
+	if s.hostStats != nil {
+		resp["host"] = s.hostStats.Snapshot()
+		resp["host_history"] = s.hostStats.History()
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"Auctions": rows})
+	// Also here, not only in the session payload: the session is read once at
+	// sign-in, and the first release check usually lands after that.
+	resp["update"] = s.updates.Snapshot()
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *server) handleEmojiAPI(w http.ResponseWriter, r *http.Request) {
@@ -694,183 +721,6 @@ func (s *server) handleEmojiAnimationAPI(w http.ResponseWriter, r *http.Request)
 	w.Header().Set("Cache-Control", "private, max-age=60")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(raw)
-}
-
-func (s *server) handleStickerSetsAPI(w http.ResponseWriter, r *http.Request) {
-	if s.read == nil {
-		writeAPIError(w, http.StatusServiceUnavailable, "read store is not configured")
-		return
-	}
-	rows, err := s.read.ListStickerSets(r.Context(), r.URL.Query().Get("kind"))
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"rows":      rows,
-		"max_items": domain.MaxStickerSetItems,
-	})
-}
-
-func (s *server) handleStickerSetDocumentsAPI(w http.ResponseWriter, r *http.Request) {
-	if s.read == nil {
-		writeAPIError(w, http.StatusServiceUnavailable, "read store is not configured")
-		return
-	}
-	setID, err := parseInt64(r.PathValue("id"))
-	if err != nil || setID <= 0 {
-		writeAPIError(w, http.StatusBadRequest, "invalid sticker set id")
-		return
-	}
-	ids, err := s.read.StickerSetDocumentIDs(r.Context(), setID)
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"document_ids": ids})
-}
-
-func (s *server) handleStickerDocumentAnimationAPI(w http.ResponseWriter, r *http.Request) {
-	documentID, err := parseInt64(r.PathValue("id"))
-	if err != nil || documentID <= 0 {
-		writeAPIError(w, http.StatusBadRequest, "invalid document id")
-		return
-	}
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet,
-		fmt.Sprintf("%s/v1/stickers/documents/%d/animation", s.cfg.AdminAPIURL, documentID), nil)
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	req.Header.Set("Authorization", "Bearer "+s.cfg.AdminAPIToken)
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		writeAPIError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, domain.MaxStickerMaterialDocumentSize+1))
-	if err != nil || int64(len(raw)) > domain.MaxStickerMaterialDocumentSize {
-		writeAPIError(w, http.StatusBadGateway, "invalid sticker preview response")
-		return
-	}
-	if resp.StatusCode != http.StatusOK {
-		writeAPIError(w, resp.StatusCode, string(raw))
-		return
-	}
-	contentType := resp.Header.Get("Content-Type")
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", "private, max-age=300")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(raw)
-}
-
-func (s *server) handleGifCatalogAPI(w http.ResponseWriter, r *http.Request) {
-	s.proxyAdminJSONNoStore(w, r, "/v1/gif-catalog", 1<<20)
-}
-
-func (s *server) handleGifCatalogPreviewAPI(w http.ResponseWriter, r *http.Request) {
-	documentID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil || documentID <= 0 {
-		writeAPIError(w, http.StatusBadRequest, "invalid document id")
-		return
-	}
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet,
-		fmt.Sprintf("%s/v1/gif-catalog/documents/%d/preview", s.cfg.AdminAPIURL, documentID), nil)
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	req.Header.Set("Authorization", "Bearer "+s.cfg.AdminAPIToken)
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		writeAPIError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, domain.MaxGifCatalogDocumentSize+1))
-	if err != nil || len(raw) > domain.MaxGifCatalogDocumentSize {
-		writeAPIError(w, http.StatusBadGateway, "invalid gif preview response")
-		return
-	}
-	if resp.StatusCode != http.StatusOK {
-		writeAPIError(w, resp.StatusCode, string(raw))
-		return
-	}
-	w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
-	w.Header().Set("Cache-Control", "private, max-age=60")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(raw)
-}
-
-func (s *server) handleStarGiftAnimationAPI(w http.ResponseWriter, r *http.Request) {
-	giftID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil || giftID <= 0 {
-		writeAPIError(w, http.StatusBadRequest, "invalid gift id")
-		return
-	}
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet,
-		fmt.Sprintf("%s/v1/gifts/%d/animation", s.cfg.AdminAPIURL, giftID), nil)
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	req.Header.Set("Authorization", "Bearer "+s.cfg.AdminAPIToken)
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		writeAPIError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
-	if err != nil || len(raw) > 4<<20 {
-		writeAPIError(w, http.StatusBadGateway, "invalid animation response")
-		return
-	}
-	if resp.StatusCode != http.StatusOK {
-		writeAPIError(w, resp.StatusCode, string(raw))
-		return
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "private, max-age=60")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(raw)
-}
-
-func (s *server) handleStarGiftCollectiblesAPI(w http.ResponseWriter, r *http.Request) {
-	giftID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil || giftID <= 0 {
-		writeAPIError(w, http.StatusBadRequest, "invalid gift id")
-		return
-	}
-	s.proxyAdminJSON(w, r, fmt.Sprintf("/v1/gifts/%d/collectibles", giftID), 4<<20)
-}
-
-func (s *server) handleOfficialStarGiftsAPI(w http.ResponseWriter, r *http.Request) {
-	s.proxyAdminJSON(w, r, "/v1/official-gifts", 4<<20)
-}
-
-func (s *server) handleOfficialStarGiftAnimationAPI(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.PathValue("id"))
-	if _, err := strconv.ParseInt(id, 10, 64); err != nil {
-		writeAPIError(w, http.StatusBadRequest, "invalid official gift id")
-		return
-	}
-	s.proxyAdminJSON(w, r, "/v1/official-gifts/"+id+"/animation", 4<<20)
-}
-
-func (s *server) handleStarGiftCollectibleAnimationAPI(w http.ResponseWriter, r *http.Request) {
-	giftID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	attributeID, attrErr := strconv.ParseInt(r.PathValue("attribute_id"), 10, 64)
-	kind := r.PathValue("kind")
-	if err != nil || giftID <= 0 || attrErr != nil || attributeID <= 0 || (kind != "model" && kind != "pattern") {
-		writeAPIError(w, http.StatusBadRequest, "invalid collectible animation")
-		return
-	}
-	s.proxyAdminJSON(w, r, fmt.Sprintf("/v1/gifts/%d/collectibles/%s/%d/animation", giftID, kind, attributeID), 4<<20)
 }
 
 func (s *server) proxyAdminJSON(w http.ResponseWriter, r *http.Request, apiPath string, maxBytes int64) {
@@ -1028,13 +878,20 @@ func (s *server) handleAccountsAPI(w http.ResponseWriter, r *http.Request) {
 	beforeID, _ := parseInt64(r.URL.Query().Get("before_id"))
 	beforeActiveUS, _ := parseInt64(r.URL.Query().Get("before_active_us"))
 	limit, _ := parseInt(r.URL.Query().Get("limit"))
+	query := r.URL.Query()
+	filter := AccountFilter{
+		Premium:  query.Get("premium") == "1",
+		Verified: query.Get("verified") == "1",
+		Frozen:   query.Get("frozen") == "1",
+		HasEmail: query.Get("has_email") == "1",
+	}
 	rows := []AccountRow{}
 	hasMore := false
 	var err error
 	if strings.TrimSpace(q) != "" {
-		rows, err = s.read.SearchAccounts(r.Context(), q)
+		rows, hasMore, err = s.read.SearchAccounts(r.Context(), q, filter, beforeActiveUS, beforeID, limit)
 	} else {
-		rows, hasMore, err = s.read.ListAccounts(r.Context(), beforeActiveUS, beforeID, limit)
+		rows, hasMore, err = s.read.ListAccounts(r.Context(), filter, beforeActiveUS, beforeID, limit)
 	}
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, err.Error())
@@ -1091,6 +948,63 @@ func (s *server) handleSharedDeviceGroupsAPI(w http.ResponseWriter, r *http.Requ
 	})
 }
 
+func (s *server) handleBroadcastsAPI(w http.ResponseWriter, r *http.Request) {
+	if s.read == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "read store is not configured")
+		return
+	}
+	beforeID, _ := parseInt64(r.URL.Query().Get("before_id"))
+	limit, _ := parseInt(r.URL.Query().Get("limit"))
+	rows, hasMore, err := s.read.ListBroadcasts(r.Context(), beforeID, limit)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	nextBeforeID := int64(0)
+	if hasMore && len(rows) > 0 {
+		nextBeforeID = rows[len(rows)-1].ID
+	}
+	if limit <= 0 {
+		limit = accountListDefaultLimit
+	}
+	if limit > accountListMaxLimit {
+		limit = accountListMaxLimit
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"limit":          limit,
+		"rows":           rows,
+		"has_more":       hasMore,
+		"next_before_id": nextBeforeID,
+	})
+}
+
+func (s *server) handleAccountsStatsAPI(w http.ResponseWriter, r *http.Request) {
+	if s.read == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "read store is not configured")
+		return
+	}
+	total, err := s.read.CountAccounts(r.Context())
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	online, err := s.read.CountOnlineAccounts(r.Context())
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	filters, err := s.read.CountAccountFilters(r.Context())
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"total":   total,
+		"online":  online,
+		"filters": filters,
+	})
+}
+
 func (s *server) handleAccountDetailAPI(w http.ResponseWriter, r *http.Request) {
 	if s.read == nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "read store is not configured")
@@ -1109,21 +1023,17 @@ func (s *server) handleAccountDetailAPI(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, detail)
 }
 
+// handleAccountAvatarAPI streams the account's current profile photo straight
+// through from the real telesrv admin API (/v1/accounts/{id}/avatar) — unlike
+// every other /api/* handler here, the response is raw image bytes, not JSON,
+// so it can't reuse callAdminAPI/writeJSON.
 func (s *server) handleAccountAvatarAPI(w http.ResponseWriter, r *http.Request) {
-	s.proxyAvatar(w, r, "accounts")
-}
-
-func (s *server) handleChannelAvatarAPI(w http.ResponseWriter, r *http.Request) {
-	s.proxyAvatar(w, r, "channels")
-}
-
-func (s *server) proxyAvatar(w http.ResponseWriter, r *http.Request, kind string) {
-	id, err := parseInt64(r.PathValue("id"))
-	if err != nil || id <= 0 {
+	userID, err := parseInt64(r.PathValue("id"))
+	if err != nil || userID <= 0 {
 		http.NotFound(w, r)
 		return
 	}
-	apiPath := fmt.Sprintf("/v1/%s/%d/avatar", kind, id)
+	apiPath := fmt.Sprintf("/v1/accounts/%d/avatar", userID)
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, s.cfg.AdminAPIURL+apiPath, nil)
 	if err != nil {
 		http.NotFound(w, r)
@@ -1154,6 +1064,103 @@ func (s *server) proxyAvatar(w http.ResponseWriter, r *http.Request, kind string
 	_, _ = w.Write(data)
 }
 
+// handleChannelAvatarAPI streams a channel's current avatar straight through
+// from the real telesrv admin API (/v1/channels/{id}/avatar), mirroring
+// handleAccountAvatarAPI.
+func (s *server) handleChannelAvatarAPI(w http.ResponseWriter, r *http.Request) {
+	channelID, err := parseInt64(r.PathValue("id"))
+	if err != nil || channelID <= 0 {
+		http.NotFound(w, r)
+		return
+	}
+	apiPath := fmt.Sprintf("/v1/channels/%d/avatar", channelID)
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, s.cfg.AdminAPIURL+apiPath, nil)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+s.cfg.AdminAPIToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		http.NotFound(w, r)
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil || len(data) == 0 {
+		http.NotFound(w, r)
+		return
+	}
+	if contentType := resp.Header.Get("Content-Type"); contentType != "" {
+		w.Header().Set("Content-Type", contentType)
+	}
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+type setChannelAvatarAPIRequest struct {
+	CommandID string `json:"command_id"`
+	Reason    string `json:"reason"`
+	Confirm   bool   `json:"confirm"`
+	ChannelID int64  `json:"channel_id"`
+}
+
+func (s *server) handleSetChannelAvatarAPI(w http.ResponseWriter, r *http.Request) {
+	defer r.Body.Close()
+	r.Body = http.MaxBytesReader(w, r.Body, admin.MaxAccountAvatarBytes+(1<<20))
+	if err := r.ParseMultipartForm(1 << 20); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid multipart form: "+err.Error())
+		return
+	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
+	var body setChannelAvatarAPIRequest
+	dec := json.NewDecoder(strings.NewReader(r.FormValue("metadata")))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid metadata: "+err.Error())
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "avatar file is required")
+		return
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, admin.MaxAccountAvatarBytes+1))
+	if err != nil || len(data) == 0 || int64(len(data)) > admin.MaxAccountAvatarBytes {
+		writeAPIError(w, http.StatusBadRequest, "avatar file is empty or too large")
+		return
+	}
+	req := admin.SetChannelAvatarRequest{
+		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "set-channel-avatar"),
+		ChannelID:   body.ChannelID,
+		FileName:    header.Filename,
+	}
+	result, err := s.callAdminMultipart(r.Context(), "/v1/channels/set-avatar", req, header.Filename, data)
+	writeCommandResultAPI(w, result, err)
+}
+
+// filterOutBot drops the given bot id from a row slice in place, preserving
+// order. Used to keep a hidden built-in bot out of admin listings without
+// touching the underlying SQL projection.
+func filterOutBot(rows []BotRow, excludeID int64) []BotRow {
+	out := rows[:0]
+	for _, row := range rows {
+		if row.ID != excludeID {
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
 func (s *server) handleBotsAPI(w http.ResponseWriter, r *http.Request) {
 	if s.read == nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "read store is not configured")
@@ -1162,17 +1169,37 @@ func (s *server) handleBotsAPI(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
 	beforeID, _ := parseInt64(r.URL.Query().Get("before_id"))
 	limit, _ := parseInt(r.URL.Query().Get("limit"))
+	filter := BotFilter{
+		Verified: r.URL.Query().Get("verified") == "1",
+		System:   r.URL.Query().Get("system") == "1",
+		UserMade: r.URL.Query().Get("user") == "1",
+	}
 	rows := []BotRow{}
 	hasMore := false
 	var err error
 	if strings.TrimSpace(q) != "" {
-		rows, err = s.read.SearchBots(r.Context(), q)
+		rows, err = s.read.SearchBots(r.Context(), q, filter)
 	} else {
-		rows, hasMore, err = s.read.ListBots(r.Context(), beforeID, limit)
+		rows, hasMore, err = s.read.ListBots(r.Context(), filter, beforeID, limit)
 	}
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	hiddenBotID := int64(0)
+	if s.cfg.HideThirdPartyVerification {
+		hiddenBotID = domain.VerifierBotUserID
+	}
+	filterCounts, err := s.read.CountBotFilters(r.Context(), hiddenBotID)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	// @marksbot is not fully finished (see requireThirdPartyVerificationVisible):
+	// while third-party verification is hidden, it must not be discoverable in
+	// the bot list either, not just unreachable at /api/botverification/*.
+	if s.cfg.HideThirdPartyVerification {
+		rows = filterOutBot(rows, domain.VerifierBotUserID)
 	}
 	nextBeforeID := int64(0)
 	if hasMore && len(rows) > 0 {
@@ -1191,36 +1218,7 @@ func (s *server) handleBotsAPI(w http.ResponseWriter, r *http.Request) {
 		"has_more":       hasMore,
 		"next_before_id": nextBeforeID,
 		"listing":        strings.TrimSpace(q) == "",
-	})
-}
-
-func (s *server) handleBroadcastsAPI(w http.ResponseWriter, r *http.Request) {
-	if s.read == nil {
-		writeAPIError(w, http.StatusServiceUnavailable, "read store is not configured")
-		return
-	}
-	beforeID, _ := parseInt64(r.URL.Query().Get("before_id"))
-	limit, _ := parseInt(r.URL.Query().Get("limit"))
-	rows, hasMore, err := s.read.ListBroadcasts(r.Context(), beforeID, limit)
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	nextBeforeID := "0"
-	if hasMore && len(rows) > 0 {
-		nextBeforeID = strconv.FormatInt(rows[len(rows)-1].ID, 10)
-	}
-	if limit <= 0 {
-		limit = accountListDefaultLimit
-	}
-	if limit > accountListMaxLimit {
-		limit = accountListMaxLimit
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"limit":          limit,
-		"rows":           rows,
-		"has_more":       hasMore,
-		"next_before_id": nextBeforeID,
+		"filter_counts":  filterCounts,
 	})
 }
 
@@ -1232,6 +1230,10 @@ func (s *server) handleBotDetailAPI(w http.ResponseWriter, r *http.Request) {
 	botID, err := parseInt64(r.PathValue("id"))
 	if err != nil || botID <= 0 {
 		writeAPIError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	if s.cfg.HideThirdPartyVerification && botID == domain.VerifierBotUserID {
+		writeAPIError(w, http.StatusNotFound, "bot not found")
 		return
 	}
 	detail, err := s.read.BotDetail(r.Context(), botID)
@@ -1275,298 +1277,29 @@ type createBroadcastAPIRequest struct {
 	UserIDs    []int64 `json:"user_ids,omitempty"`
 }
 
+// handleCreateBroadcastAPI forwards a broadcast create straight to the admin
+// API. "all" mode is no longer pre-resolved into an explicit id list here:
+// the admin service snapshots the current eligible user set itself and the
+// broadcast worker enumerates it incrementally, so "every user" never has
+// to cross this boundary (or the one after it) as a potentially huge id
+// slice. Only "selected" mode carries UserIDs, already an operator-picked
+// list bounded by domain.MaxBroadcastSelectedRecipients.
 func (s *server) handleCreateBroadcastAPI(w http.ResponseWriter, r *http.Request) {
 	var body createBroadcastAPIRequest
 	if !decodeAction(w, r, &body) {
 		return
 	}
+	userIDs := body.UserIDs
+	if body.TargetMode == "all" {
+		userIDs = nil
+	}
 	req := admin.CreateBroadcastRequest{
 		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "create-broadcast"),
 		Message:     body.Message,
 		TargetMode:  body.TargetMode,
-		UserIDs:     body.UserIDs,
+		UserIDs:     userIDs,
 	}
 	result, err := s.callAdminAPI(r.Context(), "/v1/broadcasts/create", req)
-	writeCommandResultAPI(w, result, err)
-}
-
-type setStickerSetArchivedAPIRequest struct {
-	CommandID string    `json:"command_id"`
-	Reason    string    `json:"reason"`
-	Confirm   bool      `json:"confirm"`
-	SetID     flexInt64 `json:"set_id"`
-	Archived  bool      `json:"archived"`
-}
-
-func (s *server) handleSetStickerSetArchivedAPI(w http.ResponseWriter, r *http.Request) {
-	var body setStickerSetArchivedAPIRequest
-	if !decodeAction(w, r, &body) {
-		return
-	}
-	req := admin.SetStickerSetArchivedRequest{
-		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "set-sticker-set-archived"),
-		SetID:       body.SetID.Int64(),
-		Archived:    body.Archived,
-	}
-	result, err := s.callAdminAPI(r.Context(), "/v1/stickers/set-archived", req)
-	writeCommandResultAPI(w, result, err)
-}
-
-type setStickerSetSortOrderAPIRequest struct {
-	CommandID string    `json:"command_id"`
-	Reason    string    `json:"reason"`
-	Confirm   bool      `json:"confirm"`
-	SetID     flexInt64 `json:"set_id"`
-	SortOrder int       `json:"sort_order"`
-}
-
-func (s *server) handleSetStickerSetSortOrderAPI(w http.ResponseWriter, r *http.Request) {
-	var body setStickerSetSortOrderAPIRequest
-	if !decodeAction(w, r, &body) {
-		return
-	}
-	req := admin.SetStickerSetSortOrderRequest{
-		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "set-sticker-set-sort-order"),
-		SetID:       body.SetID.Int64(),
-		SortOrder:   body.SortOrder,
-	}
-	result, err := s.callAdminAPI(r.Context(), "/v1/stickers/set-sort-order", req)
-	writeCommandResultAPI(w, result, err)
-}
-
-type renameStickerSetAPIRequest struct {
-	CommandID string    `json:"command_id"`
-	Reason    string    `json:"reason"`
-	Confirm   bool      `json:"confirm"`
-	SetID     flexInt64 `json:"set_id"`
-	Title     string    `json:"title"`
-}
-
-func (s *server) handleRenameStickerSetAPI(w http.ResponseWriter, r *http.Request) {
-	var body renameStickerSetAPIRequest
-	if !decodeAction(w, r, &body) {
-		return
-	}
-	req := admin.RenameStickerSetRequest{
-		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "rename-sticker-set"),
-		SetID:       body.SetID.Int64(),
-		Title:       body.Title,
-	}
-	result, err := s.callAdminAPI(r.Context(), "/v1/stickers/rename", req)
-	writeCommandResultAPI(w, result, err)
-}
-
-type deleteStickerSetAPIRequest struct {
-	CommandID string    `json:"command_id"`
-	Reason    string    `json:"reason"`
-	Confirm   bool      `json:"confirm"`
-	SetID     flexInt64 `json:"set_id"`
-}
-
-func (s *server) handleDeleteStickerSetAPI(w http.ResponseWriter, r *http.Request) {
-	var body deleteStickerSetAPIRequest
-	if !decodeAction(w, r, &body) {
-		return
-	}
-	req := admin.DeleteStickerSetRequest{
-		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "delete-sticker-set"),
-		SetID:       body.SetID.Int64(),
-	}
-	result, err := s.callAdminAPI(r.Context(), "/v1/stickers/delete", req)
-	writeCommandResultAPI(w, result, err)
-}
-
-type stickerSetActionMeta struct {
-	CommandID string `json:"command_id"`
-	Reason    string `json:"reason"`
-	Confirm   bool   `json:"confirm"`
-	Title     string `json:"title,omitempty"`
-	ShortName string `json:"short_name,omitempty"`
-	Kind      string `json:"kind,omitempty"`
-	SetID     string `json:"set_id,omitempty"`
-	Emoji     string `json:"emoji"`
-	Keywords  string `json:"keywords,omitempty"`
-}
-
-func (s *server) handleCreateStickerSetAPI(w http.ResponseWriter, r *http.Request) {
-	body, header, data, ok := decodeStickerMultipart(w, r, "sticker file is required")
-	if !ok {
-		return
-	}
-	req := admin.CreateStickerSetRequest{
-		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "create-sticker-set"),
-		Title:       body.Title,
-		ShortName:   body.ShortName,
-		Kind:        body.Kind,
-		Emoji:       body.Emoji,
-		Keywords:    body.Keywords,
-		FileName:    header.Filename,
-	}
-	result, err := s.callAdminMultipart(r.Context(), "/v1/stickers/create", req, header.Filename, data)
-	writeCommandResultAPI(w, result, err)
-}
-
-func (s *server) handleAddStickerToSetAPI(w http.ResponseWriter, r *http.Request) {
-	body, header, data, ok := decodeStickerMultipart(w, r, "sticker file is required")
-	if !ok {
-		return
-	}
-	setID, err := strconv.ParseInt(strings.TrimSpace(body.SetID), 10, 64)
-	if err != nil || setID <= 0 {
-		writeAPIError(w, http.StatusBadRequest, "invalid sticker set id")
-		return
-	}
-	req := admin.AddStickerToSetRequest{
-		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "add-sticker-to-set"),
-		SetID:       setID,
-		Emoji:       body.Emoji,
-		Keywords:    body.Keywords,
-		FileName:    header.Filename,
-	}
-	result, err := s.callAdminMultipart(r.Context(), "/v1/stickers/add", req, header.Filename, data)
-	writeCommandResultAPI(w, result, err)
-}
-
-func decodeStickerMultipart(w http.ResponseWriter, r *http.Request, missingFileMessage string) (stickerSetActionMeta, *multipart.FileHeader, []byte, bool) {
-	defer r.Body.Close()
-	r.Body = http.MaxBytesReader(w, r.Body, domain.MaxStickerMaterialDocumentSize+(2<<20))
-	if err := r.ParseMultipartForm(1 << 20); err != nil {
-		writeAPIError(w, http.StatusBadRequest, "invalid multipart form: "+err.Error())
-		return stickerSetActionMeta{}, nil, nil, false
-	}
-	if r.MultipartForm != nil {
-		defer r.MultipartForm.RemoveAll()
-	}
-	var body stickerSetActionMeta
-	dec := json.NewDecoder(strings.NewReader(r.FormValue("metadata")))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&body); err != nil {
-		writeAPIError(w, http.StatusBadRequest, "invalid metadata: "+err.Error())
-		return stickerSetActionMeta{}, nil, nil, false
-	}
-	file, header, err := r.FormFile("file")
-	if err != nil {
-		writeAPIError(w, http.StatusBadRequest, missingFileMessage)
-		return stickerSetActionMeta{}, nil, nil, false
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, domain.MaxStickerMaterialDocumentSize+1))
-	if err != nil || len(data) == 0 || int64(len(data)) > domain.MaxStickerMaterialDocumentSize {
-		writeAPIError(w, http.StatusBadRequest, "sticker file is empty or too large")
-		return stickerSetActionMeta{}, nil, nil, false
-	}
-	return body, header, data, true
-}
-
-type removeStickerFromSetAPIRequest struct {
-	CommandID  string    `json:"command_id"`
-	Reason     string    `json:"reason"`
-	Confirm    bool      `json:"confirm"`
-	SetID      flexInt64 `json:"set_id"`
-	DocumentID flexInt64 `json:"document_id"`
-}
-
-func (s *server) handleRemoveStickerFromSetAPI(w http.ResponseWriter, r *http.Request) {
-	var body removeStickerFromSetAPIRequest
-	if !decodeAction(w, r, &body) {
-		return
-	}
-	req := admin.RemoveStickerFromSetRequest{
-		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "remove-sticker-from-set"),
-		SetID:       body.SetID.Int64(),
-		DocumentID:  body.DocumentID.Int64(),
-	}
-	result, err := s.callAdminAPI(r.Context(), "/v1/stickers/remove", req)
-	writeCommandResultAPI(w, result, err)
-}
-
-type gifCatalogActionMeta struct {
-	CommandID string `json:"command_id"`
-	Reason    string `json:"reason"`
-	Confirm   bool   `json:"confirm"`
-	Title     string `json:"title"`
-}
-
-func (s *server) handleCreateGifCatalogEntryAPI(w http.ResponseWriter, r *http.Request) {
-	defer r.Body.Close()
-	r.Body = http.MaxBytesReader(w, r.Body, domain.MaxGifCatalogUploadSize+(2<<20))
-	if err := r.ParseMultipartForm(1 << 20); err != nil {
-		writeAPIError(w, http.StatusBadRequest, "invalid multipart form: "+err.Error())
-		return
-	}
-	if r.MultipartForm != nil {
-		defer r.MultipartForm.RemoveAll()
-	}
-	var body gifCatalogActionMeta
-	dec := json.NewDecoder(strings.NewReader(r.FormValue("metadata")))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&body); err != nil {
-		writeAPIError(w, http.StatusBadRequest, "invalid metadata: "+err.Error())
-		return
-	}
-	file, header, err := r.FormFile("file")
-	if err != nil {
-		writeAPIError(w, http.StatusBadRequest, "gif file is required")
-		return
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, domain.MaxGifCatalogUploadSize+1))
-	if err != nil || len(data) == 0 || len(data) > domain.MaxGifCatalogUploadSize {
-		writeAPIError(w, http.StatusBadRequest, "gif file is empty or too large")
-		return
-	}
-	req := admin.CreateGifCatalogEntryRequest{CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "create-gif"), Title: body.Title}
-	result, err := s.callAdminMultipart(r.Context(), "/v1/gif-catalog/create", req, header.Filename, data)
-	writeCommandResultAPI(w, result, err)
-}
-
-type gifCatalogStateAPIRequest struct {
-	CommandID string `json:"command_id"`
-	Reason    string `json:"reason"`
-	Confirm   bool   `json:"confirm"`
-	ID        int64  `json:"id,string"`
-	Enabled   bool   `json:"enabled,omitempty"`
-	SortOrder int    `json:"sort_order,omitempty"`
-	Category  string `json:"category"`
-}
-
-func (s *server) handleSetGifCatalogEnabledAPI(w http.ResponseWriter, r *http.Request) {
-	var body gifCatalogStateAPIRequest
-	if !decodeAction(w, r, &body) {
-		return
-	}
-	req := admin.SetGifCatalogEnabledRequest{CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "set-gif-enabled"), ID: body.ID, Enabled: body.Enabled}
-	result, err := s.callAdminAPI(r.Context(), "/v1/gif-catalog/set-enabled", req)
-	writeCommandResultAPI(w, result, err)
-}
-
-func (s *server) handleSetGifCatalogSortOrderAPI(w http.ResponseWriter, r *http.Request) {
-	var body gifCatalogStateAPIRequest
-	if !decodeAction(w, r, &body) {
-		return
-	}
-	req := admin.SetGifCatalogSortOrderRequest{CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "set-gif-sort-order"), ID: body.ID, SortOrder: body.SortOrder}
-	result, err := s.callAdminAPI(r.Context(), "/v1/gif-catalog/set-sort-order", req)
-	writeCommandResultAPI(w, result, err)
-}
-
-func (s *server) handleSetGifCatalogCategoryAPI(w http.ResponseWriter, r *http.Request) {
-	var body gifCatalogStateAPIRequest
-	if !decodeAction(w, r, &body) {
-		return
-	}
-	req := admin.SetGifCatalogCategoryRequest{CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "set-gif-category"), ID: body.ID, Category: body.Category}
-	result, err := s.callAdminAPI(r.Context(), "/v1/gif-catalog/set-category", req)
-	writeCommandResultAPI(w, result, err)
-}
-
-func (s *server) handleDeleteGifCatalogEntryAPI(w http.ResponseWriter, r *http.Request) {
-	var body gifCatalogStateAPIRequest
-	if !decodeAction(w, r, &body) {
-		return
-	}
-	req := admin.DeleteGifCatalogEntryRequest{CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "delete-gif"), ID: body.ID}
-	result, err := s.callAdminAPI(r.Context(), "/v1/gif-catalog/delete", req)
 	writeCommandResultAPI(w, result, err)
 }
 
@@ -1619,14 +1352,24 @@ func (s *server) handleChannelsAPI(w http.ResponseWriter, r *http.Request) {
 	beforeID, _ := parseInt64(r.URL.Query().Get("before_id"))
 	beforeUpdatedUS, _ := parseInt64(r.URL.Query().Get("before_updated_us"))
 	limit, _ := parseInt(r.URL.Query().Get("limit"))
+	filter := ChannelFilter{
+		Channels: r.URL.Query().Get("channels") == "1",
+		Groups:   r.URL.Query().Get("groups") == "1",
+		Verified: r.URL.Query().Get("verified") == "1",
+	}
 	rows := []ChannelRow{}
 	hasMore := false
 	var err error
 	if strings.TrimSpace(q) != "" {
-		rows, err = s.read.SearchChannels(r.Context(), q)
+		rows, err = s.read.SearchChannels(r.Context(), q, filter)
 	} else {
-		rows, hasMore, err = s.read.ListChannels(r.Context(), beforeUpdatedUS, beforeID, limit)
+		rows, hasMore, err = s.read.ListChannels(r.Context(), filter, beforeUpdatedUS, beforeID, limit)
 	}
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	filterCounts, err := s.read.CountChannelFilters(r.Context())
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1652,6 +1395,7 @@ func (s *server) handleChannelsAPI(w http.ResponseWriter, r *http.Request) {
 		"next_before_id":         nextBeforeID,
 		"next_before_updated_us": nextBeforeUpdatedUS,
 		"listing":                strings.TrimSpace(q) == "",
+		"filter_counts":          filterCounts,
 	})
 }
 
@@ -1795,26 +1539,6 @@ func (s *server) handleSetAccountFrozenAPI(w http.ResponseWriter, r *http.Reques
 		AppealURL:   body.AppealURL,
 	}
 	result, err := s.callAdminAPI(r.Context(), "/v1/accounts/set-frozen", req)
-	writeCommandResultAPI(w, result, err)
-}
-
-type deleteAccountAPIRequest struct {
-	CommandID string `json:"command_id"`
-	Reason    string `json:"reason"`
-	Confirm   bool   `json:"confirm"`
-	UserID    int64  `json:"user_id"`
-}
-
-func (s *server) handleDeleteAccountAPI(w http.ResponseWriter, r *http.Request) {
-	var body deleteAccountAPIRequest
-	if !decodeAction(w, r, &body) {
-		return
-	}
-	req := admin.DeleteAccountRequest{
-		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "account.delete"),
-		UserID:      body.UserID,
-	}
-	result, err := s.callAdminAPI(r.Context(), "/v1/accounts/delete", req)
 	writeCommandResultAPI(w, result, err)
 }
 
@@ -2088,23 +1812,15 @@ func (s *server) handleSetLoginEmailAPI(w http.ResponseWriter, r *http.Request) 
 	writeCommandResultAPI(w, result, err)
 }
 
-type setAvatarAPIRequest struct {
+type setAccountAvatarAPIRequest struct {
 	CommandID string `json:"command_id"`
 	Reason    string `json:"reason"`
 	Confirm   bool   `json:"confirm"`
-	UserID    int64  `json:"user_id,omitempty"`
-	ChannelID int64  `json:"channel_id,omitempty"`
+	UserID    int64  `json:"user_id"`
 }
 
 func (s *server) handleSetAccountAvatarAPI(w http.ResponseWriter, r *http.Request) {
-	s.handleSetAvatarAPI(w, r, false)
-}
-
-func (s *server) handleSetChannelAvatarAPI(w http.ResponseWriter, r *http.Request) {
-	s.handleSetAvatarAPI(w, r, true)
-}
-
-func (s *server) handleSetAvatarAPI(w http.ResponseWriter, r *http.Request, channel bool) {
+	defer r.Body.Close()
 	r.Body = http.MaxBytesReader(w, r.Body, admin.MaxAccountAvatarBytes+(1<<20))
 	if err := r.ParseMultipartForm(1 << 20); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid multipart form: "+err.Error())
@@ -2113,7 +1829,7 @@ func (s *server) handleSetAvatarAPI(w http.ResponseWriter, r *http.Request, chan
 	if r.MultipartForm != nil {
 		defer r.MultipartForm.RemoveAll()
 	}
-	var body setAvatarAPIRequest
+	var body setAccountAvatarAPIRequest
 	dec := json.NewDecoder(strings.NewReader(r.FormValue("metadata")))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&body); err != nil {
@@ -2127,18 +1843,8 @@ func (s *server) handleSetAvatarAPI(w http.ResponseWriter, r *http.Request, chan
 	}
 	defer file.Close()
 	data, err := io.ReadAll(io.LimitReader(file, admin.MaxAccountAvatarBytes+1))
-	if err != nil || len(data) == 0 || len(data) > admin.MaxAccountAvatarBytes {
+	if err != nil || len(data) == 0 || int64(len(data)) > admin.MaxAccountAvatarBytes {
 		writeAPIError(w, http.StatusBadRequest, "avatar file is empty or too large")
-		return
-	}
-	if channel {
-		req := admin.SetChannelAvatarRequest{
-			CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "set-channel-avatar"),
-			ChannelID:   body.ChannelID,
-			FileName:    header.Filename,
-		}
-		result, err := s.callAdminMultipart(r.Context(), "/v1/channels/set-avatar", req, header.Filename, data)
-		writeCommandResultAPI(w, result, err)
 		return
 	}
 	req := admin.SetAccountAvatarRequest{
@@ -2147,6 +1853,52 @@ func (s *server) handleSetAvatarAPI(w http.ResponseWriter, r *http.Request, chan
 		FileName:    header.Filename,
 	}
 	result, err := s.callAdminMultipart(r.Context(), "/v1/accounts/set-avatar", req, header.Filename, data)
+	writeCommandResultAPI(w, result, err)
+}
+
+type setAccountAvatarVideoAPIRequest struct {
+	CommandID    string  `json:"command_id"`
+	Reason       string  `json:"reason"`
+	Confirm      bool    `json:"confirm"`
+	UserID       int64   `json:"user_id"`
+	VideoStartTs float64 `json:"video_start_ts"`
+}
+
+func (s *server) handleSetAccountAvatarVideoAPI(w http.ResponseWriter, r *http.Request) {
+	defer r.Body.Close()
+	r.Body = http.MaxBytesReader(w, r.Body, admin.MaxAccountAvatarVideoBytes+(1<<20))
+	if err := r.ParseMultipartForm(1 << 20); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid multipart form: "+err.Error())
+		return
+	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
+	var body setAccountAvatarVideoAPIRequest
+	dec := json.NewDecoder(strings.NewReader(r.FormValue("metadata")))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid metadata: "+err.Error())
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "avatar video file is required")
+		return
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, admin.MaxAccountAvatarVideoBytes+1))
+	if err != nil || len(data) == 0 || int64(len(data)) > admin.MaxAccountAvatarVideoBytes {
+		writeAPIError(w, http.StatusBadRequest, "avatar video file is empty or too large")
+		return
+	}
+	req := admin.SetAccountAvatarVideoRequest{
+		CommandMeta:  s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "set-avatar-video"),
+		UserID:       body.UserID,
+		FileName:     header.Filename,
+		VideoStartTs: body.VideoStartTs,
+	}
+	result, err := s.callAdminMultipart(r.Context(), "/v1/accounts/set-avatar-video", req, header.Filename, data)
 	writeCommandResultAPI(w, result, err)
 }
 
@@ -2332,7 +2084,7 @@ type revokeSessionsAPIRequest struct {
 	CommandID string    `json:"command_id"`
 	Reason    string    `json:"reason"`
 	Confirm   bool      `json:"confirm"`
-	UserID    int64     `json:"user_id"`
+	UserID    flexInt64 `json:"user_id"`
 	Hash      flexInt64 `json:"hash"`
 	KeepHash  flexInt64 `json:"keep_hash"`
 	RevokeAll bool      `json:"revoke_all"`
@@ -2345,7 +2097,7 @@ func (s *server) handleRevokeSessionsAPI(w http.ResponseWriter, r *http.Request)
 	}
 	req := admin.RevokeSessionsRequest{
 		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "revoke-sessions"),
-		UserID:      body.UserID,
+		UserID:      body.UserID.Int64(),
 		Hash:        body.Hash.Int64(),
 		KeepHash:    body.KeepHash.Int64(),
 		RevokeAll:   body.RevokeAll,
@@ -2679,79 +2431,521 @@ type setStarGiftEnabledAPIRequest struct {
 	CommandID string `json:"command_id"`
 	Reason    string `json:"reason"`
 	Confirm   bool   `json:"confirm"`
-	GiftID    int64  `json:"gift_id,string"`
-	Enabled   bool   `json:"enabled"`
+	SetID     int64  `json:"set_id,string"`
+	Title     string `json:"title"`
 }
 
-func (s *server) handleSetStarGiftEnabledAPI(w http.ResponseWriter, r *http.Request) {
-	var body setStarGiftEnabledAPIRequest
+func (s *server) handleRenameStickerSetAPI(w http.ResponseWriter, r *http.Request) {
+	var body renameStickerSetAPIRequest
 	if !decodeAction(w, r, &body) {
 		return
 	}
-	req := admin.SetStarGiftEnabledRequest{
-		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "set-gift-enabled"),
-		GiftID:      body.GiftID, Enabled: body.Enabled,
+	req := admin.RenameStickerSetRequest{
+		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "rename-sticker-set"),
+		SetID:       body.SetID, Title: body.Title,
 	}
-	result, err := s.callAdminAPI(r.Context(), "/v1/gifts/set-enabled", req)
+	result, err := s.callAdminAPI(r.Context(), "/v1/stickers/rename", req)
 	writeCommandResultAPI(w, result, err)
 }
 
-type setStarGiftSortOrderAPIRequest struct {
+type deleteStickerSetAPIRequest struct {
 	CommandID string `json:"command_id"`
 	Reason    string `json:"reason"`
 	Confirm   bool   `json:"confirm"`
-	GiftID    int64  `json:"gift_id,string"`
-	SortOrder int    `json:"sort_order"`
+	SetID     int64  `json:"set_id,string"`
 }
 
-func (s *server) handleSetStarGiftSortOrderAPI(w http.ResponseWriter, r *http.Request) {
-	var body setStarGiftSortOrderAPIRequest
+func (s *server) handleDeleteStickerSetAPI(w http.ResponseWriter, r *http.Request) {
+	var body deleteStickerSetAPIRequest
 	if !decodeAction(w, r, &body) {
 		return
 	}
-	req := admin.SetStarGiftSortOrderRequest{
-		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "set-gift-sort-order"),
-		GiftID:      body.GiftID, SortOrder: body.SortOrder,
+	req := admin.DeleteStickerSetRequest{
+		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "delete-sticker-set"),
+		SetID:       body.SetID,
 	}
-	result, err := s.callAdminAPI(r.Context(), "/v1/gifts/set-sort-order", req)
+	result, err := s.callAdminAPI(r.Context(), "/v1/stickers/delete", req)
 	writeCommandResultAPI(w, result, err)
 }
 
-type giveGiftAPIRequest struct {
-	CommandID           string `json:"command_id"`
-	Reason              string `json:"reason"`
-	Confirm             bool   `json:"confirm"`
-	SenderUserID        int64  `json:"sender_user_id"`
-	UserID              int64  `json:"user_id"`
-	ChannelID           int64  `json:"channel_id"`
-	GiftID              int64  `json:"gift_id,string"`
-	HideName            bool   `json:"hide_name"`
-	Message             string `json:"message"`
-	Upgrade             bool   `json:"upgrade"`
-	ModelAttributeID    int64  `json:"model_attribute_id,string"`
-	PatternAttributeID  int64  `json:"pattern_attribute_id,string"`
-	BackdropAttributeID int64  `json:"backdrop_attribute_id,string"`
+type createStickerSetAPIRequest struct {
+	CommandID string `json:"command_id"`
+	Reason    string `json:"reason"`
+	Confirm   bool   `json:"confirm"`
+	Title     string `json:"title"`
+	ShortName string `json:"short_name"`
+	Kind      string `json:"kind"`
+	Emoji     string `json:"emoji"`
+	Keywords  string `json:"keywords,omitempty"`
 }
 
-func (s *server) handleGiveGiftAPI(w http.ResponseWriter, r *http.Request) {
-	var body giveGiftAPIRequest
+func (s *server) handleCreateStickerSetAPI(w http.ResponseWriter, r *http.Request) {
+	defer r.Body.Close()
+	r.Body = http.MaxBytesReader(w, r.Body, 21<<20)
+	if err := r.ParseMultipartForm(1 << 20); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid multipart form: "+err.Error())
+		return
+	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
+	var body createStickerSetAPIRequest
+	dec := json.NewDecoder(strings.NewReader(r.FormValue("metadata")))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid metadata: "+err.Error())
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "sticker file is required")
+		return
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, (20<<20)+1))
+	if err != nil || len(data) == 0 || len(data) > 20<<20 {
+		writeAPIError(w, http.StatusBadRequest, "sticker file is empty or too large")
+		return
+	}
+	req := admin.CreateStickerSetRequest{
+		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "create-sticker-set"),
+		Title:       body.Title, ShortName: body.ShortName, Kind: body.Kind,
+		Emoji: body.Emoji, Keywords: body.Keywords, FileName: header.Filename,
+	}
+	result, err := s.callAdminMultipart(r.Context(), "/v1/stickers/create", req, header.Filename, data)
+	writeCommandResultAPI(w, result, err)
+}
+
+type addStickerToSetAPIRequest struct {
+	CommandID string `json:"command_id"`
+	Reason    string `json:"reason"`
+	Confirm   bool   `json:"confirm"`
+	SetID     int64  `json:"set_id,string"`
+	Emoji     string `json:"emoji"`
+	Keywords  string `json:"keywords,omitempty"`
+}
+
+func (s *server) handleAddStickerToSetAPI(w http.ResponseWriter, r *http.Request) {
+	defer r.Body.Close()
+	r.Body = http.MaxBytesReader(w, r.Body, 21<<20)
+	if err := r.ParseMultipartForm(1 << 20); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid multipart form: "+err.Error())
+		return
+	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
+	var body addStickerToSetAPIRequest
+	dec := json.NewDecoder(strings.NewReader(r.FormValue("metadata")))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid metadata: "+err.Error())
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "sticker file is required")
+		return
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, (20<<20)+1))
+	if err != nil || len(data) == 0 || len(data) > 20<<20 {
+		writeAPIError(w, http.StatusBadRequest, "sticker file is empty or too large")
+		return
+	}
+	req := admin.AddStickerToSetRequest{
+		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "add-sticker-to-set"),
+		SetID:       body.SetID, Emoji: body.Emoji, Keywords: body.Keywords, FileName: header.Filename,
+	}
+	result, err := s.callAdminMultipart(r.Context(), "/v1/stickers/add", req, header.Filename, data)
+	writeCommandResultAPI(w, result, err)
+}
+
+type removeStickerFromSetAPIRequest struct {
+	CommandID  string `json:"command_id"`
+	Reason     string `json:"reason"`
+	Confirm    bool   `json:"confirm"`
+	SetID      int64  `json:"set_id,string"`
+	DocumentID int64  `json:"document_id,string"`
+}
+
+func (s *server) handleRemoveStickerFromSetAPI(w http.ResponseWriter, r *http.Request) {
+	var body removeStickerFromSetAPIRequest
 	if !decodeAction(w, r, &body) {
 		return
 	}
-	req := admin.GiveGiftRequest{
-		CommandMeta:         s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "give-gift"),
-		SenderUserID:        body.SenderUserID,
-		UserID:              body.UserID,
-		ChannelID:           body.ChannelID,
-		GiftID:              body.GiftID,
-		HideName:            body.HideName,
-		Message:             body.Message,
-		Upgrade:             body.Upgrade,
-		ModelAttributeID:    body.ModelAttributeID,
-		PatternAttributeID:  body.PatternAttributeID,
-		BackdropAttributeID: body.BackdropAttributeID,
+	req := admin.RemoveStickerFromSetRequest{
+		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "remove-sticker-from-set"),
+		SetID:       body.SetID, DocumentID: body.DocumentID,
 	}
-	result, err := s.callAdminAPI(r.Context(), "/v1/gifts/give", req)
+	result, err := s.callAdminAPI(r.Context(), "/v1/stickers/remove", req)
+	writeCommandResultAPI(w, result, err)
+}
+
+func (s *server) handleGifCatalogAPI(w http.ResponseWriter, r *http.Request) {
+	if s.read == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "read store is not configured")
+		return
+	}
+	rows, err := s.read.ListGifCatalog(r.Context())
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rows": rows})
+}
+
+type createGifCatalogEntryAPIRequest struct {
+	CommandID string `json:"command_id"`
+	Reason    string `json:"reason"`
+	Confirm   bool   `json:"confirm"`
+	Title     string `json:"title"`
+}
+
+func (s *server) handleCreateGifCatalogEntryAPI(w http.ResponseWriter, r *http.Request) {
+	defer r.Body.Close()
+	r.Body = http.MaxBytesReader(w, r.Body, domain.MaxGifCatalogUploadSize+(1<<20))
+	if err := r.ParseMultipartForm(1 << 20); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid multipart form: "+err.Error())
+		return
+	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
+	var body createGifCatalogEntryAPIRequest
+	dec := json.NewDecoder(strings.NewReader(r.FormValue("metadata")))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid metadata: "+err.Error())
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "gif file is required")
+		return
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, domain.MaxGifCatalogUploadSize+1))
+	if err != nil || len(data) == 0 || int64(len(data)) > domain.MaxGifCatalogUploadSize {
+		writeAPIError(w, http.StatusBadRequest, "gif file is empty or too large")
+		return
+	}
+	req := admin.CreateGifCatalogEntryRequest{
+		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "create-gif-catalog-entry"),
+		Title:       body.Title, FileName: header.Filename,
+	}
+	result, err := s.callAdminMultipart(r.Context(), "/v1/gif-catalog/create", req, header.Filename, data)
+	writeCommandResultAPI(w, result, err)
+}
+
+type setGifCatalogEnabledAPIRequest struct {
+	CommandID string `json:"command_id"`
+	Reason    string `json:"reason"`
+	Confirm   bool   `json:"confirm"`
+	ID        int64  `json:"id,string"`
+	Enabled   bool   `json:"enabled"`
+}
+
+func (s *server) handleSetGifCatalogEnabledAPI(w http.ResponseWriter, r *http.Request) {
+	var body setGifCatalogEnabledAPIRequest
+	if !decodeAction(w, r, &body) {
+		return
+	}
+	req := admin.SetGifCatalogEnabledRequest{
+		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "set-gif-catalog-enabled"),
+		ID:          body.ID, Enabled: body.Enabled,
+	}
+	result, err := s.callAdminAPI(r.Context(), "/v1/gif-catalog/set-enabled", req)
+	writeCommandResultAPI(w, result, err)
+}
+
+type setGifCatalogSortOrderAPIRequest struct {
+	CommandID string `json:"command_id"`
+	Reason    string `json:"reason"`
+	Confirm   bool   `json:"confirm"`
+	ID        int64  `json:"id,string"`
+	SortOrder int    `json:"sort_order"`
+}
+
+func (s *server) handleSetGifCatalogSortOrderAPI(w http.ResponseWriter, r *http.Request) {
+	var body setGifCatalogSortOrderAPIRequest
+	if !decodeAction(w, r, &body) {
+		return
+	}
+	req := admin.SetGifCatalogSortOrderRequest{
+		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "set-gif-catalog-sort-order"),
+		ID:          body.ID, SortOrder: body.SortOrder,
+	}
+	result, err := s.callAdminAPI(r.Context(), "/v1/gif-catalog/set-sort-order", req)
+	writeCommandResultAPI(w, result, err)
+}
+
+type setGifCatalogCategoryAPIRequest struct {
+	CommandID string `json:"command_id"`
+	Reason    string `json:"reason"`
+	Confirm   bool   `json:"confirm"`
+	ID        int64  `json:"id,string"`
+	Category  string `json:"category"`
+}
+
+func (s *server) handleSetGifCatalogCategoryAPI(w http.ResponseWriter, r *http.Request) {
+	var body setGifCatalogCategoryAPIRequest
+	if !decodeAction(w, r, &body) {
+		return
+	}
+	req := admin.SetGifCatalogCategoryRequest{
+		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "set-gif-catalog-category"),
+		ID:          body.ID, Category: body.Category,
+	}
+	result, err := s.callAdminAPI(r.Context(), "/v1/gif-catalog/set-category", req)
+	writeCommandResultAPI(w, result, err)
+}
+
+type autoCategorizeGifCatalogAPIRequest struct {
+	CommandID string `json:"command_id"`
+	Reason    string `json:"reason"`
+	Confirm   bool   `json:"confirm"`
+}
+
+func (s *server) handleAutoCategorizeGifCatalogAPI(w http.ResponseWriter, r *http.Request) {
+	var body autoCategorizeGifCatalogAPIRequest
+	if !decodeAction(w, r, &body) {
+		return
+	}
+	req := admin.AutoCategorizeGifCatalogRequest{
+		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "auto-categorize-gif-catalog"),
+	}
+	result, err := s.callAdminAPI(r.Context(), "/v1/gif-catalog/auto-categorize", req)
+	writeCommandResultAPI(w, result, err)
+}
+
+type deleteUncategorizedGifsAPIRequest struct {
+	CommandID string `json:"command_id"`
+	Reason    string `json:"reason"`
+	Confirm   bool   `json:"confirm"`
+}
+
+func (s *server) handleDeleteUncategorizedGifsAPI(w http.ResponseWriter, r *http.Request) {
+	var body deleteUncategorizedGifsAPIRequest
+	if !decodeAction(w, r, &body) {
+		return
+	}
+	req := admin.DeleteUncategorizedGifsRequest{
+		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "delete-uncategorized-gifs"),
+	}
+	result, err := s.callAdminAPI(r.Context(), "/v1/gif-catalog/delete-uncategorized", req)
+	writeCommandResultAPI(w, result, err)
+}
+
+// storageManualPurgeAPIRequest mirrors ManualPurgeStorageRequest's frontend
+// payload (see StoragePage.tsx's manual purge modal): categories/include_avatars
+// go through as native JSON, created_before is an ISO/RFC3339 date string
+// (produced by `new Date(x).toISOString()` on the frontend, same convention
+// as freeze_until -- see setAccountFrozenAPIRequest.Until) that encoding/json
+// parses straight into *time.Time; the field left undefined by the frontend
+// (no date entered) decodes to nil, meaning no age filter at all.
+type storageManualPurgeAPIRequest struct {
+	CommandID      string     `json:"command_id"`
+	Reason         string     `json:"reason"`
+	Confirm        bool       `json:"confirm"`
+	Categories     []string   `json:"categories"`
+	IncludeAvatars bool       `json:"include_avatars"`
+	CreatedBefore  *time.Time `json:"created_before"`
+}
+
+func (s *server) handleStorageManualPurgeAPI(w http.ResponseWriter, r *http.Request) {
+	var body storageManualPurgeAPIRequest
+	if !decodeAction(w, r, &body) {
+		return
+	}
+	req := admin.ManualPurgeStorageRequest{
+		CommandMeta:    s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "storage-manual-purge"),
+		Categories:     body.Categories,
+		IncludeAvatars: body.IncludeAvatars,
+		CreatedBefore:  body.CreatedBefore,
+	}
+	result, err := s.callAdminAPI(r.Context(), "/v1/storage/manual-purge", req)
+	if err == nil && body.Confirm {
+		s.stats.invalidateStorage()
+	}
+	writeCommandResultAPI(w, result, err)
+}
+
+type deleteGifCatalogEntryAPIRequest struct {
+	CommandID string `json:"command_id"`
+	Reason    string `json:"reason"`
+	Confirm   bool   `json:"confirm"`
+	ID        int64  `json:"id,string"`
+}
+
+func (s *server) handleDeleteGifCatalogEntryAPI(w http.ResponseWriter, r *http.Request) {
+	var body deleteGifCatalogEntryAPIRequest
+	if !decodeAction(w, r, &body) {
+		return
+	}
+	req := admin.DeleteGifCatalogEntryRequest{
+		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "delete-gif-catalog-entry"),
+		ID:          body.ID,
+	}
+	result, err := s.callAdminAPI(r.Context(), "/v1/gif-catalog/delete", req)
+	writeCommandResultAPI(w, result, err)
+}
+
+func (s *server) handleStickerSetsAPI(w http.ResponseWriter, r *http.Request) {
+	if s.read == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "read store is not configured")
+		return
+	}
+	rows, err := s.read.ListStickerSets(r.Context(), r.URL.Query().Get("kind"))
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rows": rows})
+}
+
+func (s *server) handleStickerSetDocumentsAPI(w http.ResponseWriter, r *http.Request) {
+	if s.read == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "read store is not configured")
+		return
+	}
+	setID, err := parseInt64(r.PathValue("id"))
+	if err != nil || setID <= 0 {
+		writeAPIError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	ids, err := s.read.StickerSetDocumentIDs(r.Context(), setID)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"document_ids": ids})
+}
+
+// handleStickerDocumentAnimationAPI proxies one document's decompressed Lottie
+// JSON from the real telesrv admin API.
+func (s *server) handleStickerDocumentAnimationAPI(w http.ResponseWriter, r *http.Request) {
+	documentID, err := parseInt64(r.PathValue("id"))
+	if err != nil || documentID <= 0 {
+		writeAPIError(w, http.StatusBadRequest, "invalid document id")
+		return
+	}
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet,
+		fmt.Sprintf("%s/v1/stickers/documents/%d/animation", s.cfg.AdminAPIURL, documentID), nil)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+s.cfg.AdminAPIToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		writeAPIError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, (8<<20)+1))
+	if err != nil || len(raw) > 8<<20 {
+		writeAPIError(w, http.StatusBadGateway, "invalid animation response")
+		return
+	}
+	if resp.StatusCode != http.StatusOK {
+		writeAPIError(w, resp.StatusCode, string(raw))
+		return
+	}
+	// Content-Type is passed through as-is: the underlying document may be a
+	// decompressed Lottie animation (application/json) or a plain static
+	// raster sticker (image/webp, image/png, ...) — see
+	// admin.Service.StickerDocumentAnimation.
+	contentType := resp.Header.Get("Content-Type")
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
+
+// handleGifCatalogDocumentPreviewAPI proxies one gif_catalog document's raw
+// MP4 bytes from the real telesrv admin API, for the panel list page's
+// preview cell.
+func (s *server) handleGifCatalogDocumentPreviewAPI(w http.ResponseWriter, r *http.Request) {
+	documentID, err := parseInt64(r.PathValue("id"))
+	if err != nil || documentID <= 0 {
+		writeAPIError(w, http.StatusBadRequest, "invalid document id")
+		return
+	}
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet,
+		fmt.Sprintf("%s/v1/gif-catalog/documents/%d/preview", s.cfg.AdminAPIURL, documentID), nil)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+s.cfg.AdminAPIToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		writeAPIError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, (20<<20)+1))
+	if err != nil || len(raw) > 20<<20 {
+		writeAPIError(w, http.StatusBadGateway, "invalid preview response")
+		return
+	}
+	if resp.StatusCode != http.StatusOK {
+		writeAPIError(w, resp.StatusCode, string(raw))
+		return
+	}
+	contentType := resp.Header.Get("Content-Type")
+	if contentType == "" {
+		contentType = "video/mp4"
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
+
+type setStickerSetArchivedAPIRequest struct {
+	CommandID string `json:"command_id"`
+	Reason    string `json:"reason"`
+	Confirm   bool   `json:"confirm"`
+	SetID     int64  `json:"set_id,string"`
+	Archived  bool   `json:"archived"`
+}
+
+func (s *server) handleSetStickerSetArchivedAPI(w http.ResponseWriter, r *http.Request) {
+	var body setStickerSetArchivedAPIRequest
+	if !decodeAction(w, r, &body) {
+		return
+	}
+	req := admin.SetStickerSetArchivedRequest{
+		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "set-sticker-set-archived"),
+		SetID:       body.SetID, Archived: body.Archived,
+	}
+	result, err := s.callAdminAPI(r.Context(), "/v1/stickers/set-archived", req)
+	writeCommandResultAPI(w, result, err)
+}
+
+type setStickerSetSortOrderAPIRequest struct {
+	CommandID string `json:"command_id"`
+	Reason    string `json:"reason"`
+	Confirm   bool   `json:"confirm"`
+	SetID     int64  `json:"set_id,string"`
+	SortOrder int    `json:"sort_order"`
+}
+
+func (s *server) handleSetStickerSetSortOrderAPI(w http.ResponseWriter, r *http.Request) {
+	var body setStickerSetSortOrderAPIRequest
+	if !decodeAction(w, r, &body) {
+		return
+	}
+	req := admin.SetStickerSetSortOrderRequest{
+		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "set-sticker-set-sort-order"),
+		SetID:       body.SetID, SortOrder: body.SortOrder,
+	}
+	result, err := s.callAdminAPI(r.Context(), "/v1/stickers/set-sort-order", req)
 	writeCommandResultAPI(w, result, err)
 }
 
@@ -2958,148 +3152,6 @@ func (s *server) handleDeleteCollectibleUsernameAPI(w http.ResponseWriter, r *ht
 	writeCommandResultAPI(w, result, err)
 }
 
-type mintCollectiblePhoneAPIRequest struct {
-	CommandID      string                      `json:"command_id"`
-	Reason         string                      `json:"reason"`
-	Confirm        bool                        `json:"confirm"`
-	Phone          string                      `json:"phone"`
-	Tier           domain.CollectiblePhoneTier `json:"tier"`
-	OwnerUserID    flexInt64                   `json:"owner_user_id"`
-	Currency       string                      `json:"currency"`
-	Amount         flexInt64                   `json:"amount"`
-	CryptoCurrency string                      `json:"crypto_currency"`
-	CryptoAmount   flexInt64                   `json:"crypto_amount"`
-	URL            string                      `json:"url"`
-	PurchaseDate   flexUnix                    `json:"purchase_date"`
-}
-
-func (s *server) handleMintCollectiblePhoneAPI(w http.ResponseWriter, r *http.Request) {
-	var b mintCollectiblePhoneAPIRequest
-	if !decodeAction(w, r, &b) {
-		return
-	}
-	req := admin.MintCollectiblePhoneRequest{CommandMeta: s.commandMetaFromAPI(r, b.CommandID, b.Reason, b.Confirm, "mint-collectible-phone"), Phone: b.Phone, Tier: b.Tier, OwnerUserID: b.OwnerUserID.Int64(), Currency: b.Currency, Amount: b.Amount.Int64(), CryptoCurrency: b.CryptoCurrency, CryptoAmount: b.CryptoAmount.Int64(), URL: b.URL, PurchaseDate: b.PurchaseDate.Unix()}
-	result, err := s.callAdminAPI(r.Context(), "/v1/collectible-phones/mint", req)
-	writeCommandResultAPI(w, result, err)
-}
-
-type updateCollectiblePhonePriceAPIRequest struct {
-	CommandID      string    `json:"command_id"`
-	Reason         string    `json:"reason"`
-	Confirm        bool      `json:"confirm"`
-	Phone          string    `json:"phone"`
-	Currency       string    `json:"currency"`
-	Amount         flexInt64 `json:"amount"`
-	CryptoCurrency string    `json:"crypto_currency"`
-	CryptoAmount   flexInt64 `json:"crypto_amount"`
-}
-
-func (s *server) handleUpdateCollectiblePhonePriceAPI(w http.ResponseWriter, r *http.Request) {
-	var b updateCollectiblePhonePriceAPIRequest
-	if !decodeAction(w, r, &b) {
-		return
-	}
-	req := admin.UpdateCollectiblePhonePriceRequest{CommandMeta: s.commandMetaFromAPI(r, b.CommandID, b.Reason, b.Confirm, "update-collectible-phone-price"),
-		Phone: b.Phone, Currency: b.Currency, Amount: b.Amount.Int64(), CryptoCurrency: b.CryptoCurrency, CryptoAmount: b.CryptoAmount.Int64()}
-	result, err := s.callAdminAPI(r.Context(), "/v1/collectible-phones/update-price", req)
-	writeCommandResultAPI(w, result, err)
-}
-
-type transferCollectiblePhoneAPIRequest struct {
-	CommandID string    `json:"command_id"`
-	Reason    string    `json:"reason"`
-	Confirm   bool      `json:"confirm"`
-	Phone     string    `json:"phone"`
-	ToUserID  flexInt64 `json:"to_user_id"`
-}
-
-func (s *server) handleTransferCollectiblePhoneAPI(w http.ResponseWriter, r *http.Request) {
-	var b transferCollectiblePhoneAPIRequest
-	if !decodeAction(w, r, &b) {
-		return
-	}
-	req := admin.TransferCollectiblePhoneRequest{CommandMeta: s.commandMetaFromAPI(r, b.CommandID, b.Reason, b.Confirm, "transfer-collectible-phone"), Phone: b.Phone, ToUserID: b.ToUserID.Int64()}
-	result, err := s.callAdminAPI(r.Context(), "/v1/collectible-phones/transfer", req)
-	writeCommandResultAPI(w, result, err)
-}
-
-type revokeCollectiblePhoneAPIRequest struct {
-	CommandID string `json:"command_id"`
-	Reason    string `json:"reason"`
-	Confirm   bool   `json:"confirm"`
-	Phone     string `json:"phone"`
-	Burn      bool   `json:"burn"`
-}
-
-func (s *server) handleRevokeCollectiblePhoneAPI(w http.ResponseWriter, r *http.Request) {
-	var b revokeCollectiblePhoneAPIRequest
-	if !decodeAction(w, r, &b) {
-		return
-	}
-	req := admin.RevokeCollectiblePhoneRequest{CommandMeta: s.commandMetaFromAPI(r, b.CommandID, b.Reason, b.Confirm, "revoke-collectible-phone"), Phone: b.Phone, Burn: b.Burn}
-	result, err := s.callAdminAPI(r.Context(), "/v1/collectible-phones/revoke", req)
-	writeCommandResultAPI(w, result, err)
-}
-
-type deleteCollectiblePhoneAPIRequest struct {
-	CommandID string `json:"command_id"`
-	Reason    string `json:"reason"`
-	Confirm   bool   `json:"confirm"`
-	Phone     string `json:"phone"`
-}
-
-func (s *server) handleDeleteCollectiblePhoneAPI(w http.ResponseWriter, r *http.Request) {
-	var b deleteCollectiblePhoneAPIRequest
-	if !decodeAction(w, r, &b) {
-		return
-	}
-	req := admin.DeleteCollectiblePhoneRequest{CommandMeta: s.commandMetaFromAPI(r, b.CommandID, b.Reason, b.Confirm, "delete-collectible-phone"), Phone: b.Phone}
-	result, err := s.callAdminAPI(r.Context(), "/v1/collectible-phones/delete", req)
-	writeCommandResultAPI(w, result, err)
-}
-
-type recomputeAccountRatingAPIRequest struct {
-	CommandID string    `json:"command_id"`
-	Reason    string    `json:"reason"`
-	Confirm   bool      `json:"confirm"`
-	UserID    flexInt64 `json:"user_id"`
-}
-
-func (s *server) handleRecomputeAccountRatingAPI(w http.ResponseWriter, r *http.Request) {
-	var body recomputeAccountRatingAPIRequest
-	if !decodeAction(w, r, &body) {
-		return
-	}
-	req := admin.RecomputeAccountRatingRequest{
-		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "recompute-account-rating"),
-		UserID:      body.UserID.Int64(),
-	}
-	result, err := s.callAdminAPI(r.Context(), "/v1/account-ratings/recompute", req)
-	writeCommandResultAPI(w, result, err)
-}
-
-type adjustAccountRatingAPIRequest struct {
-	CommandID string    `json:"command_id"`
-	Reason    string    `json:"reason"`
-	Confirm   bool      `json:"confirm"`
-	UserID    flexInt64 `json:"user_id"`
-	Amount    flexInt64 `json:"amount"`
-}
-
-func (s *server) handleAdjustAccountRatingAPI(w http.ResponseWriter, r *http.Request) {
-	var body adjustAccountRatingAPIRequest
-	if !decodeAction(w, r, &body) {
-		return
-	}
-	req := admin.AdjustAccountRatingRequest{
-		CommandMeta: s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "adjust-account-rating"),
-		UserID:      body.UserID.Int64(),
-		Amount:      body.Amount.Int64(),
-	}
-	result, err := s.callAdminAPI(r.Context(), "/v1/account-ratings/adjust", req)
-	writeCommandResultAPI(w, result, err)
-}
-
 // handleCollectibleUsernamesAPI pages the collectible asset table straight from
 // PostgreSQL, like every other table view, and echoes the keyset cursor as a
 // decimal string so an int64 id survives the round trip through the browser.
@@ -3174,49 +3226,30 @@ func (s *server) handleCollectibleUsernameDetailAPI(w http.ResponseWriter, r *ht
 	})
 }
 
-func (s *server) handleCollectiblePhonesAPI(w http.ResponseWriter, r *http.Request) {
-	suffix := "/v1/collectible-phones"
-	if r.URL.RawQuery != "" {
-		suffix += "?" + r.URL.RawQuery
-	}
-	s.proxyAdminJSONNoStore(w, r, suffix, 2<<20)
-}
-func (s *server) handleCollectiblePhoneDetailAPI(w http.ResponseWriter, r *http.Request) {
-	id, err := parseInt64(r.PathValue("id"))
-	if err != nil || id <= 0 {
-		writeAPIError(w, http.StatusBadRequest, "invalid id")
+func (s *server) handleStorageStatsAPI(w http.ResponseWriter, r *http.Request) {
+	if s.read == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "read store is not configured")
 		return
 	}
-	suffix := fmt.Sprintf("/v1/collectible-phones/%d", id)
-	if r.URL.RawQuery != "" {
-		suffix += "?" + r.URL.RawQuery
+	stats, err := s.stats.storage.Get(r.Context())
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return
 	}
-	s.proxyAdminJSONNoStore(w, r, suffix, 2<<20)
+	writeJSON(w, http.StatusOK, stats)
 }
 
-// handleNftGiftsAPI lists minted collectible star gifts (the numbered, NFT-style
-// gift instances) -- the third tab of the panel's NFT Items section, alongside
-// usernames and +888 numbers. Same keyset paging shape as
-// handleCollectibleUsernamesAPI.
-func (s *server) handleNftGiftsAPI(w http.ResponseWriter, r *http.Request) {
+// handleStorageAccountsAPI pages the per-account storage breakdown,
+// largest first.
+func (s *server) handleStorageAccountsAPI(w http.ResponseWriter, r *http.Request) {
 	if s.read == nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "read store is not configured")
 		return
 	}
 	query := r.URL.Query()
-	giftID, err := parseInt64(query.Get("gift_id"))
-	if err != nil || giftID < 0 {
-		writeAPIError(w, http.StatusBadRequest, "invalid gift_id")
-		return
-	}
-	ownerUserID, err := parseInt64(query.Get("owner_user_id"))
-	if err != nil || ownerUserID < 0 {
-		writeAPIError(w, http.StatusBadRequest, "invalid owner_user_id")
-		return
-	}
-	beforeID, err := parseInt64(query.Get("before_id"))
-	if err != nil || beforeID < 0 {
-		writeAPIError(w, http.StatusBadRequest, "invalid before_id")
+	offset, err := parseInt(query.Get("offset"))
+	if err != nil || offset < 0 {
+		writeAPIError(w, http.StatusBadRequest, "invalid offset")
 		return
 	}
 	limit, err := parseInt(query.Get("limit"))
@@ -3224,163 +3257,37 @@ func (s *server) handleNftGiftsAPI(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "invalid limit")
 		return
 	}
-	rows, hasMore, err := s.read.ListUniqueStarGifts(r.Context(), giftID, ownerUserID, beforeID, query.Get("q"), limit)
+	sortDesc := query.Get("order") != "asc"
+	var (
+		rows    []AccountStorageRow
+		hasMore bool
+	)
+	if offset == 0 && limit == storageListPageSize && strings.TrimSpace(query.Get("q")) == "" {
+		// The page Storage opens on comes from memory; see statscache.go.
+		var page storageUsagePage
+		page, err = s.stats.storageList(query.Get("sort"), sortDesc).Get(r.Context())
+		rows, hasMore = page.rows, page.hasMore
+	} else {
+		rows, hasMore, err = s.read.ListAccountStorageUsage(
+			r.Context(),
+			query.Get("q"),
+			query.Get("sort"),
+			sortDesc,
+			offset,
+			limit)
+	}
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	nextBeforeID := ""
-	if hasMore && len(rows) > 0 {
-		nextBeforeID = strconv.FormatInt(rows[len(rows)-1].ID, 10)
+	nextOffset := 0
+	if hasMore {
+		nextOffset = offset + len(rows)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"rows":           rows,
-		"has_more":       hasMore,
-		"next_before_id": nextBeforeID,
-	})
-}
-
-// handleAccountRatingsAPI pages the leaderboard. next_before_id is the last
-// user id: the keyset predicate resolves the full (level, stars, user_id) cursor
-// from it, so one opaque-looking value is enough to continue the page.
-func (s *server) handleAccountRatingsAPI(w http.ResponseWriter, r *http.Request) {
-	if s.read == nil {
-		writeAPIError(w, http.StatusServiceUnavailable, "read store is not configured")
-		return
-	}
-	query := r.URL.Query()
-	minLevel, err := parseInt(query.Get("min_level"))
-	if err != nil || minLevel < 0 {
-		writeAPIError(w, http.StatusBadRequest, "invalid min_level")
-		return
-	}
-	userID, err := parseInt64(query.Get("user_id"))
-	if err != nil || userID < 0 {
-		writeAPIError(w, http.StatusBadRequest, "invalid user_id")
-		return
-	}
-	beforeID, err := parseInt64(query.Get("before_id"))
-	if err != nil || beforeID < 0 {
-		writeAPIError(w, http.StatusBadRequest, "invalid before_id")
-		return
-	}
-	limit, err := parseInt(query.Get("limit"))
-	if err != nil || limit < 0 {
-		writeAPIError(w, http.StatusBadRequest, "invalid limit")
-		return
-	}
-	rows, hasMore, err := s.read.ListAccountRatings(r.Context(), minLevel, userID, beforeID, limit, query.Get("q"))
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	nextBeforeID := ""
-	if hasMore && len(rows) > 0 {
-		nextBeforeID = strconv.FormatInt(rows[len(rows)-1].UserID, 10)
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"rows":           rows,
-		"has_more":       hasMore,
-		"next_before_id": nextBeforeID,
-	})
-}
-
-func (s *server) handleAccountRatingDetailAPI(w http.ResponseWriter, r *http.Request) {
-	if s.read == nil {
-		writeAPIError(w, http.StatusServiceUnavailable, "read store is not configured")
-		return
-	}
-	userID, err := parseInt64(r.PathValue("user_id"))
-	if err != nil || userID <= 0 {
-		writeAPIError(w, http.StatusBadRequest, "invalid user_id")
-		return
-	}
-	detail, err := s.read.AccountRatingDetail(r.Context(), userID)
-	if err != nil {
-		if errors.Is(err, errReadNotFound) {
-			writeAPIError(w, http.StatusNotFound, "account rating not found")
-			return
-		}
-		writeAPIError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"rating": detail.Rating,
-		"events": detail.Events,
-	})
-}
-
-func (s *server) handleStarsTopAPI(w http.ResponseWriter, r *http.Request) {
-	if s.read == nil {
-		writeAPIError(w, http.StatusServiceUnavailable, "read store is not configured")
-		return
-	}
-	query := r.URL.Query()
-	beforeID, err := parseInt64(query.Get("before_id"))
-	if err != nil || beforeID < 0 {
-		writeAPIError(w, http.StatusBadRequest, "invalid before_id")
-		return
-	}
-	limit, err := parseInt(query.Get("limit"))
-	if err != nil || limit < 0 {
-		writeAPIError(w, http.StatusBadRequest, "invalid limit")
-		return
-	}
-	rows, hasMore, err := s.read.ListStarsTopAccounts(r.Context(), beforeID, limit, query.Get("q"))
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	nextBeforeID := ""
-	if hasMore && len(rows) > 0 {
-		nextBeforeID = strconv.FormatInt(rows[len(rows)-1].UserID, 10)
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"rows":           rows,
-		"has_more":       hasMore,
-		"next_before_id": nextBeforeID,
-	})
-}
-
-func (s *server) handleStarsLedgerAPI(w http.ResponseWriter, r *http.Request) {
-	if s.read == nil {
-		writeAPIError(w, http.StatusServiceUnavailable, "read store is not configured")
-		return
-	}
-	userID, err := parseInt64(r.PathValue("user_id"))
-	if err != nil || userID <= 0 {
-		writeAPIError(w, http.StatusBadRequest, "invalid user_id")
-		return
-	}
-	query := r.URL.Query()
-	beforeID, err := parseInt64(query.Get("before_id"))
-	if err != nil || beforeID < 0 {
-		writeAPIError(w, http.StatusBadRequest, "invalid before_id")
-		return
-	}
-	limit, err := parseInt(query.Get("limit"))
-	if err != nil || limit < 0 {
-		writeAPIError(w, http.StatusBadRequest, "invalid limit")
-		return
-	}
-	account, entries, hasMore, err := s.read.StarsAccountLedger(r.Context(), userID, beforeID, limit)
-	if err != nil {
-		if errors.Is(err, errReadNotFound) {
-			writeAPIError(w, http.StatusNotFound, "stars account not found")
-			return
-		}
-		writeAPIError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	nextBeforeID := ""
-	if hasMore && len(entries) > 0 {
-		nextBeforeID = strconv.FormatInt(entries[len(entries)-1].ID, 10)
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"account":        account,
-		"entries":        entries,
-		"has_more":       hasMore,
-		"next_before_id": nextBeforeID,
+		"rows":        rows,
+		"has_more":    hasMore,
+		"next_offset": nextOffset,
 	})
 }
 
@@ -3403,6 +3310,31 @@ func (s *server) commandMetaFromAPI(r *http.Request, commandID, reason string, c
 		Reason:    reason,
 		DryRun:    dryRun,
 	}
+}
+
+// callAdminAPIGet proxies a plain, unauthenticated-payload GET to the main
+// telesrv server's admin API and unmarshals its JSON body into out -- for
+// reads that need something only that process has (a live blockchain RPC
+// connection, here), unlike every other read on this panel, which queries
+// Postgres directly via readStore. Unlike callAdminAPI, the response isn't
+// admin.CommandResult-shaped: there's no command, dry-run or audit trail
+// for a read that mutates nothing.
+func (s *server) callAdminAPIGet(ctx context.Context, apiPath string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.cfg.AdminAPIURL+apiPath, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+s.cfg.AdminAPIToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("admin api %s: status=%d body=%s", apiPath, resp.StatusCode, string(raw))
+	}
+	return json.Unmarshal(raw, out)
 }
 
 func (s *server) callAdminAPI(ctx context.Context, apiPath string, payload any) (admin.CommandResult, error) {
@@ -3516,62 +3448,6 @@ func (s *server) callAdminMultipart(ctx context.Context, apiPath string, metadat
 	return result, nil
 }
 
-func (s *server) callAdminCollectibleMultipart(ctx context.Context, apiPath string, payload admin.PublishStarGiftCollectiblesRequest) (admin.CommandResult, error) {
-	var body bytes.Buffer
-	writer := multipart.NewWriter(&body)
-	meta, err := json.Marshal(payload)
-	if err != nil {
-		return admin.CommandResult{}, err
-	}
-	if err := writer.WriteField("metadata", string(meta)); err != nil {
-		return admin.CommandResult{}, err
-	}
-	writeUploads := func(uploads []admin.StarGiftCollectibleAnimationUpload) error {
-		for _, upload := range uploads {
-			part, err := writer.CreateFormFile(upload.FileKey, upload.FileName)
-			if err != nil {
-				return err
-			}
-			if _, err := part.Write(upload.Data); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	if err := writeUploads(payload.Models); err != nil {
-		return admin.CommandResult{}, err
-	}
-	if err := writeUploads(payload.Patterns); err != nil {
-		return admin.CommandResult{}, err
-	}
-	if err := writer.Close(); err != nil {
-		return admin.CommandResult{}, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.AdminAPIURL+apiPath, &body)
-	if err != nil {
-		return admin.CommandResult{}, err
-	}
-	req.Header.Set("Content-Type", writer.FormDataContentType())
-	req.Header.Set("Authorization", "Bearer "+s.cfg.AdminAPIToken)
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return admin.CommandResult{}, err
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	var result admin.CommandResult
-	if err := json.Unmarshal(raw, &result); err != nil {
-		return result, fmt.Errorf("admin api %s: status=%d body=%s", apiPath, resp.StatusCode, string(raw))
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if result.Error == "" {
-			result.Error = resp.Status
-		}
-		return result, errors.New(result.Error)
-	}
-	return result, nil
-}
-
 func decodeAction(w http.ResponseWriter, r *http.Request, dst any) bool {
 	if err := decodeJSON(r, dst); err != nil {
 		writeAPIError(w, http.StatusBadRequest, err.Error())
@@ -3611,8 +3487,17 @@ func writeAPIError(w http.ResponseWriter, status int, message string) {
 	writeJSON(w, status, map[string]any{"error": message})
 }
 
+// Every admin API response goes through this -- an operator console
+// showing live server state (process status, boot_id, ...) has nothing
+// that should ever be served from a cache, browser or otherwise. Without
+// this, GET /api/session specifically -- polled by the Restart/Update
+// overlay to notice a new process's boot_id came up -- could have a
+// cached response served back to it and sit reporting the *old* boot_id
+// forever, reporting "Still restarting..." long after the new process
+// was already up and answering.
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
 }

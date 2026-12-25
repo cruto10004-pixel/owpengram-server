@@ -1,11 +1,16 @@
-// Package identity stores the admin-editable server name/description/icon
-// shown to clients over the same-port HTTP endpoints in internal/mtprotoedge
-// (/owpengram/server-info, /owpengram/server-icon). It is deliberately not
-// part of internal/config's Config: config is loaded once at process start
-// from .env, while identity is meant to be edited from the admin web panel
-// and take effect immediately, with no server restart -- so it lives as
-// plain files on disk, read fresh on every request instead of cached in
-// memory.
+// Package identity stores the server identity an operator can edit in the admin
+// panel's Server Settings -> Server identity: name, description, icon, and the
+// overridable templates for login notifications (login-code delivery and the
+// welcome message sent after every successful login). It deliberately is not part
+// of internal/config's Config: config is loaded from .env exactly once at process
+// startup, whereas identity is edited by the admin panel at any time and takes
+// effect on the main server immediately, with no restart -- so it lives on disk as
+// plain text files (the directory is given by Config.IdentityDir) and is read
+// fresh on every access rather than cached in memory.
+//
+// Two processes cooperate: cmd/telesrv-admin (the admin binary) writes, cmd/telesrv
+// (the main server binary) reads. Both reads and writes are atomic (temp file +
+// rename) and safe for concurrent use.
 package identity
 
 import (
@@ -45,40 +50,40 @@ const (
 	passwordTemporaryFileName = ".admin_password_temporary"
 )
 
-// Info is the editable identity shown to clients.
+// Info is the editable server identity shown to clients. Name affects the 777000
+// display name via domain.SetOfficialSystemUserDisplayName (applied once at startup,
+// after which internal/app/systemidentity.Watcher keeps following it during runtime
+// by polling this file), while template overrides are read live each time a login
+// notification is sent.
 type Info struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
-	// IconExt is the icon file's extension (e.g. ".png"), empty when no
-	// icon has been uploaded. Kept alongside Name/Description so Store can
-	// find the icon file without a directory listing.
+	// IconExt is the icon file's extension (e.g. ".png"), empty when no icon has been
+	// uploaded. It is stored alongside Name/Description so the Store can locate the
+	// icon file without scanning the directory.
 	IconExt string `json:"icon_ext,omitempty"`
-	// WelcomeMessagePhoneTemplate/WelcomeMessageEmailTemplate are raw
-	// admin-panel overrides for the login-notification message sent from
-	// the official system account (777000) on every completed phone/email
-	// sign-in -- see domain.ResolveWelcomeMessageTemplate. Empty means "not
-	// configured": the resolver falls through to the TELESRV_WELCOME_MESSAGE_*
-	// env var, then the compiled-in default. Deliberately stored raw (not
-	// pre-resolved), so a deployment that never touches the panel keeps
-	// tracking whatever the fallback currently is, including future changes
-	// to the compiled-in default.
+	// WelcomeMessagePhoneTemplate/WelcomeMessageEmailTemplate are the admin panel's raw
+	// overrides for the welcome message after a phone/email login succeeds (sent by the
+	// official system account 777000) -- corresponding to
+	// domain.ResolveWelcomeMessageTemplate. Empty means "not configured": the resolver
+	// falls through to the TELESRV_WELCOME_MESSAGE_* environment variables and then to
+	// the compile-time built-in text. Raw values are stored on purpose (rather than
+	// pre-resolved results), so a deployment that never touched the panel always
+	// follows the latest value of the fallback chain (including future tweaks to the
+	// built-in text).
 	WelcomeMessagePhoneTemplate string `json:"welcome_message_phone_template,omitempty"`
 	WelcomeMessageEmailTemplate string `json:"welcome_message_email_template,omitempty"`
-	// LoginCodeMessageTemplate is the raw admin-panel override for the
-	// 777000 login-code delivery message (see
-	// domain.ResolveLoginCodeMessageTemplate). Unlike the welcome-message
-	// templates above there is only one -- the message never varies by
-	// delivery channel. Empty means "not configured": the resolver falls
-	// through to the TELESRV_LOGIN_CODE_MESSAGE_TEMPLATE env var, then the
-	// compiled-in default. Stored raw, same "not pre-resolved" contract as
-	// the welcome-message overrides.
+	// LoginCodeMessageTemplate is the admin panel's raw override for the 777000 login-code
+	// delivery message (see domain.ResolveLoginCodeMessageTemplate). Unlike the welcome
+	// messages it is singular -- the message does not vary by delivery channel. Empty
+	// means "not configured", with the same semantics as above.
 	LoginCodeMessageTemplate string `json:"login_code_message_template,omitempty"`
 }
 
-// Store reads/writes Info and the icon file under a directory (typically
-// Config.IdentityDir). All methods are safe to call from multiple goroutines
-// and multiple processes (the admin binary writes, the main server binary
-// reads) -- writes are atomic via a temp file + rename.
+// Store reads and writes Info and the icon file under the given directory (usually
+// Config.IdentityDir). All methods may be called concurrently from multiple
+// goroutines and across processes (the admin binary writes, the main server binary
+// reads).
 type Store struct {
 	dir string
 }
@@ -95,51 +100,8 @@ func (s *Store) iconPath(ext string) string {
 	return filepath.Join(s.dir, iconBaseName+ext)
 }
 
-func (s *Store) setupPendingPath() string {
-	return filepath.Join(s.dir, setupPendingFileName)
-}
-
-func (s *Store) passwordTemporaryPath() string {
-	return filepath.Join(s.dir, passwordTemporaryFileName)
-}
-
-// SetupPending reports whether the first-run wizard still has work to do.
-// A deployment that predates this feature (upgraded from an older admin
-// binary, or one that was never bootstrapped through quickstart at all)
-// never had this file created for it, so it reads as "not pending" --
-// already done, no wizard -- regardless of what its identity.json happens
-// to contain. A nil Store (a minimal test fixture, say) reads the same way
-// -- "not pending" is the answer that costs nothing if it's wrong.
-func (s *Store) SetupPending() bool {
-	if s == nil {
-		return false
-	}
-	_, err := os.Stat(s.setupPendingPath())
-	return err == nil
-}
-
-// TemporaryPasswordMatches reports whether password is exactly the value
-// quickstart auto-generated for the very first login. cmd/telesrv-admin's
-// validSecret pairs this with SetupPending: the generated password
-// authenticates only until the wizard finishes, so a string that was
-// printed once to a terminal and never chosen by anyone doesn't go on
-// being a standing credential forever. It never matches a password an
-// operator set themselves, at any point -- there's no file to fool it
-// with, only an exact value comparison. A nil Store never matches, same
-// reasoning as SetupPending.
-func (s *Store) TemporaryPasswordMatches(password string) bool {
-	if s == nil || password == "" {
-		return false
-	}
-	stored, err := os.ReadFile(s.passwordTemporaryPath())
-	if err != nil {
-		return false
-	}
-	return subtle.ConstantTimeCompare(stored, []byte(password)) == 1
-}
-
-// Get reads the current identity. A missing file is not an error -- it just
-// means nothing has been configured yet, so Info{} (all empty) is returned.
+// Get reads the current identity. A missing file is not an error -- it just means
+// it was never configured -- and returns Info{} (all empty).
 func (s *Store) Get() (Info, error) {
 	data, err := os.ReadFile(s.metaPath())
 	if os.IsNotExist(err) {
@@ -155,8 +117,8 @@ func (s *Store) Get() (Info, error) {
 	return info, nil
 }
 
-// SetText updates name/description, preserving whatever icon is already
-// configured.
+// SetText updates the name and description, preserving any configured icon and
+// template overrides.
 func (s *Store) SetText(name, description string) error {
 	info, err := s.Get()
 	if err != nil {
@@ -167,12 +129,11 @@ func (s *Store) SetText(name, description string) error {
 	return s.save(info)
 }
 
-// SetWelcomeMessageTemplates updates the login-notification template
-// overrides, preserving whatever name/description/icon is already
-// configured. An empty string in either argument clears that method's
-// override (falls back to the env var / compiled-in default -- see Info's
-// field comments), following the same "empty means unset" convention as the
-// rest of Info.
+// SetWelcomeMessageTemplates updates the template overrides for the post-login welcome
+// messages, preserving the other identity fields. An empty string for either argument
+// clears that channel's override (falling back to the environment variable / built-in
+// text, following the "empty = unset" convention used throughout Info), and the two
+// are independent.
 func (s *Store) SetWelcomeMessageTemplates(phone, email string) error {
 	info, err := s.Get()
 	if err != nil {
@@ -183,17 +144,15 @@ func (s *Store) SetWelcomeMessageTemplates(phone, email string) error {
 	return s.save(info)
 }
 
-// SetLoginCodeMessageTemplate updates the login-code delivery message's
-// admin-panel override, preserving whatever else is already configured. An
-// empty string clears the override (falls back to the env var / compiled-in
-// default -- same "empty means unset" convention as the rest of Info).
-// Unlike SetWelcomeMessageTemplates there is no per-method split: every
-// login code, regardless of delivery channel, uses the same template.
+// SetLoginCodeMessageTemplate updates the admin panel override for the login-code
+// delivery message, preserving the other identity fields. An empty string clears the
+// override (see the Info field comment for the fallback chain). The login-code template
+// is channel-independent and singular.
 //
-// Callers must validate template with domain.ValidateLoginCodeMessageTemplate
-// before calling this -- this method does not itself reject a template
-// missing the {{code}} placeholder, since internal/identity does not depend
-// on internal/domain (see the package doc comment).
+// The caller must validate the template with domain.ValidateLoginCodeMessageTemplate
+// first -- this method does not reject templates missing the {{code}} placeholder by
+// itself, because internal/identity does not depend on internal/domain (see the package
+// comment).
 func (s *Store) SetLoginCodeMessageTemplate(template string) error {
 	info, err := s.Get()
 	if err != nil {
@@ -203,28 +162,9 @@ func (s *Store) SetLoginCodeMessageTemplate(template string) error {
 	return s.save(info)
 }
 
-// MarkSetupComplete removes the pending marker so SetupPending reads false
-// from here on. Idempotent -- calling it again once the marker is already
-// gone is a no-op, not an error.
-//
-// Deliberately leaves the temporary-password marker in place: validSecret
-// needs TemporaryPasswordMatches to keep recognizing that exact value
-// *after* setup completes, which is the whole mechanism that retires it --
-// deleting the marker here would make that check quietly stop matching and
-// the password would keep working forever, the opposite of the point.
-// Nothing about leaving it costs anything: it never matches a different
-// password (an operator's real one, whenever they set it), and this
-// package's only reader of it is that one comparison.
-func (s *Store) MarkSetupComplete() error {
-	if err := os.Remove(s.setupPendingPath()); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("identity: remove setup-pending marker: %w", err)
-	}
-	return nil
-}
-
-// SetIcon replaces the icon file (removing any previous one under a
-// different extension) and records its extension in identity.json.
-// ext must include the leading dot (e.g. ".png").
+// SetIcon replaces the icon file (removing any existing icon under the old extension)
+// and writes the extension back to identity.json. ext must include the leading dot
+// (e.g. ".png").
 func (s *Store) SetIcon(data []byte, ext string) error {
 	info, err := s.Get()
 	if err != nil {
@@ -257,8 +197,8 @@ func (s *Store) RemoveIcon() error {
 	return s.save(info)
 }
 
-// Icon returns the icon's raw bytes and its file extension, or ("", nil,
-// false) when no icon is configured.
+// Icon returns the icon's raw bytes and extension; returns ("", nil, false) when no
+// icon is configured.
 func (s *Store) Icon() (data []byte, ext string, ok bool) {
 	info, err := s.Get()
 	if err != nil || info.IconExt == "" {
@@ -269,6 +209,26 @@ func (s *Store) Icon() (data []byte, ext string, ok bool) {
 		return nil, "", false
 	}
 	return raw, info.IconExt, true
+}
+
+// IconFingerprint returns a short string that changes only with the "icon content", so
+// the main server can poll to tell whether the operator added/replaced/removed the
+// Server identity icon. Overwriting an upload under the same extension is distinguished
+// by the icon's mtime+size; an unconfigured icon returns ""; when the icon file cannot
+// be read it degrades to the extension. Name changes are compared directly by the
+// caller against Info.Name and need not be mixed in here.
+func (s *Store) IconFingerprint() (string, error) {
+	info, err := s.Get()
+	if err != nil {
+		return "", err
+	}
+	if info.IconExt == "" {
+		return "", nil
+	}
+	if st, statErr := os.Stat(s.iconPath(info.IconExt)); statErr == nil {
+		return fmt.Sprintf("%s:%d:%d", info.IconExt, st.ModTime().UnixNano(), st.Size()), nil
+	}
+	return info.IconExt, nil
 }
 
 func (s *Store) save(info Info) error {
@@ -290,5 +250,22 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	if err := os.WriteFile(tmp, data, perm); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	return renameWithRetry(tmp, path)
+}
+
+// renameWithRetry attempts to atomically replace the target file. On Windows the
+// replacement cannot complete while the target file is open for reading by another
+// process/goroutine (MoveFileEx reports a sharing violation / access denied); the main
+// server continuously polls and reads identity.json, so every save from the admin panel
+// can hit this window. The reader holds the handle only briefly during ReadFile, so a
+// short retry completes the replacement -- no cross-platform locking is needed.
+func renameWithRetry(oldpath, newpath string) error {
+	var err error
+	for attempt := 0; attempt < 20; attempt++ {
+		if err = os.Rename(oldpath, newpath); err == nil {
+			return nil
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return err
 }

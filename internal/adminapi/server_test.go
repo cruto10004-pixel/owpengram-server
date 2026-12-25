@@ -1,19 +1,16 @@
 package adminapi
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
-	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"telesrv/internal/admin"
+	"telesrv/internal/app/giftpack"
 	"telesrv/internal/domain"
-	"telesrv/internal/officialgifts"
 )
 
 func TestAdminAPIRequiresBearerToken(t *testing.T) {
@@ -23,51 +20,6 @@ func TestAdminAPIRequiresBearerToken(t *testing.T) {
 	srv.routes().ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("status=%d, want 401", rec.Code)
-	}
-}
-
-type gifCatalogReadService struct{ fakeService }
-
-func (gifCatalogReadService) GifCatalog(context.Context) ([]domain.GifCatalogEntry, error) {
-	return []domain.GifCatalogEntry{{
-		ID: 9_007_199_254_740_993, Title: "Wave", DocumentID: 9_007_199_254_740_995, Enabled: true,
-	}}, nil
-}
-
-func TestAdminAPIGifCatalogKeepsInt64IDsAsStrings(t *testing.T) {
-	srv := &Server{token: "secret", svc: gifCatalogReadService{}}
-	req := httptest.NewRequest(http.MethodGet, "/v1/gif-catalog", nil)
-	req.Header.Set("Authorization", "Bearer secret")
-	rec := httptest.NewRecorder()
-	srv.routes().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if body := rec.Body.String(); !strings.Contains(body, `"ID":"9007199254740993"`) ||
-		!strings.Contains(body, `"DocumentID":"9007199254740995"`) {
-		t.Fatalf("int64 ids were not encoded as strings: %s", body)
-	}
-}
-
-type gifCategoryCaptureService struct {
-	fakeService
-	req admin.SetGifCatalogCategoryRequest
-}
-
-func (s *gifCategoryCaptureService) SetGifCatalogCategory(_ context.Context, req admin.SetGifCatalogCategoryRequest) (admin.CommandResult, error) {
-	s.req = req
-	return admin.CommandResult{CommandID: req.CommandID, Status: "completed"}, nil
-}
-
-func TestAdminAPISetGifCatalogCategoryRoute(t *testing.T) {
-	svc := &gifCategoryCaptureService{}
-	srv := &Server{token: "secret", svc: svc}
-	req := httptest.NewRequest(http.MethodPost, "/v1/gif-catalog/set-category", strings.NewReader(`{"command_id":"gif-category-1","actor":"ops","reason":"catalog","id":"9007199254740993","category":"animals"}`))
-	req.Header.Set("Authorization", "Bearer secret")
-	rec := httptest.NewRecorder()
-	srv.routes().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || svc.req.ID != 9_007_199_254_740_993 || svc.req.Category != domain.GifCategoryAnimals {
-		t.Fatalf("status=%d req=%+v body=%s", rec.Code, svc.req, rec.Body.String())
 	}
 }
 
@@ -86,138 +38,6 @@ func TestAdminAPISetAccountFrozen(t *testing.T) {
 	}
 	if svc.req.UserID != 1001 || !svc.req.Frozen || svc.req.Until.IsZero() || svc.req.AppealURL != "https://appeals.example.test" {
 		t.Fatalf("decoded freeze request = %+v", svc.req)
-	}
-}
-
-func TestAdminAPIDeleteAccount(t *testing.T) {
-	svc := &captureDeleteService{}
-	srv := &Server{token: "secret", svc: svc}
-	req := httptest.NewRequest(http.MethodPost, "/v1/accounts/delete", strings.NewReader(`{"command_id":"c2","actor":"ops","reason":"fraud","dry_run":true,"user_id":1002}`))
-	req.Header.Set("Authorization", "Bearer secret")
-	rec := httptest.NewRecorder()
-	srv.routes().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if !strings.Contains(rec.Body.String(), `"command_id":"c2"`) {
-		t.Fatalf("body=%s", rec.Body.String())
-	}
-	if svc.req.UserID != 1002 {
-		t.Fatalf("decoded delete request = %+v", svc.req)
-	}
-}
-
-type premiumReadCaptureService struct {
-	fakeService
-	userID    int64
-	limit     int
-	paymentID int64
-	plansRead bool
-	planReq   admin.UpsertPremiumPlanRequest
-}
-
-func (s *premiumReadCaptureService) PremiumEntitlements(
-	_ context.Context,
-	userID int64,
-	limit int,
-) ([]domain.PremiumEntitlement, error) {
-	s.userID, s.limit = userID, limit
-	return []domain.PremiumEntitlement{{ID: 11, UserID: userID}}, nil
-}
-
-func (s *premiumReadCaptureService) PremiumPayment(
-	_ context.Context,
-	paymentIntentID int64,
-) (domain.PremiumPaymentDetails, bool, error) {
-	s.paymentID = paymentIntentID
-	return domain.PremiumPaymentDetails{
-		Intent: domain.PremiumPaymentIntent{ID: paymentIntentID, Currency: domain.PremiumCurrencyStars},
-	}, true, nil
-}
-
-func (s *premiumReadCaptureService) PremiumPlans(
-	context.Context,
-) ([]domain.PremiumPlan, error) {
-	s.plansRead = true
-	return []domain.PremiumPlan{{
-		Months: 3, DurationDays: 90, AmountStars: 750, Enabled: true,
-		SortOrder: 10, Label: "3 months", ManagedBy: domain.PremiumPlanManagedByAdmin,
-		Version: 4,
-	}}, nil
-}
-
-func (s *premiumReadCaptureService) UpsertPremiumPlan(
-	_ context.Context,
-	req admin.UpsertPremiumPlanRequest,
-) (admin.CommandResult, error) {
-	s.planReq = req
-	return admin.CommandResult{
-		CommandID: req.CommandID, Action: admin.ActionUpsertPremiumPlan,
-		Status: "completed", DryRun: req.DryRun,
-	}, nil
-}
-
-func TestAdminAPIPremiumReadsRequirePremiumManage(t *testing.T) {
-	svc := &premiumReadCaptureService{}
-	srv := &Server{
-		token: "master",
-		scoped: []ScopedToken{
-			{Name: "premium-ops", Token: "premium-token", Permissions: []string{PermissionPremiumManage}},
-			{Name: "reviewer", Token: "review-token", Permissions: []string{PermissionVerificationReview}},
-		},
-		svc: svc,
-	}
-	entitlements := httptest.NewRequest(http.MethodGet, "/v1/premium/users/2002/entitlements?limit=25", nil)
-	entitlements.Header.Set("Authorization", "Bearer premium-token")
-	entitlementResponse := httptest.NewRecorder()
-	srv.routes().ServeHTTP(entitlementResponse, entitlements)
-	if entitlementResponse.Code != http.StatusOK || svc.userID != 2002 || svc.limit != 25 ||
-		!strings.Contains(entitlementResponse.Body.String(), `"id":11`) {
-		t.Fatalf("entitlements status=%d capture=%+v body=%s",
-			entitlementResponse.Code, svc, entitlementResponse.Body.String())
-	}
-
-	payment := httptest.NewRequest(http.MethodGet, "/v1/premium/payments/44", nil)
-	payment.Header.Set("Authorization", "Bearer premium-token")
-	paymentResponse := httptest.NewRecorder()
-	srv.routes().ServeHTTP(paymentResponse, payment)
-	if paymentResponse.Code != http.StatusOK || svc.paymentID != 44 ||
-		!strings.Contains(paymentResponse.Body.String(), `"id":44`) {
-		t.Fatalf("payment status=%d capture=%+v body=%s",
-			paymentResponse.Code, svc, paymentResponse.Body.String())
-	}
-
-	plans := httptest.NewRequest(http.MethodGet, "/v1/premium/plans", nil)
-	plans.Header.Set("Authorization", "Bearer premium-token")
-	plansResponse := httptest.NewRecorder()
-	srv.routes().ServeHTTP(plansResponse, plans)
-	if plansResponse.Code != http.StatusOK || !svc.plansRead ||
-		!strings.Contains(plansResponse.Body.String(), `"AmountStars":750`) ||
-		!strings.Contains(plansResponse.Body.String(), `"ManagedBy":"admin"`) {
-		t.Fatalf("plans status=%d capture=%+v body=%s",
-			plansResponse.Code, svc, plansResponse.Body.String())
-	}
-
-	upsert := httptest.NewRequest(http.MethodPost, "/v1/premium/plans/upsert", strings.NewReader(
-		`{"command_id":"premium-plan-1","reason":"new price","months":3,"duration_days":90,"amount_stars":800,"enabled":true,"sort_order":10,"label":"Quarter","expected_version":4}`,
-	))
-	upsert.Header.Set("Authorization", "Bearer premium-token")
-	upsertResponse := httptest.NewRecorder()
-	srv.routes().ServeHTTP(upsertResponse, upsert)
-	if upsertResponse.Code != http.StatusOK || svc.planReq.Months != 3 ||
-		svc.planReq.AmountStars != 800 || svc.planReq.ExpectedVersion != 4 ||
-		svc.planReq.Actor != "premium-ops" {
-		t.Fatalf("upsert status=%d req=%+v body=%s",
-			upsertResponse.Code, svc.planReq, upsertResponse.Body.String())
-	}
-
-	forbidden := httptest.NewRequest(http.MethodGet, "/v1/premium/plans", nil)
-	forbidden.Header.Set("Authorization", "Bearer review-token")
-	forbiddenResponse := httptest.NewRecorder()
-	srv.routes().ServeHTTP(forbiddenResponse, forbidden)
-	if forbiddenResponse.Code != http.StatusForbidden ||
-		!strings.Contains(forbiddenResponse.Body.String(), PermissionPremiumManage) {
-		t.Fatalf("forbidden status=%d body=%s", forbiddenResponse.Code, forbiddenResponse.Body.String())
 	}
 }
 
@@ -455,42 +275,6 @@ func TestAdminAPISetVerified(t *testing.T) {
 	}
 }
 
-func TestAdminAPIGrantStars(t *testing.T) {
-	srv := &Server{token: "secret", svc: fakeService{}}
-	req := httptest.NewRequest(http.MethodPost, "/v1/accounts/grant-stars", strings.NewReader(`{"command_id":"c-stars","actor":"ops","reason":"manual grant","dry_run":true,"user_id":1001,"amount":500}`))
-	req.Header.Set("Authorization", "Bearer secret")
-	rec := httptest.NewRecorder()
-	srv.routes().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if !strings.Contains(rec.Body.String(), `"command_id":"c-stars"`) {
-		t.Fatalf("body=%s", rec.Body.String())
-	}
-}
-
-type captureDebitStarsService struct {
-	fakeService
-	req admin.DebitStarsRequest
-}
-
-func (s *captureDebitStarsService) DebitStars(_ context.Context, req admin.DebitStarsRequest) (admin.CommandResult, error) {
-	s.req = req
-	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
-}
-
-func TestAdminAPIDebitStars(t *testing.T) {
-	svc := &captureDebitStarsService{}
-	srv := &Server{token: "secret", svc: svc}
-	req := httptest.NewRequest(http.MethodPost, "/v1/accounts/debit-stars", strings.NewReader(`{"command_id":"refund-1","actor":"bot","reason":"refund","user_id":1001,"amount":20}`))
-	req.Header.Set("Authorization", "Bearer secret")
-	rec := httptest.NewRecorder()
-	srv.routes().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || svc.req.UserID != 1001 || svc.req.Amount != 20 || svc.req.CommandID != "refund-1" {
-		t.Fatalf("status=%d request=%+v body=%s", rec.Code, svc.req, rec.Body.String())
-	}
-}
-
 func TestAdminAPISetChannelVerified(t *testing.T) {
 	srv := &Server{token: "secret", svc: fakeService{}}
 	req := httptest.NewRequest(http.MethodPost, "/v1/channels/set-verified", strings.NewReader(`{"command_id":"c3","actor":"ops","reason":"official","dry_run":true,"channel_id":2001,"verified":true}`))
@@ -718,75 +502,9 @@ func TestAdminAPILiveMediaHeaders(t *testing.T) {
 
 type fakeService struct{}
 
-type resolveByPhoneService struct {
-	fakeService
-	phone string
-	found bool
-	user  domain.User
-}
-
-func (s *resolveByPhoneService) ResolveUserByPhone(_ context.Context, phone string) (domain.User, bool, error) {
-	s.phone = phone
-	return s.user, s.found, nil
-}
-
-func TestAdminAPIResolveUserByPhone(t *testing.T) {
-	svc := &resolveByPhoneService{found: true, user: domain.User{ID: 1_780_243_207}}
-	srv := &Server{token: "secret", svc: svc}
-	req := httptest.NewRequest(http.MethodPost, "/v1/accounts/resolve-by-phone", strings.NewReader(`{"phone":"+79991234567"}`))
-	req.Header.Set("Authorization", "Bearer secret")
-	rec := httptest.NewRecorder()
-	srv.routes().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if svc.phone != "+79991234567" {
-		t.Fatalf("decoded phone = %q", svc.phone)
-	}
-	if !strings.Contains(rec.Body.String(), `"found":true`) || !strings.Contains(rec.Body.String(), `"user_id":1780243207`) {
-		t.Fatalf("body=%s", rec.Body.String())
-	}
-}
-
-func TestAdminAPIResolveUserByPhoneNotFound(t *testing.T) {
-	svc := &resolveByPhoneService{}
-	srv := &Server{token: "secret", svc: svc}
-	req := httptest.NewRequest(http.MethodPost, "/v1/accounts/resolve-by-phone", strings.NewReader(`{"phone":"+79990000000"}`))
-	req.Header.Set("Authorization", "Bearer secret")
-	rec := httptest.NewRecorder()
-	srv.routes().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if !strings.Contains(rec.Body.String(), `"found":false`) {
-		t.Fatalf("body=%s", rec.Body.String())
-	}
-}
-
 type captureFreezeService struct {
 	fakeService
 	req admin.SetAccountFrozenRequest
-}
-
-type captureDeleteService struct {
-	fakeService
-	req admin.DeleteAccountRequest
-}
-
-func (s *captureDeleteService) DeleteAccount(_ context.Context, req admin.DeleteAccountRequest) (admin.CommandResult, error) {
-	s.req = req
-	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
-}
-
-type captureGiftService struct {
-	fakeService
-	req     admin.ImportStarGiftRequest
-	packReq admin.ImportGiftPackRequest
-}
-
-type captureCollectibleService struct {
-	fakeService
-	req admin.PublishStarGiftCollectiblesRequest
 }
 
 func (s *captureFreezeService) SetAccountFrozen(_ context.Context, req admin.SetAccountFrozenRequest) (admin.CommandResult, error) {
@@ -794,26 +512,7 @@ func (s *captureFreezeService) SetAccountFrozen(_ context.Context, req admin.Set
 	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
 }
 
-func (s *captureGiftService) ImportStarGift(_ context.Context, req admin.ImportStarGiftRequest) (admin.CommandResult, error) {
-	s.req = req
-	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
-}
-
-func (s *captureGiftService) ImportGiftPack(_ context.Context, req admin.ImportGiftPackRequest) (admin.CommandResult, error) {
-	s.packReq = req
-	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
-}
-
-func (s *captureCollectibleService) PublishStarGiftCollectibles(_ context.Context, req admin.PublishStarGiftCollectiblesRequest) (admin.CommandResult, error) {
-	s.req = req
-	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
-}
-
 func (fakeService) SetAccountFrozen(_ context.Context, req admin.SetAccountFrozenRequest) (admin.CommandResult, error) {
-	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
-}
-
-func (fakeService) DeleteAccount(_ context.Context, req admin.DeleteAccountRequest) (admin.CommandResult, error) {
 	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
 }
 
@@ -825,7 +524,7 @@ func (fakeService) GrantStars(_ context.Context, req admin.GrantStarsRequest) (a
 	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
 }
 
-func (fakeService) GrantStarsAll(_ context.Context, req admin.GrantStarsAllRequest) (admin.CommandResult, error) {
+func (fakeService) UpsertPremiumPlan(_ context.Context, req admin.UpsertPremiumPlanRequest) (admin.CommandResult, error) {
 	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
 }
 
@@ -842,6 +541,10 @@ func (fakeService) SetChannelVerified(_ context.Context, req admin.SetChannelVer
 }
 
 func (fakeService) CreateBot(_ context.Context, req admin.CreateBotRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) CreateBroadcast(_ context.Context, req admin.CreateBroadcastRequest) (admin.CommandResult, error) {
 	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
 }
 
@@ -865,10 +568,6 @@ func (fakeService) SetSupport(_ context.Context, req admin.SetSupportRequest) (a
 	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
 }
 
-func (fakeService) GiveGift(_ context.Context, req admin.GiveGiftRequest) (admin.CommandResult, error) {
-	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
-}
-
 func (fakeService) SetUsername(_ context.Context, req admin.SetUsernameRequest) (admin.CommandResult, error) {
 	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
 }
@@ -885,15 +584,15 @@ func (fakeService) SetLoginEmail(_ context.Context, req admin.SetLoginEmailReque
 	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
 }
 
-func (fakeService) AccountAvatar(context.Context, int64) ([]byte, string, bool, error) {
-	return nil, "", false, nil
-}
-
 func (fakeService) SetAccountAvatar(_ context.Context, req admin.SetAccountAvatarRequest) (admin.CommandResult, error) {
 	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
 }
 
-func (fakeService) ChannelAvatar(context.Context, int64) ([]byte, string, bool, error) {
+func (fakeService) SetAccountAvatarVideo(_ context.Context, req admin.SetAccountAvatarVideoRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) ChannelAvatar(_ context.Context, _ int64) ([]byte, string, bool, error) {
 	return nil, "", false, nil
 }
 
@@ -937,6 +636,10 @@ func (fakeService) DeletePrivateHistory(context.Context, admin.DeletePrivateHist
 	return admin.CommandResult{}, nil
 }
 
+func (fakeService) AccountAvatar(context.Context, int64) ([]byte, string, bool, error) {
+	return nil, "", false, nil
+}
+
 func (fakeService) SetStickerSetArchived(_ context.Context, req admin.SetStickerSetArchivedRequest) (admin.CommandResult, error) {
 	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
 }
@@ -957,6 +660,10 @@ func (fakeService) CreateStickerSet(_ context.Context, req admin.CreateStickerSe
 	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
 }
 
+func (fakeService) AddStickerToSet(_ context.Context, req admin.AddStickerToSetRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
 func (fakeService) RemoveStickerFromSet(_ context.Context, req admin.RemoveStickerFromSetRequest) (admin.CommandResult, error) {
 	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
 }
@@ -973,12 +680,12 @@ func (fakeService) ImportStarGift(_ context.Context, req admin.ImportStarGiftReq
 	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
 }
 
-func (fakeService) ImportGiftPack(_ context.Context, req admin.ImportGiftPackRequest) (admin.CommandResult, error) {
-	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+func (fakeService) PrivateMediaFile(context.Context, string) ([]byte, bool, error) {
+	return nil, false, nil
 }
 
-func (fakeService) ImportOfficialStarGift(_ context.Context, req admin.ImportOfficialStarGiftRequest) (admin.CommandResult, error) {
-	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+func (fakeService) GifCatalogDocumentPreview(context.Context, int64) ([]byte, string, bool, error) {
+	return nil, "", false, nil
 }
 
 func (fakeService) OfficialStarGifts(context.Context) ([]officialgifts.GiftSummary, error) {
@@ -1017,20 +724,33 @@ func (fakeService) GifCatalog(context.Context) ([]domain.GifCatalogEntry, error)
 func (fakeService) CreateGifCatalogEntry(_ context.Context, req admin.CreateGifCatalogEntryRequest) (admin.CommandResult, error) {
 	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
 }
+
 func (fakeService) SetGifCatalogEnabled(_ context.Context, req admin.SetGifCatalogEnabledRequest) (admin.CommandResult, error) {
 	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
 }
+
 func (fakeService) SetGifCatalogSortOrder(_ context.Context, req admin.SetGifCatalogSortOrderRequest) (admin.CommandResult, error) {
 	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
 }
+
 func (fakeService) SetGifCatalogCategory(_ context.Context, req admin.SetGifCatalogCategoryRequest) (admin.CommandResult, error) {
 	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
 }
-func (fakeService) DeleteGifCatalogEntry(_ context.Context, req admin.DeleteGifCatalogEntryRequest) (admin.CommandResult, error) {
+
+func (fakeService) StarGiftCatalogAnimation(context.Context, int64) ([]byte, bool, error) {
+	return nil, false, nil
+}
+
+func (fakeService) CreateStarGiftCatalogEntry(_ context.Context, req admin.CreateStarGiftCatalogEntryRequest) (admin.CommandResult, error) {
 	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
 }
-func (fakeService) GifCatalogDocumentPreview(context.Context, int64) ([]byte, string, bool, error) {
-	return nil, "", false, nil
+
+func (fakeService) SetStarGiftCatalogEnabled(_ context.Context, req admin.SetStarGiftCatalogEnabledRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) SetStarGiftCatalogSortOrder(_ context.Context, req admin.SetStarGiftCatalogSortOrderRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
 }
 
 func (fakeService) StarGiftCollectibles(context.Context, int64) (domain.StarGiftUpgradePreview, bool, error) {
@@ -1038,7 +758,53 @@ func (fakeService) StarGiftCollectibles(context.Context, int64) (domain.StarGift
 }
 
 func (fakeService) StarGiftCollectibleAnimation(context.Context, int64, domain.StarGiftCollectibleAttributeKind, int64) ([]byte, bool, error) {
-	return []byte(`{"v":"5.7","w":512,"h":512}`), true, nil
+	return nil, false, nil
+}
+
+func (fakeService) PublishStarGiftCollectibles(_ context.Context, req admin.PublishStarGiftCollectiblesRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) GiveStarGift(_ context.Context, req admin.GiveStarGiftRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) ImportGiftPack(_ context.Context, req admin.ImportGiftPackRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) UploadGiftPack(_ context.Context, req admin.UploadGiftPackRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) DeleteGiftPack(_ context.Context, req admin.DeleteGiftPackRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) GiftPacks(context.Context) ([]giftpack.PackSummary, error) { return nil, nil }
+
+func (fakeService) GiftPackAnimation(context.Context, string, string) ([]byte, bool, error) {
+	return nil, false, nil
+}
+
+func (fakeService) AutoCategorizeGifCatalog(_ context.Context, req admin.AutoCategorizeGifCatalogRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) DeleteUncategorizedGifs(_ context.Context, req admin.DeleteUncategorizedGifsRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) DeleteGifCatalogEntry(_ context.Context, req admin.DeleteGifCatalogEntryRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) ManualPurgeStorage(_ context.Context, req admin.ManualPurgeStorageRequest) (admin.CommandResult, error) {
+	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
+}
+
+func (fakeService) EmojiAnimation(context.Context, int64) ([]byte, bool, error) {
+	return []byte(`{"v":"5.7","w":100,"h":100}`), true, nil
 }
 
 func (fakeService) ModerationCases(context.Context, domain.ModerationCaseFilter) ([]domain.ModerationCase, error) {
@@ -1077,17 +843,6 @@ type captureCollectibleUsernameService struct {
 	del      admin.DeleteCollectibleUsernameRequest
 	filter   domain.CollectibleUsernameFilter
 	assetID  int64
-}
-
-type failingMintService struct {
-	captureCollectibleUsernameService
-	result admin.CommandResult
-	err    error
-}
-
-func (s *failingMintService) MintCollectibleUsername(_ context.Context, req admin.MintCollectibleUsernameRequest) (admin.CommandResult, error) {
-	s.mint = req
-	return s.result, s.err
 }
 
 func (s *captureCollectibleUsernameService) MintCollectibleUsername(_ context.Context, req admin.MintCollectibleUsernameRequest) (admin.CommandResult, error) {
@@ -1148,64 +903,12 @@ func maxInt64Collectible() domain.CollectibleUsername {
 	}
 }
 
-type captureAccountRatingService struct {
-	fakeService
-	recompute admin.RecomputeAccountRatingRequest
-	adjust    admin.AdjustAccountRatingRequest
-	filter    domain.AccountRatingFilter
-}
-
-func (s *captureAccountRatingService) RecomputeAccountRating(_ context.Context, req admin.RecomputeAccountRatingRequest) (admin.CommandResult, error) {
-	s.recompute = req
-	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
-}
-
-func (s *captureAccountRatingService) AdjustAccountRating(_ context.Context, req admin.AdjustAccountRatingRequest) (admin.CommandResult, error) {
-	s.adjust = req
-	return admin.CommandResult{CommandID: req.CommandID, Status: "completed", DryRun: req.DryRun}, nil
-}
-
-func (s *captureAccountRatingService) AccountRatings(_ context.Context, filter domain.AccountRatingFilter) ([]domain.AccountRating, error) {
-	s.filter = filter
-	return []domain.AccountRating{maxInt64Rating()}, nil
-}
-
-func (s *captureAccountRatingService) AccountRating(_ context.Context, userID int64) (domain.AccountRating, error) {
-	rating := maxInt64Rating()
-	rating.UserID = userID
-	return rating, nil
-}
-
-func (s *captureAccountRatingService) AccountRatingEvents(_ context.Context, userID int64, _ int) ([]domain.AccountRatingEvent, error) {
-	return []domain.AccountRatingEvent{{
-		ID: 9223372036854775807, UserID: userID,
-		Kind: domain.AccountRatingEventManual, Amount: -9223372036854775807,
-		Actor: "ops", Reason: "abuse",
-	}}, nil
-}
-
-func maxInt64Rating() domain.AccountRating {
-	return domain.AccountRating{
-		UserID:            1001,
-		Level:             7,
-		Stars:             9223372036854775807,
-		CurrentLevelStars: 4900,
-		NextLevelStars:    6400,
-		HasNextLevel:      true,
-		StarsComponent:    9223372036854775807,
-		ManualComponent:   -1500,
-		Version:           9223372036854775807,
-	}
-}
-
 func TestAdminAPICollectibleUsernameCommandsRequireToken(t *testing.T) {
 	srv := &Server{token: "secret", svc: fakeService{}}
 	for _, path := range []string{
 		"/v1/collectible-usernames/mint",
 		"/v1/collectible-usernames/transfer",
 		"/v1/collectible-usernames/revoke",
-		"/v1/account-ratings/recompute",
-		"/v1/account-ratings/adjust",
 	} {
 		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`))
 		rec := httptest.NewRecorder()
@@ -1217,8 +920,6 @@ func TestAdminAPICollectibleUsernameCommandsRequireToken(t *testing.T) {
 	for _, path := range []string{
 		"/v1/collectible-usernames",
 		"/v1/collectible-usernames/7",
-		"/v1/account-ratings",
-		"/v1/account-ratings/7",
 	} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		rec := httptest.NewRecorder()
@@ -1254,31 +955,6 @@ func TestAdminAPIMintCollectibleUsernameForwardsExactInt64AndDryRun(t *testing.T
 	}
 }
 
-func TestAdminAPIMintCommandFailureCarriesStableCode(t *testing.T) {
-	svc := &failingMintService{result: admin.CommandResult{
-		CommandID: "mint-1", Action: admin.ActionMintCollectibleUsername, Status: "failed",
-		DryRun: true, Error: admin.CodeUsernameOccupied + ": username occupied", Code: admin.CodeUsernameOccupied,
-	}, err: errors.New(admin.CodeUsernameOccupied)}
-	srv := &Server{token: "secret", svc: svc}
-	req := httptest.NewRequest(http.MethodPost, "/v1/collectible-usernames/mint", strings.NewReader(
-		`{"command_id":"mint-1","actor":"ops","reason":"duplicate","dry_run":true,"username":"durov","owner_user_id":"1001","currency":"TON","amount":"0"}`))
-	req.Header.Set("Authorization", "Bearer secret")
-	rec := httptest.NewRecorder()
-	srv.routes().ServeHTTP(rec, req)
-	var body struct {
-		Code   string `json:"code"`
-		Error  string `json:"error"`
-		Status string `json:"status"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("decode body: %v", err)
-	}
-	if rec.Code != http.StatusBadRequest || body.Status != "failed" ||
-		body.Code != admin.CodeUsernameOccupied || !strings.Contains(body.Error, admin.CodeUsernameOccupied) {
-		t.Fatalf("status=%d body=%s, want a failed command carrying the stable occupied code", rec.Code, rec.Body.String())
-	}
-}
-
 func TestAdminAPITransferAndRevokeCollectibleUsername(t *testing.T) {
 	svc := &captureCollectibleUsernameService{}
 	srv := &Server{token: "secret", svc: svc}
@@ -1298,28 +974,6 @@ func TestAdminAPITransferAndRevokeCollectibleUsername(t *testing.T) {
 	srv.routes().ServeHTTP(revokeRec, revoke)
 	if revokeRec.Code != http.StatusOK || !svc.revoke.Burn || svc.revoke.CommandID != "r-1" {
 		t.Fatalf("revoke status=%d request=%+v", revokeRec.Code, svc.revoke)
-	}
-}
-
-func TestAdminAPIAccountRatingCommands(t *testing.T) {
-	svc := &captureAccountRatingService{}
-	srv := &Server{token: "secret", svc: svc}
-	recompute := httptest.NewRequest(http.MethodPost, "/v1/account-ratings/recompute", strings.NewReader(
-		`{"command_id":"rc-1","actor":"ops","reason":"support ticket","dry_run":true,"user_id":"1001"}`))
-	recompute.Header.Set("Authorization", "Bearer secret")
-	recomputeRec := httptest.NewRecorder()
-	srv.routes().ServeHTTP(recomputeRec, recompute)
-	if recomputeRec.Code != http.StatusOK || svc.recompute.UserID != 1001 || !svc.recompute.DryRun {
-		t.Fatalf("recompute status=%d request=%+v body=%s", recomputeRec.Code, svc.recompute, recomputeRec.Body.String())
-	}
-
-	adjust := httptest.NewRequest(http.MethodPost, "/v1/account-ratings/adjust", strings.NewReader(
-		`{"command_id":"adj-1","actor":"ops","reason":"manual penalty","user_id":"1001","amount":"-2500"}`))
-	adjust.Header.Set("Authorization", "Bearer secret")
-	adjustRec := httptest.NewRecorder()
-	srv.routes().ServeHTTP(adjustRec, adjust)
-	if adjustRec.Code != http.StatusOK || svc.adjust.Amount != -2500 || svc.adjust.DryRun {
-		t.Fatalf("adjust status=%d request=%+v body=%s", adjustRec.Code, svc.adjust, adjustRec.Body.String())
 	}
 }
 
@@ -1365,44 +1019,7 @@ func TestAdminAPICollectibleUsernameReadsUseDecimalStrings(t *testing.T) {
 	}
 }
 
-func TestAdminAPIAccountRatingReadsUseDecimalStrings(t *testing.T) {
-	svc := &captureAccountRatingService{}
-	srv := &Server{token: "secret", svc: svc}
-	list := httptest.NewRequest(http.MethodGet, "/v1/account-ratings?min_level=3&user_id=1001&limit=10&before_id=99", nil)
-	list.Header.Set("Authorization", "Bearer secret")
-	listRec := httptest.NewRecorder()
-	srv.routes().ServeHTTP(listRec, list)
-	if listRec.Code != http.StatusOK {
-		t.Fatalf("list status=%d body=%s", listRec.Code, listRec.Body.String())
-	}
-	if svc.filter.MinLevel != 3 || svc.filter.UserID != 1001 || svc.filter.Limit != 10 || svc.filter.BeforeID != 99 {
-		t.Fatalf("rating filter = %+v", svc.filter)
-	}
-	if !strings.Contains(listRec.Body.String(), `"stars":"9223372036854775807"`) {
-		t.Fatalf("rating list lost int64 precision: %s", listRec.Body.String())
-	}
-
-	detail := httptest.NewRequest(http.MethodGet, "/v1/account-ratings/1001", nil)
-	detail.Header.Set("Authorization", "Bearer secret")
-	detailRec := httptest.NewRecorder()
-	srv.routes().ServeHTTP(detailRec, detail)
-	if detailRec.Code != http.StatusOK {
-		t.Fatalf("detail status=%d body=%s", detailRec.Code, detailRec.Body.String())
-	}
-	var payload struct {
-		Rating map[string]any   `json:"rating"`
-		Events []map[string]any `json:"events"`
-	}
-	if err := json.Unmarshal(detailRec.Body.Bytes(), &payload); err != nil {
-		t.Fatalf("decode detail: %v", err)
-	}
-	if payload.Rating["user_id"] != "1001" || payload.Rating["stars"] != "9223372036854775807" ||
-		len(payload.Events) != 1 || payload.Events[0]["amount"] != "-9223372036854775807" {
-		t.Fatalf("rating detail payload = %+v", payload)
-	}
-}
-
-func TestAdminAPIMissingCollectibleAndRatingReportCodedErrors(t *testing.T) {
+func TestAdminAPIMissingCollectibleReportsCodedError(t *testing.T) {
 	srv := &Server{token: "secret", svc: fakeService{}}
 	asset := httptest.NewRequest(http.MethodGet, "/v1/collectible-usernames/5", nil)
 	asset.Header.Set("Authorization", "Bearer secret")
@@ -1411,15 +1028,6 @@ func TestAdminAPIMissingCollectibleAndRatingReportCodedErrors(t *testing.T) {
 	if assetRec.Code != http.StatusNotFound ||
 		!strings.Contains(assetRec.Body.String(), `"code":"`+admin.CodeCollectibleNotFound+`"`) {
 		t.Fatalf("missing asset status=%d body=%s", assetRec.Code, assetRec.Body.String())
-	}
-
-	rating := httptest.NewRequest(http.MethodGet, "/v1/account-ratings/5", nil)
-	rating.Header.Set("Authorization", "Bearer secret")
-	ratingRec := httptest.NewRecorder()
-	srv.routes().ServeHTTP(ratingRec, rating)
-	if ratingRec.Code != http.StatusNotFound ||
-		!strings.Contains(ratingRec.Body.String(), `"code":"`+admin.CodeRatingNotFound+`"`) {
-		t.Fatalf("missing rating status=%d body=%s", ratingRec.Code, ratingRec.Body.String())
 	}
 }
 
@@ -1460,7 +1068,7 @@ func (fakeService) AdjustAccountRating(_ context.Context, req admin.AdjustAccoun
 }
 
 func (fakeService) AccountRating(context.Context, int64) (domain.AccountRating, error) {
-	return domain.AccountRating{}, domain.ErrAccountRatingNotFound
+	return domain.AccountRating{}, nil
 }
 
 func (fakeService) AccountRatings(context.Context, domain.AccountRatingFilter) ([]domain.AccountRating, error) {

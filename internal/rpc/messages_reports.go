@@ -6,8 +6,9 @@ import (
 	"sort"
 	"unicode/utf8"
 
-	"github.com/owpengram/owpengram-td/tg"
-	"github.com/owpengram/owpengram-td/tgerr"
+	"github.com/iamxvbaba/td/tg"
+	"github.com/iamxvbaba/td/tgerr"
+	"go.uber.org/zap"
 
 	compatandroid "telesrv/internal/compat/android"
 	"telesrv/internal/domain"
@@ -20,6 +21,13 @@ type readMetricTelemetry struct {
 	ActiveTimeInViewMS            int   `json:"active_time_in_view_ms"`
 	HeightToViewportRatioPermille int   `json:"height_to_viewport_ratio_permille"`
 	SeenRangeRatioPermille        int   `json:"seen_range_ratio_permille"`
+	// Layer 235 recommendation attribution. Optional: present only when the
+	// client viewed the message through a feed recommendation.
+	RecommendationID   int64  `json:"recommendation_id,omitempty"`
+	RecommendationRank int    `json:"recommendation_rank,omitempty"`
+	RecommendationRole string `json:"recommendation_role,omitempty"`
+	Surface            string `json:"surface,omitempty"`
+	EventTime          int    `json:"event_time,omitempty"`
 }
 
 func (r *Router) onMessagesReportSpam(ctx context.Context, peer tg.InputPeerClass) (bool, error) {
@@ -40,7 +48,93 @@ func (r *Router) onMessagesReportSpam(ctx context.Context, peer tg.InputPeerClas
 	); err != nil {
 		return false, moderationReportError(err)
 	}
+	if err := r.setPeerSpam(ctx, userID, target, true); err != nil {
+		return false, err
+	}
+	r.invalidateRPCProjectionForPeer(userID, target)
 	return true, nil
+}
+
+// onMessagesReportNotSpam (Layer 235) clears the reporter's spam marking for a
+// peer. It is the inverse of onMessagesReportSpam and does not touch the
+// moderation report trail: an earlier report stays on file as evidence.
+func (r *Router) onMessagesReportNotSpam(ctx context.Context, peer tg.InputPeerClass) (bool, error) {
+	userID, _, err := r.currentUserID(ctx)
+	if err != nil {
+		return false, internalErr()
+	}
+	target, err := r.checkedDomainPeerFromInputPeer(ctx, userID, peer)
+	if err != nil {
+		return false, err
+	}
+	if err := r.setPeerSpam(ctx, userID, target, false); err != nil {
+		return false, err
+	}
+	r.invalidateRPCProjectionForPeer(userID, target)
+	return true, nil
+}
+
+// setPeerSpam persists a viewer's peer spam marking. A nil store (the marking
+// feature is unconfigured) is a no-op so reportSpam/reportNotSpam still succeed
+// and only the per-viewer flag is unavailable.
+func (r *Router) setPeerSpam(ctx context.Context, userID int64, peer domain.Peer, spam bool) error {
+	if r.deps.PeerSpam == nil {
+		return nil
+	}
+	if err := r.deps.PeerSpam.SetPeerSpam(ctx, userID, peer, spam); err != nil {
+		r.log.Warn("persist peer spam marking failed", append(r.contextLogFields(ctx),
+			zap.Int64("user_id", userID), zap.String("peer_type", string(peer.Type)),
+			zap.Int64("peer_id", peer.ID), zap.Bool("spam", spam), zap.Error(err))...)
+		return internalErr()
+	}
+	return nil
+}
+
+// withDialogSpamFlags overlays the viewing user's per-peer spam markings onto a
+// loaded dialog list (dialog.spam, Layer 235). The list itself comes from the
+// viewer-independent dialog store, so the flag is stamped at the response
+// boundary; a store failure degrades to no flag rather than failing the read.
+func (r *Router) withDialogSpamFlags(ctx context.Context, userID int64, list domain.DialogList) domain.DialogList {
+	if r.deps.PeerSpam == nil || userID == 0 || len(list.Dialogs) == 0 {
+		return list
+	}
+	peers := make([]domain.Peer, 0, len(list.Dialogs))
+	for _, dialog := range list.Dialogs {
+		if dialog.Peer.Type != "" && dialog.Peer.ID != 0 {
+			peers = append(peers, dialog.Peer)
+		}
+	}
+	if len(peers) == 0 {
+		return list
+	}
+	marks, err := r.deps.PeerSpam.PeerSpamFor(ctx, userID, peers)
+	if err != nil {
+		r.log.Warn("load peer spam flags failed", append(r.contextLogFields(ctx),
+			zap.Int64("user_id", userID), zap.Error(err))...)
+		return list
+	}
+	hasSpam := false
+	for _, peer := range peers {
+		if marks[peer] {
+			hasSpam = true
+			break
+		}
+	}
+	if !hasSpam {
+		return list
+	}
+	// Copy the dialog slice before stamping: the caller may hold the list (the
+	// dialogs store's snapshot cache, or a test fixture), and the flag must not
+	// bleed across viewers.
+	dialogs := make([]domain.Dialog, len(list.Dialogs))
+	copy(dialogs, list.Dialogs)
+	for i := range dialogs {
+		if marks[dialogs[i].Peer] {
+			dialogs[i].Spam = true
+		}
+	}
+	list.Dialogs = dialogs
+	return list
 }
 
 func (r *Router) onMessagesReport(ctx context.Context, req *tg.MessagesReportRequest) (tg.ReportResultClass, error) {
@@ -188,8 +282,9 @@ func (r *Router) onMessagesReportReadMetrics(ctx context.Context, req *tg.Messag
 	ids := make([]int, 0, len(req.Metrics))
 	payload := make([]readMetricTelemetry, 0, len(req.Metrics))
 	for _, metric := range req.Metrics {
+		// A local (unsent) message id is stale telemetry, not an error.
 		if metric.MsgID <= 0 || metric.MsgID > domain.MaxMessageBoxID {
-			return false, messageIDInvalidErr()
+			continue
 		}
 		if metric.ViewID == 0 || metric.TimeInViewMs < 0 ||
 			metric.TimeInViewMs > 24*60*60*1000 ||
@@ -202,12 +297,28 @@ func (r *Router) onMessagesReportReadMetrics(ctx context.Context, req *tg.Messag
 			return false, limitInvalidErr()
 		}
 		ids = append(ids, metric.MsgID)
+		recommendationID, _ := metric.GetRecommendationID()
+		recommendationRank, _ := metric.GetRecommendationRank()
+		recommendationRole, _ := metric.GetRecommendationRole()
+		surface, _ := metric.GetSurface()
+		eventTime, _ := metric.GetEventTime()
+		if recommendationID < 0 || recommendationRank < 0 || recommendationRank > maxReadMetricRank ||
+			eventTime < 0 || eventTime > maxReadMetricEventTime ||
+			utf8.RuneCountInString(recommendationRole) > maxReadMetricStringLen ||
+			utf8.RuneCountInString(surface) > maxReadMetricStringLen {
+			return false, limitInvalidErr()
+		}
 		payload = append(payload, readMetricTelemetry{
 			MessageID: metric.MsgID, ViewID: metric.ViewID,
 			TimeInViewMS:                  metric.TimeInViewMs,
 			ActiveTimeInViewMS:            metric.ActiveTimeInViewMs,
 			HeightToViewportRatioPermille: metric.HeightToViewportRatioPermille,
 			SeenRangeRatioPermille:        metric.SeenRangeRatioPermille,
+			RecommendationID:              recommendationID,
+			RecommendationRank:            recommendationRank,
+			RecommendationRole:            recommendationRole,
+			Surface:                       surface,
+			EventTime:                     eventTime,
 		})
 	}
 	sort.Slice(payload, func(i, j int) bool {
@@ -220,12 +331,25 @@ func (r *Router) onMessagesReportReadMetrics(ctx context.Context, req *tg.Messag
 	if err := r.validateTelemetryMessageIDs(ctx, userID, peer, ids); err != nil {
 		return false, err
 	}
+	if len(ids) == 0 {
+		return true, nil
+	}
+	sort.Slice(payload, func(i, j int) bool {
+		return payload[i].MessageID < payload[j].MessageID
+	})
+	sort.Ints(ids)
 	if r.deps.ClientTelemetry == nil {
 		return false, internalErr()
 	}
+	distinct := make([]int, 0, len(ids))
+	for i, id := range ids {
+		if i == 0 || id != ids[i-1] {
+			distinct = append(distinct, id)
+		}
+	}
 	if _, _, err := r.deps.ClientTelemetry.Record(
 		ctx, userID, domain.ClientTelemetryReadMetrics, peer,
-		messageIDs64(ids),
+		messageIDs64(distinct),
 		struct {
 			Metrics []readMetricTelemetry `json:"metrics"`
 		}{Metrics: payload},
@@ -320,6 +444,53 @@ func (r *Router) onMessagesReportSponsoredMessage(ctx context.Context, req *tg.M
 }
 
 func (r *Router) validateTelemetryMessageIDs(ctx context.Context, userID int64, peer domain.Peer, ids []int) error {
+	existing, err := r.telemetryExistingMessageIDs(ctx, userID, peer, ids)
+	if err != nil {
+		return err
+	}
+	if len(existing) != len(ids) {
+		return messageIDInvalidErr()
+	}
+	return nil
+}
+
+// resolveTelemetryMessageIDs is the lenient variant used by read metrics: IDs
+// the server no longer holds (deleted/trimmed history) are dropped instead of
+// turning a routine stats flush into an error.
+func (r *Router) resolveTelemetryMessageIDs(ctx context.Context, userID int64, peer domain.Peer, ids []int, payload []readMetricTelemetry) ([]int, []readMetricTelemetry, error) {
+	if len(ids) == 0 {
+		return nil, []readMetricTelemetry{}, nil
+	}
+	// One message can be reported several times (one metric per view), so
+	// the existence check runs on the distinct ids.
+	unique := make([]int, 0, len(ids))
+	seen := make(map[int]struct{}, len(ids))
+	for _, id := range ids {
+		if _, dup := seen[id]; !dup {
+			seen[id] = struct{}{}
+			unique = append(unique, id)
+		}
+	}
+	existing, err := r.telemetryExistingMessageIDs(ctx, userID, peer, unique)
+	if err != nil {
+		return nil, nil, err
+	}
+	filteredIDs := make([]int, 0, len(ids))
+	filteredPayload := make([]readMetricTelemetry, 0, len(payload))
+	for i, id := range ids {
+		if _, ok := existing[id]; !ok {
+			continue
+		}
+		filteredIDs = append(filteredIDs, id)
+		filteredPayload = append(filteredPayload, payload[i])
+	}
+	if len(filteredIDs) == 0 {
+		return nil, []readMetricTelemetry{}, nil
+	}
+	return filteredIDs, filteredPayload, nil
+}
+
+func (r *Router) telemetryExistingMessageIDs(ctx context.Context, userID int64, peer domain.Peer, ids []int) (map[int]struct{}, error) {
 	if len(ids) == 0 || len(ids) > domain.MaxGetMessageIDs {
 		return limitInvalidErr()
 	}

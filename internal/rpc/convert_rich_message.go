@@ -14,11 +14,13 @@ import (
 	"telesrv/internal/domain"
 )
 
-// 本文件集中富文本消息（richMessage）的 tg.* ↔ domain 转换。
-// inputRichMessage 的 blocks、HTML 与 Markdown 三种输入均在 RPC 边界归一为 PageBlock；
-// blocks 以 TL 向量序列化为不透明字节存 domain（详见 domain.MessageRichMessage）。
+// This file centralizes the tg.* <-> domain conversion for rich text messages
+// (richMessage). All three input forms of inputRichMessage -- blocks, HTML and
+// Markdown -- are normalized into PageBlock at the RPC boundary; blocks are
+// serialized as a TL vector into opaque bytes and stored in domain (see
+// domain.MessageRichMessage).
 
-// encodeRichBlocks 把 []tg.PageBlockClass 按明确的存储 profile 序列化为 TL 向量字节。
+// encodeRichBlocks serializes []tg.PageBlockClass into TL vector bytes using the explicit storage profile.
 func encodeRichBlocks(profile tlprofile.Profile, blocks []tg.PageBlockClass) ([]byte, error) {
 	var b bin.Buffer
 	if err := tlprofile.EncodePageBlockVector(profile, blocks, &b); err != nil {
@@ -27,8 +29,9 @@ func encodeRichBlocks(profile tlprofile.Profile, blocks []tg.PageBlockClass) ([]
 	return b.Buf, nil
 }
 
-// decodeRichBlocks 按写入时的 exact profile 还原完整 PageBlock 向量。调用方必须提供
-// 持久化元数据确定的 profile，不允许失败后换 profile 重试。
+// decodeRichBlocks restores the full PageBlock vector using the exact profile it
+// was written with. The caller must provide the profile determined by the persisted
+// metadata; retrying with a different profile on failure is not allowed.
 func decodeRichBlocks(profile tlprofile.Profile, data []byte) ([]tg.PageBlockClass, error) {
 	if len(data) == 0 {
 		return nil, nil
@@ -165,7 +168,40 @@ type richMessagePhotoBatchProvider interface {
 	GetPhotos(context.Context, []int64) ([]domain.Photo, error)
 }
 
-func (r *Router) resolveRichMessagePhotos(ctx context.Context, ids []int64) ([]domain.Photo, error) {
+// richMessagePhotoAccessHashes extracts the capability hashes supplied with an
+// InputRichMessage. A block only carries a photo id, so these hashes are the
+// caller's proof that it may reference the photo.
+func richMessagePhotoAccessHashes(inputs []tg.InputPhotoClass) (map[int64]int64, error) {
+	hashes := make(map[int64]int64, len(inputs))
+	for _, input := range inputs {
+		photo, ok := input.(*tg.InputPhoto)
+		if !ok || photo == nil || photo.ID == 0 || photo.AccessHash == 0 {
+			return nil, photoInvalidErr()
+		}
+		if previous, exists := hashes[photo.ID]; exists && previous != photo.AccessHash {
+			return nil, photoInvalidErr()
+		}
+		hashes[photo.ID] = photo.AccessHash
+	}
+	return hashes, nil
+}
+
+func richMessageDocumentAccessHashes(inputs []tg.InputDocumentClass) (map[int64]int64, error) {
+	hashes := make(map[int64]int64, len(inputs))
+	for _, input := range inputs {
+		document, ok := input.(*tg.InputDocument)
+		if !ok || document == nil || document.ID == 0 || document.AccessHash == 0 {
+			return nil, mediaInvalidErr()
+		}
+		if previous, exists := hashes[document.ID]; exists && previous != document.AccessHash {
+			return nil, mediaInvalidErr()
+		}
+		hashes[document.ID] = document.AccessHash
+	}
+	return hashes, nil
+}
+
+func (r *Router) resolveRichMessagePhotos(ctx context.Context, ids []int64, accessHashes map[int64]int64) ([]domain.Photo, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
@@ -192,7 +228,7 @@ func (r *Router) resolveRichMessagePhotos(ctx context.Context, ids []int64) ([]d
 	out := make([]domain.Photo, 0, len(ids))
 	for _, id := range ids {
 		photo, ok := resolved[id]
-		if !ok || photo.ID != id || len(photo.Sizes) == 0 {
+		if !ok || photo.ID != id || len(photo.Sizes) == 0 || photo.AccessHash == 0 || photo.AccessHash != accessHashes[id] {
 			return nil, photoInvalidErr()
 		}
 		out = append(out, photo)
@@ -200,7 +236,7 @@ func (r *Router) resolveRichMessagePhotos(ctx context.Context, ids []int64) ([]d
 	return out, nil
 }
 
-func (r *Router) resolveRichMessageDocuments(ctx context.Context, ids []int64) ([]domain.Document, error) {
+func (r *Router) resolveRichMessageDocuments(ctx context.Context, ids []int64, accessHashes map[int64]int64) ([]domain.Document, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
@@ -215,7 +251,7 @@ func (r *Router) resolveRichMessageDocuments(ctx context.Context, ids []int64) (
 	out := make([]domain.Document, 0, len(ids))
 	for _, id := range ids {
 		document, ok := resolved[id]
-		if !ok || document.ID != id {
+		if !ok || document.ID != id || document.AccessHash == 0 || document.AccessHash != accessHashes[id] {
 			return nil, mediaInvalidErr()
 		}
 		out = append(out, document)
@@ -298,10 +334,11 @@ func normalizeOrderedListForClients(list *tg.PageBlockOrderedList) {
 	}
 }
 
-// domainRichMessageFromInput 把入站 tg.InputRichMessageClass 解析为 domain 快照：
-// HTML/Markdown 先在服务端解析为 PageBlock，再与 blocks 形态共用限额校验、
-// 序列化和 Bot API 输出投影；内嵌 photos/documents 复用 sendMedia 同款媒体解析。
-// 返回 nil 表示无富文本载荷。
+// domainRichMessageFromInput parses the inbound tg.InputRichMessageClass into a
+// domain snapshot: HTML/Markdown is first parsed server-side into PageBlock, then
+// shares limit validation, serialization and Bot API output projection with the
+// blocks form; embedded photos/documents reuse the same media resolution as
+// sendMedia. A nil return means there is no rich text payload.
 func (r *Router) domainRichMessageFromInput(ctx context.Context, input tg.InputRichMessageClass) (*domain.MessageRichMessage, error) {
 	if input == nil {
 		return nil, nil
@@ -345,19 +382,27 @@ func (r *Router) domainRichMessageFromInput(ctx context.Context, input tg.InputR
 	if err := validateRichMessageBlocks(in.Blocks); err != nil {
 		return nil, err
 	}
-	for _, photo := range in.Photos {
-		if _, ok := inputPhotoID(photo); !ok {
-			return nil, photoInvalidErr()
-		}
+	photoAccessHashes, err := richMessagePhotoAccessHashes(in.Photos)
+	if err != nil {
+		return nil, err
 	}
-	for _, document := range in.Documents {
-		if _, ok := inputDocumentID(document); !ok {
-			return nil, mediaInvalidErr()
-		}
+	documentAccessHashes, err := richMessageDocumentAccessHashes(in.Documents)
+	if err != nil {
+		return nil, err
 	}
 	refs, err := collectRichMessageMediaRefs(in.Blocks)
 	if err != nil {
 		return nil, err
+	}
+	for _, id := range refs.photoIDs {
+		if _, ok := photoAccessHashes[id]; !ok {
+			return nil, photoInvalidErr()
+		}
+	}
+	for _, id := range refs.documentIDs {
+		if _, ok := documentAccessHashes[id]; !ok {
+			return nil, mediaInvalidErr()
+		}
 	}
 	if (len(refs.photoIDs) > 0 || len(refs.documentIDs) > 0) && r.deps.Files == nil {
 		return nil, notImplementedErr()
@@ -379,11 +424,11 @@ func (r *Router) domainRichMessageFromInput(ctx context.Context, input tg.InputR
 	if projectionErr == nil {
 		rich.BotAPIProjection = projection
 	}
-	rich.Photos, err = r.resolveRichMessagePhotos(ctx, refs.photoIDs)
+	rich.Photos, err = r.resolveRichMessagePhotos(ctx, refs.photoIDs, photoAccessHashes)
 	if err != nil {
 		return nil, err
 	}
-	rich.Documents, err = r.resolveRichMessageDocuments(ctx, refs.documentIDs)
+	rich.Documents, err = r.resolveRichMessageDocuments(ctx, refs.documentIDs, documentAccessHashes)
 	if err != nil {
 		return nil, err
 	}
@@ -393,8 +438,9 @@ func (r *Router) domainRichMessageFromInput(ctx context.Context, input tg.InputR
 	return rich, nil
 }
 
-// tgRichMessage 把 domain 富文本快照投影为 tg.RichMessage（反序列化 blocks + 复用
-// tgPhoto/tgDocument 投影内嵌媒体）。空载荷或 blocks 解码失败返回 (nil, err)。
+// tgRichMessage projects the domain rich text snapshot into tg.RichMessage
+// (deserialize blocks + project embedded media via tgPhoto/tgDocument). Returns
+// (nil, err) for an empty payload or a blocks decode failure.
 func tgRichMessage(m *domain.MessageRichMessage) (*tg.RichMessage, error) {
 	if m.IsZero() {
 		return nil, nil

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"telesrv/internal/domain"
@@ -34,17 +35,19 @@ const (
 	passwordRecoveryCASRetries    = 32
 )
 
-// Service 提供账号安全配置查询。
+// Service provides account security configuration lookups.
 type Service struct {
 	passwords   store.PasswordStore
 	reactions   store.AccountReactionSettingsStore
 	settings    store.AccountSettingsStore
+	settingsMu  sync.Mutex
 	notify      store.NotifySettingsStore
 	stickers    store.StickerCollectionStore
 	stickerSets store.UserStickerSetStore
 	savedMusic  store.SavedMusicStore
+	appearance  store.AccountAppearanceStore
 	business    store.BusinessAutomationStore
-	// users 仅用于登录邮箱的 phone→user 解析（sendCode 检测 / login-setup / reset 走 phone）。
+	// users is used only for login-email phone->user resolution (sendCode detection / login-setup / reset go through phone).
 	users                     store.UserStore
 	userCache                 store.UserCache
 	authorizations            store.AuthorizationStore
@@ -72,67 +75,75 @@ type Service struct {
 	emailSignupPhonePrefixes []string
 }
 
-// ServiceOption 调整 account 服务依赖。
+// ServiceOption adjusts the account service dependencies.
 type ServiceOption func(*Service)
 
-// WithReactionSettings 注入账号级 reaction 设置持久化。
+// WithReactionSettings injects account-level reaction settings persistence.
 func WithReactionSettings(reactions store.AccountReactionSettingsStore) ServiceOption {
 	return func(s *Service) {
 		s.reactions = reactions
 	}
 }
 
-// WithAccountSettings 注入账号级单例设置（全局隐私/TTL/敏感内容/注册通知）持久化。
+// WithAccountSettings injects account-level singleton settings (global privacy / TTL / sensitive content / sign-up notification) persistence.
 func WithAccountSettings(settings store.AccountSettingsStore) ServiceOption {
 	return func(s *Service) {
 		s.settings = settings
 	}
 }
 
-// WithNotifySettings 注入 per-scope 通知设置持久化。
+// WithNotifySettings injects per-scope notification settings persistence.
 func WithNotifySettings(notify store.NotifySettingsStore) ServiceOption {
 	return func(s *Service) {
 		s.notify = notify
 	}
 }
 
-// WithStickerCollections 注入个人贴纸/GIF 集合持久化（faved/recent/gif）。
+// WithStickerCollections injects personal sticker/GIF collection persistence (faved/recent/gif).
 func WithStickerCollections(stickers store.StickerCollectionStore) ServiceOption {
 	return func(s *Service) {
 		s.stickers = stickers
 	}
 }
 
-// WithUserStickerSets 注入账号级 installed sticker set 状态持久化。
+// WithUserStickerSets injects account-level installed sticker set state persistence.
 func WithUserStickerSets(stickerSets store.UserStickerSetStore) ServiceOption {
 	return func(s *Service) {
 		s.stickerSets = stickerSets
 	}
 }
 
-// WithSavedMusic 注入账号级 profile music 列表持久化。
+// WithSavedMusic injects account-level profile music list persistence.
 func WithSavedMusic(savedMusic store.SavedMusicStore) ServiceOption {
 	return func(s *Service) {
 		s.savedMusic = savedMusic
 	}
 }
 
-// WithBusinessAutomation 注入账号级 Business Profile/Quick Replies/Chat Links 持久化。
+// WithAccountAppearance injects saved ringtones, wallpapers and custom
+// wallpaper persistence.
+func WithAccountAppearance(appearance store.AccountAppearanceStore) ServiceOption {
+	return func(s *Service) {
+		s.appearance = appearance
+	}
+}
+
+// WithBusinessAutomation injects account-level Business Profile/Quick Replies/Chat Links persistence.
 func WithBusinessAutomation(business store.BusinessAutomationStore) ServiceOption {
 	return func(s *Service) {
 		s.business = business
 	}
 }
 
-// WithUsers 注入用户读存储，供登录邮箱的 phone→user 解析使用。
+// WithUsers injects the user read store, used for login-email phone->user resolution.
 func WithUsers(users store.UserStore) ServiceOption {
 	return func(s *Service) {
 		s.users = users
 	}
 }
 
-// WithPhoneChange 注入改号所需的授权校验、一次性验证码、原子 user+update
-// 写入与基础用户缓存失效依赖。
+// WithPhoneChange injects the authorization check, one-time code, atomic user+update write,
+// and base user cache invalidation dependencies required for phone changes.
 func WithPhoneChange(phoneChanges store.PhoneChangeStore, authorizations store.AuthorizationStore, codes store.CodeStore, cache store.UserCache, fixedCode string, ttl time.Duration, maxAttempts int) ServiceOption {
 	return func(s *Service) {
 		s.phoneChanges = phoneChanges
@@ -205,7 +216,7 @@ func WithAccountLifecycle(lifecycle store.AccountLifecycleStore) ServiceOption {
 	}
 }
 
-// NewService 创建 account 服务。
+// NewService creates the account service.
 func NewService(passwords store.PasswordStore, opts ...ServiceOption) *Service {
 	s := &Service{
 		passwords:                 passwords,
@@ -259,7 +270,105 @@ func (s *Service) GetSavedMusicByIDs(ctx context.Context, userID int64, ids []in
 	return s.savedMusic.GetSavedMusicByIDs(ctx, userID, ids)
 }
 
-// GetPassword 返回当前账号 2FA 配置。未登录或无记录时返回持久化策略的默认 no-password 配置。
+// SaveRingtone saves or removes one notification sound document.
+func (s *Service) SaveRingtone(ctx context.Context, userID, documentID int64, unsave bool) error {
+	if userID == 0 || documentID == 0 {
+		return domain.ErrDocumentInvalid
+	}
+	if s == nil || s.appearance == nil {
+		return nil
+	}
+	return s.appearance.SaveRingtone(ctx, userID, documentID, unsave)
+}
+
+// ListRingtoneIDs returns the account's saved notification sound document ids.
+func (s *Service) ListRingtoneIDs(ctx context.Context, userID int64, limit int) ([]int64, error) {
+	if s == nil || s.appearance == nil || userID == 0 {
+		return nil, nil
+	}
+	return s.appearance.ListRingtoneIDs(ctx, userID, limit)
+}
+
+// SaveWallPaper saves a wallpaper to the account (or removes it when unsave).
+func (s *Service) SaveWallPaper(ctx context.Context, userID int64, ref domain.AccountWallPaperRef, settings domain.AccountWallPaperSettings, unsave bool) error {
+	if userID == 0 || ref.ID == 0 && ref.Slug == "" {
+		return domain.ErrWallPaperInvalid
+	}
+	if s == nil || s.appearance == nil {
+		return nil
+	}
+	return s.appearance.SaveWallPaper(ctx, userID, ref, settings, unsave)
+}
+
+// RemoveSavedWallPaper removes a saved wallpaper matching ref.
+func (s *Service) RemoveSavedWallPaper(ctx context.Context, userID int64, ref domain.AccountWallPaperRef) error {
+	if s == nil || s.appearance == nil || userID == 0 {
+		return nil
+	}
+	return s.appearance.RemoveSavedWallPaper(ctx, userID, ref)
+}
+
+// InstallWallPaper sets the account's installed cloud wallpaper.
+func (s *Service) InstallWallPaper(ctx context.Context, userID int64, ref domain.AccountWallPaperRef, settings domain.AccountWallPaperSettings) error {
+	if userID == 0 || ref.ID == 0 && ref.Slug == "" {
+		return domain.ErrWallPaperInvalid
+	}
+	if s == nil || s.appearance == nil {
+		return nil
+	}
+	return s.appearance.InstallWallPaper(ctx, userID, ref, settings)
+}
+
+// ResetWallPapers clears all saved/installed wallpapers for the account.
+func (s *Service) ResetWallPapers(ctx context.Context, userID int64) error {
+	if s == nil || s.appearance == nil || userID == 0 {
+		return nil
+	}
+	return s.appearance.ResetWallPapers(ctx, userID)
+}
+
+// ListSavedWallPapers returns the account's saved/installed wallpapers.
+func (s *Service) ListSavedWallPapers(ctx context.Context, userID int64) ([]domain.SavedWallPaper, error) {
+	if s == nil || s.appearance == nil || userID == 0 {
+		return nil, nil
+	}
+	return s.appearance.ListSavedWallPapers(ctx, userID)
+}
+
+// CreateCustomWallPaper persists an uploaded wallpaper.
+func (s *Service) CreateCustomWallPaper(ctx context.Context, wallpaper domain.CustomWallPaper) error {
+	if s == nil || s.appearance == nil {
+		return domain.ErrWallPaperInvalid
+	}
+	return s.appearance.CreateCustomWallPaper(ctx, wallpaper)
+}
+
+// GetCustomWallPaperByID resolves an uploaded wallpaper by id and access hash.
+func (s *Service) GetCustomWallPaper(ctx context.Context, id, accessHash int64) (domain.CustomWallPaper, bool, error) {
+	if s == nil || s.appearance == nil || id == 0 {
+		return domain.CustomWallPaper{}, false, nil
+	}
+	return s.appearance.GetCustomWallPaper(ctx, id, accessHash)
+}
+
+// GetCustomWallPaperBySlug resolves an uploaded wallpaper by slug.
+func (s *Service) GetCustomWallPaperBySlug(ctx context.Context, slug string) (domain.CustomWallPaper, bool, error) {
+	if s == nil || s.appearance == nil || slug == "" {
+		return domain.CustomWallPaper{}, false, nil
+	}
+	return s.appearance.GetCustomWallPaperBySlug(ctx, slug)
+}
+
+// ListCustomWallPapersByCreator lists wallpapers uploaded by the account.
+func (s *Service) ListCustomWallPapersByCreator(ctx context.Context, userID int64) ([]domain.CustomWallPaper, error) {
+	if s == nil || s.appearance == nil || userID == 0 {
+		return nil, nil
+	}
+	return s.appearance.ListCustomWallPapersByCreator(ctx, userID)
+}
+
+// GetPassword returns the current account's 2FA configuration. When not logged in or with no record,
+// it returns the persisted policy's default no-password configuration.
 func (s *Service) GetPassword(ctx context.Context, userID int64) (domain.PasswordSettings, error) {
 	if s == nil || s.passwords == nil || userID == 0 {
 		return defaultPasswordSettings(), nil
@@ -313,8 +422,9 @@ func normalizePasswordSettings(settings domain.PasswordSettings) domain.Password
 	if settings.RecoveryEmail != "" {
 		settings.HasRecovery = true
 	}
-	// login_email_pattern 始终从已确认的登录邮箱派生，与 2FA 恢复邮箱 RecoveryEmail
-	// 解耦（历史实现曾把恢复邮箱掩码误写进此字段，导致客户端把恢复邮箱当成登录邮箱显示）。
+	// login_email_pattern is always derived from the confirmed login email and is decoupled from the
+	// 2FA recovery email RecoveryEmail (a historical implementation mistakenly wrote the recovery email
+	// mask into this field, causing clients to display the recovery email as the login email).
 	settings.LoginEmail = normalizeLoginEmail(settings.LoginEmail)
 	settings.LoginEmailPattern = emailPattern(settings.LoginEmail)
 	return settings
@@ -756,7 +866,7 @@ func normalizeLoginEmail(email string) string {
 	return strings.ToLower(strings.TrimSpace(email))
 }
 
-// validLoginEmail 是登录邮箱的最小校验：非空且含 '@'。开发环境不做更严格的 RFC 校验。
+// validLoginEmail is the minimal login-email validation: non-empty and containing '@'. The development environment does not apply stricter RFC validation.
 func validLoginEmail(email string) bool {
 	email = normalizeLoginEmail(email)
 	return email != "" && strings.Contains(email, "@")
@@ -800,7 +910,7 @@ func (s *Service) SendLoginEmailCode(ctx context.Context, userID int64, phone, p
 		} else if found {
 			targetUserID = existingUserID
 		}
-		if phoneRec.IssuedUserID != targetUserID {
+		if phoneRec.IssuedUserID != targetUserID || targetUserID != 0 {
 			return "", 0, domain.ErrEmailInvalid
 		}
 		if err := s.ensureLoginEmailAvailable(ctx, targetUserID, email); err != nil {
@@ -920,7 +1030,7 @@ func (s *Service) VerifyLoginEmail(ctx context.Context, userID int64, phone, pho
 		} else if found {
 			targetUserID = existingUserID
 		}
-		if phoneRec.IssuedUserID != targetUserID {
+		if phoneRec.IssuedUserID != targetUserID || targetUserID != 0 {
 			s.invalidateLoginCode(ctx, phoneCodeHash, phone)
 			return "", domain.ErrEmailCodeInvalid
 		}
@@ -1032,8 +1142,8 @@ func (s *Service) invalidateLoginCode(ctx context.Context, hash, phone string) {
 	_, _ = s.codes.InvalidateLoginCode(cleanupCtx, hash, phone)
 }
 
-// SetLoginEmail 为已登录用户写入登录邮箱（authed 的 emailVerifyPurposeLoginChange）。
-// 账号无 2FA 也可设置：account_passwords 行可在 has_password=false 下仅承载登录邮箱。
+// SetLoginEmail writes the login email for an authenticated user (authed's emailVerifyPurposeLoginChange).
+// It can be set even without 2FA: an account_passwords row can carry just the login email with has_password=false.
 func (s *Service) SetLoginEmail(ctx context.Context, userID int64, email string) error {
 	if s == nil || s.passwords == nil || userID == 0 {
 		return domain.ErrEmailInvalid
@@ -1060,7 +1170,7 @@ func (s *Service) ValidLoginEmail(email string) bool {
 	return validLoginEmail(normalizeLoginEmail(email))
 }
 
-// LoginEmail 返回已登录用户的登录邮箱原始地址（用于 verifyEmail 回显 emailVerified.email）。
+// LoginEmail returns the raw login email of an authenticated user (used by verifyEmail to echo emailVerified.email).
 func (s *Service) LoginEmail(ctx context.Context, userID int64) (string, bool, error) {
 	if s == nil || s.passwords == nil || userID == 0 {
 		return "", false, nil
@@ -1075,7 +1185,7 @@ func (s *Service) LoginEmail(ctx context.Context, userID int64) (string, bool, e
 	return normalizeLoginEmail(settings.LoginEmail), true, nil
 }
 
-// LoginEmailByPhone 按手机号返回登录邮箱原始地址，供 auth.sendCode 检测是否改投邮箱。
+// LoginEmailByPhone returns the raw login email by phone number, so auth.sendCode can detect whether to deliver to email instead.
 func (s *Service) LoginEmailByPhone(ctx context.Context, phone string) (string, bool, error) {
 	userID, found, err := s.userIDByPhone(ctx, phone)
 	if err != nil || !found {
@@ -1185,7 +1295,7 @@ func (s *Service) saveReactionSettings(ctx context.Context, userID int64, settin
 	return settings, s.reactions.SaveReactionSettings(ctx, userID, settings)
 }
 
-// GetAccountSettings 返回账号级单例设置（未持久化时回落默认）。
+// GetAccountSettings returns the account-level singleton settings (falls back to defaults when not persisted).
 func (s *Service) GetAccountSettings(ctx context.Context, userID int64) (domain.AccountSettings, error) {
 	if s == nil || s.settings == nil || userID == 0 {
 		return domain.DefaultAccountSettings(), nil
@@ -1198,6 +1308,7 @@ func (s *Service) GetAccountSettings(ctx context.Context, userID int64) (domain.
 		return domain.DefaultAccountSettings(), nil
 	}
 	settings.AccountTTLDays = settings.NormalizedTTLDays()
+	settings.AutoSave = domain.NormalizeAutoSaveSettings(settings.AutoSave)
 	return settings, nil
 }
 
@@ -1236,62 +1347,185 @@ func (s *Service) GetAccountSettingsBatch(ctx context.Context, userIDs []int64) 
 	return out, nil
 }
 
-// SetGlobalPrivacy 持久化账号全局隐私开关，返回合并后的完整设置。
-func (s *Service) SetGlobalPrivacy(ctx context.Context, userID int64, privacy domain.GlobalPrivacy) (domain.AccountSettings, error) {
-	settings, err := s.GetAccountSettings(ctx, userID)
+// mutateAccountSettings serializes a read-modify-write of one user's account
+// settings. Stores with AccountSettingsMutator (PostgreSQL and memory) run the
+// mutation under a cross-instance lock; lightweight stores fall back to a
+// per-service mutex around load/save.
+func (s *Service) mutateAccountSettings(ctx context.Context, userID int64, mutate func(domain.AccountSettings) (domain.AccountSettings, error)) (domain.AccountSettings, error) {
+	if s == nil || s.settings == nil || userID == 0 {
+		settings, err := mutate(domain.DefaultAccountSettings())
+		if err != nil {
+			return domain.AccountSettings{}, err
+		}
+		return domain.NormalizeAccountSettings(settings), nil
+	}
+	if mutator, ok := s.settings.(store.AccountSettingsMutator); ok {
+		out, _, err := mutator.MutateAccountSettings(ctx, userID, func(current domain.AccountSettings) (domain.AccountSettings, bool, error) {
+			next, err := mutate(domain.NormalizeAccountSettings(current))
+			if err != nil {
+				return domain.AccountSettings{}, false, err
+			}
+			return domain.NormalizeAccountSettings(next), true, nil
+		})
+		if err != nil {
+			return domain.AccountSettings{}, err
+		}
+		return domain.NormalizeAccountSettings(out), nil
+	}
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	current, err := s.GetAccountSettings(ctx, userID)
 	if err != nil {
 		return domain.AccountSettings{}, err
 	}
+	next, err := mutate(current)
+	if err != nil {
+		return domain.AccountSettings{}, err
+	}
+	return s.saveAccountSettings(ctx, userID, next)
+}
+
+// SetGlobalPrivacy persists the account's global privacy switches and returns the merged complete settings.
+func (s *Service) SetGlobalPrivacy(ctx context.Context, userID int64, privacy domain.GlobalPrivacy) (domain.AccountSettings, error) {
 	if privacy.NoncontactPeersPaidStars < 0 {
 		privacy.NoncontactPeersPaidStars = 0
 	}
-	settings.GlobalPrivacy = privacy
-	return s.saveAccountSettings(ctx, userID, settings)
+	return s.mutateAccountSettings(ctx, userID, func(settings domain.AccountSettings) (domain.AccountSettings, error) {
+		settings.GlobalPrivacy = privacy
+		return settings, nil
+	})
 }
 
-// SetAccountTTL 持久化账号自毁期限（钳制 >0）。
+// SetAccountTTL persists the account self-destruct period (clamped >0).
 func (s *Service) SetAccountTTL(ctx context.Context, userID int64, days int) (domain.AccountSettings, error) {
-	settings, err := s.GetAccountSettings(ctx, userID)
-	if err != nil {
-		return domain.AccountSettings{}, err
-	}
-	settings.AccountTTLDays = days
-	settings.AccountTTLDays = settings.NormalizedTTLDays()
-	return s.saveAccountSettings(ctx, userID, settings)
+	return s.mutateAccountSettings(ctx, userID, func(settings domain.AccountSettings) (domain.AccountSettings, error) {
+		settings.AccountTTLDays = days
+		settings.AccountTTLDays = settings.NormalizedTTLDays()
+		return settings, nil
+	})
 }
 
-// SetSensitiveContent 持久化敏感内容查看开关。
+// SetSensitiveContent persists the sensitive-content viewing switch.
 func (s *Service) SetSensitiveContent(ctx context.Context, userID int64, enabled bool) (domain.AccountSettings, error) {
-	settings, err := s.GetAccountSettings(ctx, userID)
-	if err != nil {
-		return domain.AccountSettings{}, err
-	}
-	settings.SensitiveContentEnabled = enabled
-	return s.saveAccountSettings(ctx, userID, settings)
+	return s.mutateAccountSettings(ctx, userID, func(settings domain.AccountSettings) (domain.AccountSettings, error) {
+		settings.SensitiveContentEnabled = enabled
+		return settings, nil
+	})
 }
 
-// SetContactSignUpSilent 持久化“联系人注册时是否静音通知”。
+// SetContactSignUpSilent persists "whether to silently notify on contact sign-up".
 func (s *Service) SetContactSignUpSilent(ctx context.Context, userID int64, silent bool) (domain.AccountSettings, error) {
-	settings, err := s.GetAccountSettings(ctx, userID)
-	if err != nil {
-		return domain.AccountSettings{}, err
-	}
-	settings.ContactSignUpSilent = silent
-	return s.saveAccountSettings(ctx, userID, settings)
+	return s.mutateAccountSettings(ctx, userID, func(settings domain.AccountSettings) (domain.AccountSettings, error) {
+		settings.ContactSignUpSilent = silent
+		return settings, nil
+	})
+}
+
+// SaveAutoDownloadSettings persists one or more auto-download presets. low/high
+// select the non-default presets; when neither flag is set the medium preset is
+// updated (matching the TL flags semantics).
+func (s *Service) SaveAutoDownloadSettings(ctx context.Context, userID int64, low, high bool, preset domain.AutoDownloadPreset) (domain.AccountSettings, error) {
+	return s.mutateAccountSettings(ctx, userID, func(settings domain.AccountSettings) (domain.AccountSettings, error) {
+		switch {
+		case low && high:
+			settings.AutoDownload.Low = preset
+			settings.AutoDownload.High = preset
+		case low:
+			settings.AutoDownload.Low = preset
+		case high:
+			settings.AutoDownload.High = preset
+		default:
+			settings.AutoDownload.Medium = preset
+		}
+		return settings, nil
+	})
+}
+
+// SaveAutoSaveSettings persists media autosave defaults for the selected
+// scopes and/or one peer-specific exception. Selecting no scope and no peer is
+// a no-op that still returns the current settings.
+func (s *Service) SaveAutoSaveSettings(ctx context.Context, userID int64, users, chats, broadcasts bool, peer *domain.Peer, settings domain.AutoSaveSettings) (domain.AccountSettings, error) {
+	settings = settings.Normalize()
+	return s.mutateAccountSettings(ctx, userID, func(account domain.AccountSettings) (domain.AccountSettings, error) {
+		if users {
+			account.AutoSave.Users = settings
+		}
+		if chats {
+			account.AutoSave.Chats = settings
+		}
+		if broadcasts {
+			account.AutoSave.Broadcasts = settings
+		}
+		if peer != nil {
+			if peer.ID <= 0 || (peer.Type != domain.PeerTypeUser && peer.Type != domain.PeerTypeChannel) {
+				return domain.AccountSettings{}, domain.ErrAutoSavePeerInvalid
+			}
+			replaced := false
+			for i := range account.AutoSave.Exceptions {
+				if account.AutoSave.Exceptions[i].Peer == *peer {
+					account.AutoSave.Exceptions[i].Settings = settings
+					replaced = true
+					break
+				}
+			}
+			if !replaced {
+				account.AutoSave = domain.NormalizeAutoSaveSettings(account.AutoSave)
+				if len(account.AutoSave.Exceptions) >= domain.MaxAutoSaveExceptions {
+					return domain.AccountSettings{}, domain.ErrAutoSaveLimit
+				}
+				account.AutoSave.Exceptions = append(account.AutoSave.Exceptions, domain.AutoSaveException{Peer: *peer, Settings: settings})
+			}
+		}
+		account.AutoSave = domain.NormalizeAutoSaveSettings(account.AutoSave)
+		if len(account.AutoSave.Exceptions) > domain.MaxAutoSaveExceptions {
+			return domain.AccountSettings{}, domain.ErrAutoSaveLimit
+		}
+		return account, nil
+	})
+}
+
+// DeleteAutoSaveExceptions clears every peer-specific autosave exception while
+// keeping the default scope settings.
+func (s *Service) DeleteAutoSaveExceptions(ctx context.Context, userID int64) (domain.AccountSettings, error) {
+	return s.mutateAccountSettings(ctx, userID, func(account domain.AccountSettings) (domain.AccountSettings, error) {
+		account.AutoSave.Exceptions = nil
+		return account, nil
+	})
+}
+
+// SetAuthorizationTTL persists the current-session authorization TTL in days.
+func (s *Service) SetAuthorizationTTL(ctx context.Context, userID int64, days int) (domain.AccountSettings, error) {
+	return s.mutateAccountSettings(ctx, userID, func(settings domain.AccountSettings) (domain.AccountSettings, error) {
+		settings.AuthorizationTTLDays = days
+		return settings, nil
+	})
 }
 
 func (s *Service) saveAccountSettings(ctx context.Context, userID int64, settings domain.AccountSettings) (domain.AccountSettings, error) {
-	settings.AccountTTLDays = settings.NormalizedTTLDays()
-	if settings.GlobalPrivacy.NoncontactPeersPaidStars < 0 {
-		settings.GlobalPrivacy.NoncontactPeersPaidStars = 0
-	}
+	settings = domain.NormalizeAccountSettings(settings)
 	if s == nil || s.settings == nil || userID == 0 {
 		return settings, nil
 	}
 	return settings, s.settings.SaveAccountSettings(ctx, userID, settings)
 }
 
-// GetNotifySettings 返回某作用域的通知设置（未配置返回零值=继承默认）。
+// ForumTopicNotifySettings loads explicit preferences for a bounded authorized topic page.
+func (s *Service) ForumTopicNotifySettings(ctx context.Context, ownerUserID int64, peer domain.Peer, topicIDs []int) (map[int]domain.PeerNotifySettings, error) {
+	if s == nil || s.notify == nil || ownerUserID <= 0 {
+		return nil, errors.New("forum topic notification store is unavailable")
+	}
+	if peer.Type != domain.PeerTypeChannel || peer.ID <= 0 || len(topicIDs) > 200 {
+		return nil, errors.New("invalid forum topic notification scope")
+	}
+	for _, id := range topicIDs {
+		if id <= 0 || id > domain.MaxMessageBoxID {
+			return nil, errors.New("invalid forum topic identifier")
+		}
+	}
+	return s.notify.GetForumTopicNotifySettings(ctx, ownerUserID, peer, topicIDs)
+}
+
+// GetNotifySettings returns one scope's explicit notification preferences.
 func (s *Service) GetNotifySettings(ctx context.Context, ownerUserID int64, scope domain.NotifyScope) (domain.PeerNotifySettings, error) {
 	if s == nil || s.notify == nil || ownerUserID == 0 {
 		return domain.PeerNotifySettings{}, nil
@@ -1303,7 +1537,7 @@ func (s *Service) GetNotifySettings(ctx context.Context, ownerUserID int64, scop
 	return settings, nil
 }
 
-// SaveNotifySettings 持久化某作用域的通知设置。
+// SaveNotifySettings persists one scope's notification settings.
 func (s *Service) SaveNotifySettings(ctx context.Context, ownerUserID int64, scope domain.NotifyScope, settings domain.PeerNotifySettings) error {
 	if s == nil || s.notify == nil || ownerUserID == 0 {
 		return nil
@@ -1311,7 +1545,19 @@ func (s *Service) SaveNotifySettings(ctx context.Context, ownerUserID int64, sco
 	return s.notify.SaveNotifySettings(ctx, ownerUserID, scope, settings)
 }
 
-// ResetNotifySettings 清空该用户全部作用域的通知设置（恢复默认）。
+// SaveNotifySettingsAt persists one scope's notification settings and records
+// the change timestamp for statistics history replay.
+func (s *Service) SaveNotifySettingsAt(ctx context.Context, ownerUserID int64, scope domain.NotifyScope, settings domain.PeerNotifySettings, date int) error {
+	if s == nil || s.notify == nil || ownerUserID == 0 {
+		return nil
+	}
+	if dated, ok := s.notify.(store.NotifySettingsHistoryStore); ok {
+		return dated.SaveNotifySettingsAt(ctx, ownerUserID, scope, settings, date)
+	}
+	return s.notify.SaveNotifySettings(ctx, ownerUserID, scope, settings)
+}
+
+// ResetNotifySettings clears all of the user's scope notification settings (restoring defaults).
 func (s *Service) ResetNotifySettings(ctx context.Context, ownerUserID int64) error {
 	if s == nil || s.notify == nil || ownerUserID == 0 {
 		return nil
@@ -1319,7 +1565,19 @@ func (s *Service) ResetNotifySettings(ctx context.Context, ownerUserID int64) er
 	return s.notify.ResetNotifySettings(ctx, ownerUserID)
 }
 
-// PeerNotifySettings 批量取一组 peer 的整-peer 通知设置（dialog 列表投影）。
+// ResetNotifySettingsAt clears all of the user's scope notification settings
+// and records the reset timestamp for statistics history replay.
+func (s *Service) ResetNotifySettingsAt(ctx context.Context, ownerUserID int64, date int) error {
+	if s == nil || s.notify == nil || ownerUserID == 0 {
+		return nil
+	}
+	if dated, ok := s.notify.(store.NotifySettingsHistoryStore); ok {
+		return dated.ResetNotifySettingsAt(ctx, ownerUserID, date)
+	}
+	return s.notify.ResetNotifySettings(ctx, ownerUserID)
+}
+
+// PeerNotifySettings returns the whole-peer notification settings for a batch of peers (dialog list projection).
 func (s *Service) PeerNotifySettings(ctx context.Context, ownerUserID int64, peers []domain.Peer) (map[domain.Peer]domain.PeerNotifySettings, error) {
 	if s == nil || s.notify == nil || ownerUserID == 0 || len(peers) == 0 {
 		return nil, nil
@@ -1327,7 +1585,7 @@ func (s *Service) PeerNotifySettings(ctx context.Context, ownerUserID int64, pee
 	return s.notify.GetPeerNotifySettings(ctx, ownerUserID, peers)
 }
 
-// AllPeerNotifySettings 一次取该用户全部整-peer 通知设置（per-user notify 缓存的加载源）。
+// AllPeerNotifySettings returns all of the user's whole-peer notification settings in one call (the load source for the per-user notify cache).
 func (s *Service) AllPeerNotifySettings(ctx context.Context, ownerUserID int64) (map[domain.Peer]domain.PeerNotifySettings, error) {
 	if s == nil || s.notify == nil || ownerUserID == 0 {
 		return nil, nil
@@ -1335,7 +1593,7 @@ func (s *Service) AllPeerNotifySettings(ctx context.Context, ownerUserID int64) 
 	return s.notify.AllPeerNotifySettings(ctx, ownerUserID)
 }
 
-// ListNotifyExceptions 列出该用户全部 per-peer 非默认通知设置（getNotifyExceptions）。
+// ListNotifyExceptions lists all of the user's per-peer non-default notification settings (getNotifyExceptions).
 func (s *Service) ListNotifyExceptions(ctx context.Context, ownerUserID int64) ([]domain.NotifyException, error) {
 	if s == nil || s.notify == nil || ownerUserID == 0 {
 		return nil, nil
@@ -1343,7 +1601,7 @@ func (s *Service) ListNotifyExceptions(ctx context.Context, ownerUserID int64) (
 	return s.notify.ListNotifyExceptions(ctx, ownerUserID)
 }
 
-// SaveStickerCollectionItem 收藏/最近/GIF 集合的加入或移除（最新置顶、按类别上界截断）。
+// SaveStickerCollectionItem adds or removes an item in the faved/recent/GIF collection (newest on top, truncated by the per-kind upper bound).
 func (s *Service) SaveStickerCollectionItem(ctx context.Context, userID int64, kind domain.StickerCollectionKind, documentID int64, unsave bool, now int) error {
 	if s == nil || s.stickers == nil || userID == 0 {
 		return nil
@@ -1351,7 +1609,7 @@ func (s *Service) SaveStickerCollectionItem(ctx context.Context, userID int64, k
 	return s.stickers.SaveStickerCollectionItem(ctx, userID, kind, documentID, unsave, now, domain.MaxStickerCollectionItems(kind))
 }
 
-// ListStickerCollection 取某类个人贴纸集合（最新在前）。
+// ListStickerCollection returns one kind of personal sticker collection (newest first).
 func (s *Service) ListStickerCollection(ctx context.Context, userID int64, kind domain.StickerCollectionKind, limit int) ([]domain.StickerCollectionItem, error) {
 	if s == nil || s.stickers == nil || userID == 0 {
 		return nil, nil
@@ -1359,7 +1617,7 @@ func (s *Service) ListStickerCollection(ctx context.Context, userID int64, kind 
 	return s.stickers.ListStickerCollection(ctx, userID, kind, limit)
 }
 
-// ClearStickerCollection 清空某类个人贴纸集合。
+// ClearStickerCollection clears one kind of personal sticker collection.
 func (s *Service) ClearStickerCollection(ctx context.Context, userID int64, kind domain.StickerCollectionKind) error {
 	if s == nil || s.stickers == nil || userID == 0 {
 		return nil
@@ -1367,7 +1625,7 @@ func (s *Service) ClearStickerCollection(ctx context.Context, userID int64, kind
 	return s.stickers.ClearStickerCollection(ctx, userID, kind)
 }
 
-// InstallUserStickerSet 安装或重新激活一个贴纸集，安装态是 per-user 事实。
+// InstallUserStickerSet installs or reactivates a sticker set; the installed state is a per-user fact.
 func (s *Service) InstallUserStickerSet(ctx context.Context, userID int64, setID int64, kind domain.StickerSetKind, archived bool, installedDate int) error {
 	if s == nil || s.stickerSets == nil || userID == 0 || setID == 0 {
 		return nil

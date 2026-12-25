@@ -2,9 +2,11 @@ package rpc
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"log"
 	"strings"
 	"time"
 
@@ -452,15 +454,26 @@ func (r *Router) onPaymentsCheckCanSendGift(ctx context.Context, req *tg.Payment
 }
 
 func (r *Router) onPaymentsGetUniqueStarGiftValueInfo(ctx context.Context, req *tg.PaymentsGetUniqueStarGiftValueInfoRequest) (*tg.PaymentsUniqueStarGiftValueInfo, error) {
-	if req == nil || strings.TrimSpace(req.Slug) == "" || r.deps.Gifts == nil {
-		return nil, starGiftInvalidErr()
+	if req == nil || r.deps.Gifts == nil {
+		return nil, starGiftSlugInvalidErr()
 	}
-	unique, found, err := r.deps.Gifts.UniqueBySlug(ctx, req.Slug)
+	slug := strings.ToLower(strings.TrimSpace(req.Slug))
+	if slug == "" || len(slug) > domain.MaxStarGiftSlugBytes {
+		return nil, starGiftSlugInvalidErr()
+	}
+	userID, _, err := r.currentUserID(ctx)
+	if err != nil {
+		return nil, internalErr()
+	}
+	if r.userIsBot(ctx, userID) {
+		return nil, botMethodInvalidErr()
+	}
+	unique, found, err := r.deps.Gifts.UniqueBySlug(ctx, slug)
 	if err != nil {
 		return nil, internalErr()
 	}
 	if !found {
-		return nil, starGiftInvalidErr()
+		return nil, starGiftSlugInvalidErr()
 	}
 	info, err := r.deps.Gifts.ValueInfo(ctx, unique.ID)
 	if err != nil {
@@ -482,43 +495,65 @@ func (r *Router) onPaymentsGetUniqueStarGiftValueInfo(ctx context.Context, req *
 	if info.AveragePrice > 0 {
 		out.SetAveragePrice(info.AveragePrice)
 	}
-	out.SetListedCount(info.ListedCount)
+	if info.ListedCount > 0 {
+		out.SetListedCount(info.ListedCount)
+	}
+	// last_sale_on_fragment and fragment_listed_* may only be set when this service actually
+	// recorded a Fragment-side sale/listing; the self-hosted ledger has no such source, so the
+	// default is "unknown".
 	return out, nil
 }
 
-func (r *Router) onPaymentsGetResaleStarGifts(ctx context.Context, req *tg.PaymentsGetResaleStarGiftsRequest) (*tg.PaymentsResaleStarGifts, error) {
-	if req == nil || r.deps.Gifts == nil {
-		return nil, starGiftInvalidErr()
+// starGiftResaleEmptyPage is the empty payments.ResaleStarGifts page. A request
+// constrained to a resale source this deployment does not serve (TON/Fragment)
+// answers with it rather than leaking the Stars listings the client did not ask
+// for.
+func starGiftResaleEmptyPage() *tg.PaymentsResaleStarGifts {
+	return &tg.PaymentsResaleStarGifts{
+		Count: 0,
+		Gifts: []tg.StarGiftClass{},
+		Users: []tg.UserClass{},
+		Chats: []tg.ChatClass{},
 	}
-	filter := domain.StarGiftResaleFilter{GiftID: req.GiftID, SortByPrice: req.SortByPrice, SortByNum: req.SortByNum,
-		ForCraft: req.ForCraft, StarsOnly: req.StarsOnly, Offset: req.Offset, Limit: req.Limit}
-	if filter.Limit <= 0 {
-		filter.Limit = domain.MaxSavedStarGiftsLimit
-	}
-	if attributes, ok := req.GetAttributes(); ok {
-		for _, attribute := range attributes {
-			switch value := attribute.(type) {
-			case *tg.StarGiftAttributeIDModel:
-				if value != nil && value.DocumentID > 0 {
-					filter.ModelIDs = append(filter.ModelIDs, value.DocumentID)
-				}
-			case *tg.StarGiftAttributeIDPattern:
-				if value != nil && value.DocumentID > 0 {
-					filter.PatternIDs = append(filter.PatternIDs, value.DocumentID)
-				}
-			case *tg.StarGiftAttributeIDBackdrop:
-				if value != nil && value.BackdropID > 0 {
-					filter.BackdropIDs = append(filter.BackdropIDs, int64(value.BackdropID))
-				}
-			default:
-				return nil, starGiftInvalidErr()
+}
+
+// applyResaleAttributes maps the explicit StarGiftAttributeId vector onto the
+// filter. A malformed attribute is a client error.
+func applyResaleAttributes(attributes []tg.StarGiftAttributeIDClass, filter *domain.StarGiftResaleFilter) error {
+	for _, attribute := range attributes {
+		switch value := attribute.(type) {
+		case *tg.StarGiftAttributeIDModel:
+			if value != nil && value.DocumentID > 0 {
+				filter.ModelIDs = append(filter.ModelIDs, value.DocumentID)
 			}
+		case *tg.StarGiftAttributeIDPattern:
+			if value != nil && value.DocumentID > 0 {
+				filter.PatternIDs = append(filter.PatternIDs, value.DocumentID)
+			}
+		case *tg.StarGiftAttributeIDBackdrop:
+			if value != nil && value.BackdropID > 0 {
+				filter.BackdropIDs = append(filter.BackdropIDs, int64(value.BackdropID))
+			}
+		default:
+			return starGiftInvalidErr()
 		}
 	}
-	page, err := r.deps.Gifts.ListResale(ctx, filter)
-	if err != nil {
-		return nil, starGiftLifecycleErr(err)
-	}
+	return nil
+}
+
+// resaleStarGiftsOptions carries the getResaleStarGifts attribute-cache
+// handshake. PreviewGiftID selects the collectible pool whose attribute list is
+// published when the caller's cached AttributesHash is stale; a zero id or
+// AttributesHashSet=false skips it.
+type resaleStarGiftsOptions struct {
+	PreviewGiftID     int64
+	AttributesHash    int64
+	AttributesHashSet bool
+}
+
+// resaleStarGiftsResult projects a marketplace page into payments.ResaleStarGifts
+// shared by payments.getResaleStarGifts and payments.getResaleStarGiftsMerged.
+func (r *Router) resaleStarGiftsResult(ctx context.Context, page domain.StarGiftResalePage, opts resaleStarGiftsOptions) (*tg.PaymentsResaleStarGifts, error) {
 	out := &tg.PaymentsResaleStarGifts{Count: page.Count, Gifts: make([]tg.StarGiftClass, 0, len(page.Gifts)),
 		Users: []tg.UserClass{}, Chats: []tg.ChatClass{}}
 	userIDs, channelIDs := make([]int64, 0), make([]int64, 0)
@@ -536,15 +571,19 @@ func (r *Router) onPaymentsGetResaleStarGifts(ctx context.Context, req *tg.Payme
 	viewerID, _, _ := r.currentUserID(ctx)
 	out.Users = r.tgUsersForViewer(viewerID, r.domainUsersForIDs(ctx, viewerID, uniqueInt64(userIDs)))
 	out.Chats = r.tgChatsForChannelIDs(ctx, viewerID, uniqueInt64(channelIDs))
-	if attributesHash, requested := req.GetAttributesHash(); requested {
-		preview, found, previewErr := r.deps.Gifts.CollectiblePreview(ctx, req.GiftID)
+	if opts.AttributesHashSet {
+		preview, found, previewErr := r.deps.Gifts.CollectiblePreview(ctx, opts.PreviewGiftID)
 		if previewErr != nil {
 			return nil, internalErr()
 		}
 		if found {
 			hash := int64(preview.Revision)
-			out.SetAttributesHash(hash)
-			if attributesHash != hash {
+			// attributes and attributes_hash share flag bit 1. The profile encoder
+			// requires both fields once that bit is set, so a lone SetAttributesHash
+			// produces "explicit flag has nil interface field attributes". When the
+			// caller's hash already matches, omit the flag entirely (the client keeps
+			// its cached attribute list); otherwise publish the list and hash together.
+			if opts.AttributesHash != hash {
 				attributes := make([]tg.StarGiftAttributeClass, 0, len(preview.Models)+len(preview.Patterns)+len(preview.Backdrops))
 				for _, attribute := range preview.Models {
 					attributes = append(attributes, tgStarGiftAttribute(attribute))
@@ -560,6 +599,103 @@ func (r *Router) onPaymentsGetResaleStarGifts(ctx context.Context, req *tg.Payme
 		}
 	}
 	return out, nil
+}
+
+func (r *Router) onPaymentsGetResaleStarGifts(ctx context.Context, req *tg.PaymentsGetResaleStarGiftsRequest) (*tg.PaymentsResaleStarGifts, error) {
+	if req == nil || r.deps.Gifts == nil || req.GiftID <= 0 {
+		return nil, starGiftInvalidErr()
+	}
+	// Layer 234 adds ton_only/fragment_only. The self-hosted ledger lists only
+	// Stars-priced resale, so it has no TON or Fragment sale source: a request
+	// constrained to those matches nothing and answers with an empty page rather
+	// than leaking Stars listings the client did not ask for.
+	if req.TonOnly || req.FragmentOnly {
+		return starGiftResaleEmptyPage(), nil
+	}
+	filter := domain.StarGiftResaleFilter{GiftID: req.GiftID, SortByPrice: req.SortByPrice, SortByNum: req.SortByNum,
+		ForCraft: req.ForCraft, StarsOnly: req.StarsOnly, Offset: req.Offset, Limit: req.Limit}
+	if filter.Limit <= 0 {
+		filter.Limit = domain.MaxSavedStarGiftsLimit
+	}
+	if attributes, ok := req.GetAttributes(); ok {
+		if err := applyResaleAttributes(attributes, &filter); err != nil {
+			return nil, err
+		}
+	}
+	page, err := r.deps.Gifts.ListResale(ctx, filter)
+	if err != nil {
+		return nil, starGiftLifecycleErr(err)
+	}
+	attributesHash, attributesHashSet := req.GetAttributesHash()
+	return r.resaleStarGiftsResult(ctx, page, resaleStarGiftsOptions{
+		PreviewGiftID:     req.GiftID,
+		AttributesHash:    attributesHash,
+		AttributesHashSet: attributesHashSet,
+	})
+}
+
+// onPaymentsGetResaleStarGiftsMerged (Layer 235) is the merged marketplace read:
+// it lists across every gift unless gift_ids narrows it, supports a title/slug
+// query and a reversed order, and keeps the getResaleStarGifts result shape.
+//
+// attributes is the server-side attribute selector. attributes_hash is the
+// client's cached-filter handshake: when gift_ids names exactly one collectible
+// pool the merged read publishes that pool's attribute hash (and list, when the
+// caller's hash is stale), exactly like payments.getResaleStarGifts. With zero
+// or several gift ids there is no single pool the hash could describe, so it is
+// ignored.
+func (r *Router) onPaymentsGetResaleStarGiftsMerged(ctx context.Context, req *tg.PaymentsGetResaleStarGiftsMergedRequest) (*tg.PaymentsResaleStarGifts, error) {
+	if req == nil || r.deps.Gifts == nil {
+		return nil, starGiftInvalidErr()
+	}
+	// The self-hosted ledger lists only Stars-priced resale, so a request
+	// constrained to TON matches nothing and answers an empty page, matching the
+	// legacy method's ton_only decision.
+	if req.TonOnly {
+		return starGiftResaleEmptyPage(), nil
+	}
+	if len(req.GiftIDs) > domain.MaxStarGiftResaleGiftIDs {
+		return nil, starGiftInvalidErr()
+	}
+	filter := domain.StarGiftResaleFilter{
+		GiftIDs: req.GiftIDs, SortByPrice: req.SortByPrice, SortByNum: req.SortByNum,
+		SortDesc: req.SortDesc, StarsOnly: req.StarsOnly, Offset: req.Offset, Limit: req.Limit,
+	}
+	if query, ok := req.GetQuery(); ok {
+		filter.Query = strings.TrimSpace(query)
+		if len([]rune(filter.Query)) > domain.MaxStarGiftResaleQueryRunes {
+			return nil, starGiftInvalidErr()
+		}
+	}
+	// getSavedStarGifts style clamp: a missing or oversized limit is capped, not
+	// rejected, so a legacy client still gets a page.
+	if filter.Limit <= 0 || filter.Limit > domain.MaxSavedStarGiftsLimit {
+		filter.Limit = domain.MaxSavedStarGiftsLimit
+	}
+	if attributes, ok := req.GetAttributes(); ok {
+		if len(attributes) > domain.MaxStarGiftResaleAttributes {
+			return nil, starGiftInvalidErr()
+		}
+		if err := applyResaleAttributes(attributes, &filter); err != nil {
+			return nil, err
+		}
+	}
+	page, err := r.deps.Gifts.ListResale(ctx, filter)
+	if err != nil {
+		return nil, starGiftLifecycleErr(err)
+	}
+	// The attribute-cache handshake needs a single collectible pool to describe;
+	// reuse the legacy getResaleStarGifts behavior when gift_ids names exactly one.
+	opts := resaleStarGiftsOptions{}
+	if len(req.GiftIDs) == 1 {
+		attributesHash, attributesHashSet := req.GetAttributesHash()
+		opts = resaleStarGiftsOptions{
+			PreviewGiftID:     req.GiftIDs[0],
+			AttributesHash:    attributesHash,
+			AttributesHashSet: attributesHashSet,
+		}
+	}
+	return r.resaleStarGiftsResult(ctx, page, opts)
 }
 
 func (r *Router) onPaymentsUpdateStarGiftPrice(ctx context.Context, req *tg.PaymentsUpdateStarGiftPriceRequest) (tg.UpdatesClass, error) {
@@ -643,27 +779,79 @@ func (r *Router) onPaymentsTransferStarGift(ctx context.Context, req *tg.Payment
 	return r.starGiftTransferUpdates(ctx, userID, result, false), nil
 }
 
+// onPaymentsDeleteStarGift implements payments.deleteStarGift (Layer 232).
+// Only the gift owner can delete their own ordinary gift: the gift leaves the profile page and
+// also exits any collection it belongs to. Upgraded collectibles, limited/auction gifts, and gifts
+// that still carry a conversion price or prepaid upgrade Stars are all rejected (STARGIFT_INVALID),
+// because deletion is irreversible and would destroy those Stars along with it. Deletion does not
+// hard-delete the row: upgrade commands, offers, and transfer records all reference it. Channel
+// gifts are channel assets and do not go through the personal deletion path
+// (STARGIFT_OWNER_INVALID); channel-side deletion requires channel ownership/transfer-permission
+// semantics and is not implemented yet.
+func (r *Router) onPaymentsDeleteStarGift(ctx context.Context, req *tg.PaymentsDeleteStarGiftRequest) (bool, error) {
+	if req == nil {
+		return false, inputRequestInvalidErr()
+	}
+	userID, _, err := r.currentUserID(ctx)
+	if err != nil {
+		return false, internalErr()
+	}
+	if r.deps.Gifts == nil {
+		return false, notImplementedErr()
+	}
+	if r.userIsBot(ctx, userID) {
+		return false, botMethodInvalidErr()
+	}
+	ref, ok, err := r.starGiftRefFromInput(ctx, userID, req.Stargift)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, starGiftInvalidErr()
+	}
+	// Channel gifts are channel assets: the official client allows a channel owner/admin with
+	// transfer permission to delete them, which requires a separate set of channel-ownership checks.
+	// This method explicitly does not cover that and keeps rejecting them via the personal deletion
+	// path.
+	if ref.Owner.Type != domain.PeerTypeUser || ref.Owner.ID != userID {
+		return false, tgerr.New(400, "STARGIFT_OWNER_INVALID")
+	}
+	result, err := r.deps.Gifts.DeleteStarGift(ctx, domain.StarGiftDeleteRequest{
+		UserID: userID, Ref: ref, Date: int(r.clock.Now().Unix()),
+	})
+	if err != nil {
+		return false, starGiftLifecycleErr(err)
+	}
+	if !result.Deleted {
+		return false, starGiftInvalidErr()
+	}
+	// The gift leaves the profile page -> invalidate the owner's full projection.
+	r.invalidateStarGiftOwnerProjection(ref.Owner)
+	return true, nil
+}
+
 func (r *Router) onPaymentsGetStarGiftWithdrawalURL(ctx context.Context, req *tg.PaymentsGetStarGiftWithdrawalURLRequest) (*tg.PaymentsStarGiftWithdrawalURL, error) {
 	if req == nil {
 		return nil, starGiftInvalidErr()
 	}
-	// Layer 232 proves 2FA with the tmp_password this authorization got from
+	// The Layer 232 2FA proof is the tmp_password issued for this authorization via
 	// account.getTmpPassword.
 	return r.starGiftWithdrawalURL(ctx, req.Stargift, func(userID int64, authKeyID [8]byte, now time.Time) error {
 		return r.deps.Account.CheckTmpPassword(ctx, userID, authKeyID, req.TmpPassword, now)
 	})
 }
 
-// onPaymentsGetStarGiftWithdrawalURLLegacy serves exact Layer 225-231 clients:
-// their payments.getStarGiftWithdrawalUrl#d06e93a8 carries an SRP proof instead
-// of a tmp_password. td admits that constructor as its own method with the
-// proof intact, so it is checked as SRP only and never taken for a tmp_password.
+// onPaymentsGetStarGiftWithdrawalURLLegacy serves exact Layer 225-231 clients: their
+// payments.getStarGiftWithdrawalUrl#d06e93a8 carries an SRP proof instead of tmp_password. td
+// promotes that constructor to a separate legacy method, so the proof arrives here verbatim and is
+// validated only as SRP, never mistaken for tmp_password or dropped.
 func (r *Router) onPaymentsGetStarGiftWithdrawalURLLegacy(ctx context.Context, req *tg.PaymentsGetStarGiftWithdrawalURLLegacyRequest) (*tg.PaymentsStarGiftWithdrawalURL, error) {
 	if req == nil {
 		return nil, starGiftInvalidErr()
 	}
 	return r.starGiftWithdrawalURL(ctx, req.Stargift, func(userID int64, _ [8]byte, _ time.Time) error {
-		// inputCheckPasswordEmpty is not a proof, even on an account with 2FA.
+		// Consistent with payments.getStarsRevenueWithdrawalUrl, only SRP is accepted: when the
+		// account has 2FA set, inputCheckPasswordEmpty is not a proof.
 		if _, ok := req.Password.(*tg.InputCheckPasswordSRP); !ok {
 			return domain.ErrPasswordHashInvalid
 		}
@@ -671,14 +859,15 @@ func (r *Router) onPaymentsGetStarGiftWithdrawalURLLegacy(ctx context.Context, r
 	})
 }
 
-// starGiftWithdrawalURL is the export gate both 2FA proofs share: checkProof
-// verifies only its own method's proof, everything else is identical.
+// starGiftWithdrawalURL is the shared export gate for the two 2FA proofs; checkProof only
+// validates each method's own proof, while the rest of the order and decisions are identical for
+// both.
 func (r *Router) starGiftWithdrawalURL(
 	ctx context.Context,
 	input tg.InputSavedStarGiftClass,
 	checkProof func(userID int64, authKeyID [8]byte, now time.Time) error,
 ) (*tg.PaymentsStarGiftWithdrawalURL, error) {
-	if r.deps.Gifts == nil || r.deps.Account == nil {
+	if r.deps.Gifts == nil || r.deps.Account == nil || r.deps.Auth == nil {
 		return nil, starGiftInvalidErr()
 	}
 	userID, _, err := r.currentUserID(ctx)
@@ -688,12 +877,16 @@ func (r *Router) starGiftWithdrawalURL(
 	if r.userIsBot(ctx, userID) {
 		return nil, botMethodInvalidErr()
 	}
-	// An account without 2FA has no proof to check: an empty tmp_password and
-	// inputCheckPasswordEmpty both mean "no proof", so 2FA is required first.
+	// 2FA comes before ownership and gift-state checks: a caller who has not passed the password
+	// should not even learn "whether this slug is withdrawable"; withdrawal is a financial
+	// operation, so the order is the information-leak surface.
 	passwordState, err := r.deps.Account.RevenueWithdrawalPasswordState(ctx, userID)
 	if err != nil {
 		return nil, internalErr()
 	}
+	// An account without 2FA has no proof to validate: an empty tmp_password and
+	// inputCheckPasswordEmpty both fail to represent passing; consistent with
+	// payments.getStarsRevenueWithdrawalUrl, require the account to have 2FA set first.
 	if !passwordState.HasPassword {
 		return nil, tgerr.New(400, "PASSWORD_MISSING")
 	}
@@ -705,9 +898,34 @@ func (r *Router) starGiftWithdrawalURL(
 	if err := checkProof(userID, authKeyID, now); err != nil {
 		return nil, passwordErr(err)
 	}
+	if wait := revenueWithdrawalFreshWait(passwordState.PasswordChangedAt, now); wait < 0 {
+		return nil, internalErr()
+	} else if wait > 0 {
+		return nil, tgerr.New(400, fmt.Sprintf("PASSWORD_TOO_FRESH_%d", wait))
+	}
+	authorization, found, err := r.deps.Auth.Authorization(ctx, authKeyID)
+	if err != nil {
+		return nil, internalErr()
+	}
+	if !found || authorization.AuthKeyID != authKeyID || authorization.UserID != userID || authorization.PasswordPending {
+		return nil, authKeyUnregisteredErr()
+	}
+	if wait := revenueWithdrawalFreshWait(authorization.CreatedAt, now); wait < 0 {
+		return nil, internalErr()
+	} else if wait > 0 {
+		return nil, tgerr.New(400, fmt.Sprintf("SESSION_TOO_FRESH_%d", wait))
+	}
 	ref, ok, err := r.starGiftRefFromInput(ctx, userID, input)
-	if err != nil || !ok || ref.Owner != (domain.Peer{Type: domain.PeerTypeUser, ID: userID}) {
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
 		return nil, starGiftInvalidErr()
+	}
+	// The Host / on-chain custodian of a collectible is not the owner and never gets ownership-only
+	// operations.
+	if ref.Owner != (domain.Peer{Type: domain.PeerTypeUser, ID: userID}) {
+		return nil, tgerr.New(400, "STARGIFT_OWNER_INVALID")
 	}
 	withdrawal, err := r.deps.Gifts.Withdraw(ctx, domain.StarGiftWithdrawalRequest{UserID: userID, Ref: ref, Date: int(now.Unix())})
 	if err != nil {
@@ -825,6 +1043,7 @@ func (r *Router) onPaymentsCraftStarGift(ctx context.Context, req *tg.PaymentsCr
 		CommandKey: "rpc:" + strings.Join(commandParts, ","), Date: int(r.clock.Now().Unix()),
 		OriginAuthKeyID: rawAuthKeyIDForOrigin(ctx), OriginSessionID: sessionIDOrZero(ctx)})
 	if err != nil {
+		log.Printf("craft star gift failed user_id=%d command_key=rpc:%s: %v", userID, strings.Join(commandParts, ","), err)
 		return nil, starGiftLifecycleErr(err)
 	}
 	r.invalidateRPCProjectionForUser(userID)
@@ -890,6 +1109,28 @@ func (r *Router) onPaymentsGetStarGiftAuctionState(ctx context.Context, req *tg.
 		UserState: tgStarGiftAuctionUserState(state.UserState), Timeout: 30, Users: r.auctionUsers(ctx, userID, state), Chats: []tg.ChatClass{}}, nil
 }
 
+// starGiftActiveAuctionsHash is the change-sensitive list version clients echo
+// back as hash: gift identity plus the mutable auction progress fields, so any
+// new round, bid level change or finished flag flips the hash.
+func starGiftActiveAuctionsHash(states []domain.StarGiftAuction) int64 {
+	h := fnv.New64a()
+	var buf [8]byte
+	put := func(v int64) {
+		binary.LittleEndian.PutUint64(buf[:], uint64(v))
+		h.Write(buf[:])
+	}
+	for _, st := range states {
+		put(st.Gift.ID)
+		put(int64(st.Version))
+		put(int64(st.CurrentRound))
+		put(int64(st.GiftsLeft))
+		put(int64(st.EndDate))
+		put(st.AveragePrice)
+		put(int64(st.ListedCount))
+	}
+	return int64(h.Sum64())
+}
+
 func (r *Router) onPaymentsGetStarGiftActiveAuctions(ctx context.Context, req *tg.PaymentsGetStarGiftActiveAuctionsRequest) (tg.PaymentsStarGiftActiveAuctionsClass, error) {
 	if req == nil {
 		return nil, starGiftInvalidErr()
@@ -904,6 +1145,9 @@ func (r *Router) onPaymentsGetStarGiftActiveAuctions(ctx context.Context, req *t
 	states, err := r.deps.Gifts.ActiveAuctions(ctx, userID, int(r.clock.Now().Unix()))
 	if err != nil {
 		return nil, starGiftLifecycleErr(err)
+	}
+	if req.Hash != 0 && req.Hash == starGiftActiveAuctionsHash(states) {
+		return &tg.PaymentsStarGiftActiveAuctionsNotModified{}, nil
 	}
 	out := &tg.PaymentsStarGiftActiveAuctions{Auctions: make([]tg.StarGiftActiveAuctionState, 0, len(states)), Users: []tg.UserClass{}, Chats: []tg.ChatClass{}}
 	userIDs := make([]int64, 0)
@@ -997,8 +1241,9 @@ func tgStarGiftAuctionUserState(state domain.StarGiftAuctionUserState) tg.StarGi
 	if state.Returned {
 		out.SetReturned(true)
 	}
-	// bid_amount/bid_date/min_bid_amount/bid_peer 共用 flags.0：整组要么全给要么全省，
-	// 只置位而留下 nil 的 bid_peer 会让整条 user state 无法编码。
+	// bid_amount/bid_date/min_bid_amount/bid_peer share flags.0: the whole group is either all
+	// present or all absent; setting the flag but leaving bid_peer nil would make the entire user
+	// state unencodable.
 	if bidPeer := tgPeer(state.BidPeer); state.BidAmount > 0 && bidPeer != nil {
 		out.SetBidAmount(state.BidAmount)
 		out.SetBidDate(state.BidDate)
@@ -1125,13 +1370,15 @@ func starGiftLifecycleErr(err error) error {
 		return userIDInvalidErr()
 	case errors.Is(err, domain.ErrStarGiftOwnerInvalid):
 		return tgerr.New(400, "STARGIFT_OWNER_INVALID")
-	case errors.Is(err, domain.ErrStarGiftWithdrawalUnavailable):
+	case errors.Is(err, domain.ErrStarGiftWithdrawalUnavailable),
+		errors.Is(err, domain.ErrStarGiftExportCooldown):
 		return tgerr.New(400, "STARGIFT_WITHDRAWAL_UNAVAILABLE")
 	case errors.Is(err, domain.ErrStarGiftCraftUnavailable):
 		return tgerr.New(400, "STARGIFT_CRAFT_UNAVAILABLE")
 	case errors.Is(err, domain.ErrStarGiftNotFound), errors.Is(err, domain.ErrStarGiftResaleUnavailable),
 		errors.Is(err, domain.ErrStarGiftTransferUnavailable), errors.Is(err, domain.ErrStarGiftOfferInvalid),
 		errors.Is(err, domain.ErrStarGiftAuctionUnavailable),
+		errors.Is(err, domain.ErrStarGiftDeleteUnavailable),
 		errors.Is(err, domain.ErrStarGiftUnavailable), errors.Is(err, domain.ErrStarGiftInvalid),
 		errors.Is(err, domain.ErrStarGiftCollectibleUnavailable):
 		return starGiftInvalidErr()

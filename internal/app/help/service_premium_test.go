@@ -8,39 +8,56 @@ import (
 	"telesrv/internal/domain"
 )
 
-// TestAppConfigPremiumKeys 断言 premium / Stars 相关 key 完整下发且 hash 已递增：
-// premium_purchase_blocked 必须显式为 false——客户端把 star gift「Send a Gift」入口与
-// premiumCanBuy()=!premium_purchase_blocked 耦合，置 true 会同时隐藏送礼入口；
-// reactions_user_max_premium 必须与服务端 enforcement 档位一致。
+// TestAppConfigPremiumKeys asserts that premium / Stars related keys are fully delivered
+// with an incremented hash: premium_purchase_blocked must be explicitly false — the client
+// couples the star gift "Send a Gift" entry with premiumCanBuy()=!premium_purchase_blocked,
+// so setting true also hides the gifting entry; reactions_user_max_premium must match the
+// server-side enforcement tier.
 func TestAppConfigPremiumKeys(t *testing.T) {
 	cfg, notModified, err := (*Service)(nil).GetAppConfig(context.Background(), 0, 0)
 	if err != nil || notModified {
 		t.Fatalf("GetAppConfig = notModified %v err %v", notModified, err)
 	}
-	if cfg.Hash != defaultAppConfigHash || cfg.Hash < 10 {
-		t.Fatalf("hash = %d, want defaultAppConfigHash(≥10)", cfg.Hash)
+	// The nil-service fallback fails closed: news_feed is disabled, so the hash is
+	// the disabled-mode hash rather than the bare content hash.
+	if cfg.Hash == defaultAppConfigHash || cfg.Hash < 10 {
+		t.Fatalf("hash = %d, want the fail-closed (disabled-news) default hash", cfg.Hash)
 	}
-	oldCfg, oldNotModified, err := (*Service)(nil).GetAppConfig(context.Background(), 0, defaultAppConfigHash-1)
-	if err != nil || oldNotModified || oldCfg.Hash != defaultAppConfigHash {
+	oldCfg, oldNotModified, err := (*Service)(nil).GetAppConfig(context.Background(), 0, cfg.Hash-1)
+	if err != nil || oldNotModified || oldCfg.Hash != cfg.Hash {
 		t.Fatalf("GetAppConfig(old hash) = hash %d notModified %v err %v, want refreshed config", oldCfg.Hash, oldNotModified, err)
 	}
 	var decoded map[string]any
 	if err := json.Unmarshal(cfg.JSON, &decoded); err != nil {
 		t.Fatalf("app config json invalid: %v", err)
 	}
+	if decoded["news_feed"] != "disabled" {
+		t.Fatalf("nil-service news_feed = %v, want disabled (fail closed)", decoded["news_feed"])
+	}
+	if got := decoded["ephemeral_welcome_messages_max"]; got != float64(domain.MaxWelcomeMessagesPerPeer) {
+		t.Fatalf("ephemeral_welcome_messages_max = %v, want %d", got, domain.MaxWelcomeMessagesPerPeer)
+	}
 	if period, ok := decoded["no_forwards_request_expire_period"].(float64); !ok || int(period) != domain.PrivateNoForwardsRequestExpirePeriod {
 		t.Fatalf("no_forwards_request_expire_period = %v, want %d", decoded["no_forwards_request_expire_period"], domain.PrivateNoForwardsRequestExpirePeriod)
 	}
 	if blocked, ok := decoded["premium_purchase_blocked"].(bool); !ok || blocked {
-		t.Fatalf("premium_purchase_blocked = %v, want false (star gift 送礼入口耦合此 flag)", decoded["premium_purchase_blocked"])
+		t.Fatalf("premium_purchase_blocked = %v, want false (star gift gifting entry is coupled to this flag)", decoded["premium_purchase_blocked"])
 	}
-	// DrKLO 缺省 starsLocked=true；缺 key 时余额不足送礼会误弹「所在国家无法购买星星」。
+	if username, ok := decoded["premium_bot_username"].(string); !ok || username != "premiumbot" {
+		t.Fatalf("premium_bot_username = %v, want premiumbot", decoded["premium_bot_username"])
+	}
+	for _, key := range []string{"premium_gift_attach_menu_icon", "premium_gift_text_field_icon"} {
+		if enabled, ok := decoded[key].(bool); !ok || !enabled {
+			t.Fatalf("%s = %v, want true", key, decoded[key])
+		}
+	}
+	// DrKLO defaults starsLocked=true; when the key is missing and the balance is insufficient for gifting it wrongly pops "cannot purchase stars in your country".
 	if blocked, ok := decoded["stars_purchase_blocked"].(bool); !ok || blocked {
-		t.Fatalf("stars_purchase_blocked = %v, want false (DrKLO starsPurchaseAvailable 据此解锁充值入口)", decoded["stars_purchase_blocked"])
+		t.Fatalf("stars_purchase_blocked = %v, want false (DrKLO starsPurchaseAvailable unlocks the top-up entry based on this)", decoded["stars_purchase_blocked"])
 	}
-	// DrKLO 缺省 stargiftsBlocked=true 会隐藏 star gift 送礼网格，必须显式下发 false。
+	// DrKLO defaults stargiftsBlocked=true, which hides the star gift grid; false must be sent explicitly.
 	if blocked, ok := decoded["stargifts_blocked"].(bool); !ok || blocked {
-		t.Fatalf("stargifts_blocked = %v, want false (DrKLO GiftSheet 据此隐藏礼物网格)", decoded["stargifts_blocked"])
+		t.Fatalf("stargifts_blocked = %v, want false (DrKLO GiftSheet hides the gift grid based on this)", decoded["stargifts_blocked"])
 	}
 	if available, ok := decoded["giveaway_gifts_purchase_available"].(bool); !ok || !available {
 		t.Fatalf("giveaway_gifts_purchase_available = %v, want true", decoded["giveaway_gifts_purchase_available"])
@@ -50,7 +67,7 @@ func TestAppConfigPremiumKeys(t *testing.T) {
 		t.Fatalf("premium_playmarket_direct_currency_list = %#v, want non-empty list containing USD", decoded["premium_playmarket_direct_currency_list"])
 	}
 	if posting, ok := decoded["rich_message_posting"].(string); !ok || posting != "enabled" {
-		t.Fatalf("rich_message_posting = %v, want enabled (TDesktop 富文本编辑入口默认打开)", decoded["rich_message_posting"])
+		t.Fatalf("rich_message_posting = %v, want enabled (TDesktop rich-text editing entry is on by default)", decoded["rich_message_posting"])
 	}
 	fragmentPrefixes, ok := decoded["fragment_prefixes"].([]any)
 	if !ok || len(fragmentPrefixes) != 1 || fragmentPrefixes[0] != "888" {
@@ -65,6 +82,8 @@ func TestAppConfigPremiumKeys(t *testing.T) {
 		"reactions_user_max_premium":                3,
 		"boosts_channel_level_max":                  100,
 		"stargifts_pinned_to_top_limit":             6,
+		"stars_stargift_resale_amount_min":          float64(domain.MinStarGiftResaleStars),
+		"gift_text_length_max":                      domain.MaxPremiumGiftMessageRunes,
 		"about_length_limit_default":                70,
 		"about_length_limit_premium":                140,
 		"bot_verification_description_length_limit": 70,
@@ -85,8 +104,8 @@ func TestAppConfigPremiumKeys(t *testing.T) {
 		"chatlist_invites_limit_premium":            20,
 		"chatlists_joined_limit_default":            2,
 		"chatlists_joined_limit_premium":            20,
-		"upload_max_fileparts_default":              4000,
-		"upload_max_fileparts_premium":              8000,
+		"upload_max_fileparts_default":              domain.UploadMaxFilePartsDefault,
+		"upload_max_fileparts_premium":              domain.UploadMaxFilePartsPremium,
 		"aicompose_tone_examples_num":               3,
 		"aicompose_tone_title_length_max":           12,
 		"aicompose_tone_prompt_length_max":          1024,
@@ -102,10 +121,10 @@ func TestAppConfigPremiumKeys(t *testing.T) {
 			t.Errorf("appConfig[%q] = %v, want %v", key, decoded[key], want)
 		}
 	}
-	// 未实现功能族的 key 不得下发（诱导客户端进入未实现路径）。
-	for _, forbidden := range []string{"stories_sent_weekly_limit_default", "premium_bot_username", "premium_invoice_slug"} {
+	// Keys of unimplemented feature families must not be sent (they would lure clients into unimplemented paths).
+	for _, forbidden := range []string{"stories_sent_weekly_limit_default", "premium_invoice_slug"} {
 		if _, ok := decoded[forbidden]; ok {
-			t.Errorf("appConfig 不应包含 %q", forbidden)
+			t.Errorf("appConfig must not contain %q", forbidden)
 		}
 	}
 }

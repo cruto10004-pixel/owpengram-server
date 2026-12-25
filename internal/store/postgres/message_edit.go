@@ -43,7 +43,7 @@ func (s *MessageStore) EditMessage(ctx context.Context, req domain.EditMessageRe
 		_ = tx.Rollback(ctx)
 	}()
 
-	// advisory lock 串行化与会话对端的并发写，须在行锁前获取，消除 AB-BA 死锁。
+	// The advisory lock serializes concurrent writes with the conversation peer and must be acquired before row locks, eliminating the AB-BA deadlock.
 	if err := lockUsersForUpdate(ctx, tx, req.OwnerUserID, req.Peer.ID); err != nil {
 		return res, fmt.Errorf("lock edit message users: %w", err)
 	}
@@ -67,7 +67,7 @@ func (s *MessageStore) EditMessage(ctx context.Context, req domain.EditMessageRe
 	if err != nil {
 		return res, fmt.Errorf("decode target rich message: %w", err)
 	}
-	// 空文本只在目标消息携带媒体/rich（或本次写入媒体/rich）时合法（清空 caption）。
+	// Empty text is only legal when the target message carries media/rich (or this write adds media/rich) (clearing the caption).
 	if req.Message == "" && req.Media == nil && (target.MediaJson == "" || target.MediaJson == "{}") {
 		if req.SetRichMessage {
 			if req.RichMessage.IsZero() {
@@ -83,7 +83,13 @@ func (s *MessageStore) EditMessage(ctx context.Context, req domain.EditMessageRe
 	}
 	authorEdit := target.Outgoing && target.MessageSenderID == req.OwnerUserID && target.FromUserID == req.OwnerUserID
 	viaBotEdit := req.ViaBotEditBotID != 0 && target.ViaBotID == req.ViaBotEditBotID
-	if !authorEdit && !viaBotEdit && !req.WebPageResolve && !req.RetentionPurge && !validTodoParticipantEdit(req, target, oldEntities) {
+	if req.WidgetData != nil {
+		// A widget data patch is only ever the bot that sent the message (or the
+		// via bot); an ordinary recipient/admin must not rewrite a bot's widget.
+		if !authorEdit && !viaBotEdit {
+			return res, domain.ErrMessageAuthorRequired
+		}
+	} else if !authorEdit && !viaBotEdit && !req.WebPageResolve && !validTodoParticipantEdit(req, target, oldEntities) {
 		return res, domain.ErrMessageAuthorRequired
 	}
 	if req.RetentionPurge {
@@ -96,7 +102,7 @@ func (s *MessageStore) EditMessage(ctx context.Context, req domain.EditMessageRe
 		}
 	}
 	richChanged := req.SetRichMessage && !richMessagesEqual(targetRich, req.RichMessage)
-	if req.Media == nil && !req.SetReplyMarkup && !richChanged && target.Body == req.Message && target.HideEdited == req.HideEdited && sameMessageEntities(oldEntities, req.Entities) {
+	if req.Media == nil && req.WidgetData == nil && !req.SetReplyMarkup && !richChanged && target.Body == req.Message && target.HideEdited == req.HideEdited && sameMessageEntities(oldEntities, req.Entities) {
 		return res, domain.ErrMessageNotModified
 	}
 	replyMarkupJSON, err := encodeReplyMarkup(req.ReplyMarkup)
@@ -120,8 +126,9 @@ func (s *MessageStore) EditMessage(ctx context.Context, req domain.EditMessageRe
 		return res, domain.ErrMessageIDInvalid
 	}
 	if req.WebPageResolve {
-		// 链接预览就地替换：仅换 media（不碰 body/entities/edit_date，故不标记「已编辑」），
-		// 逐 box reserve 账号 pts + 追加 web_page 事件 + dispatch。幂等守卫见下。
+		// Link preview replaced in place: only media is swapped (body/entities/edit_date are not
+		// touched, so it is not marked "edited"); per box it reserves account pts + appends a
+		// web_page event + dispatches. See below for the idempotency guard.
 		targetMedia, err := decodeMessageMedia(target.MediaJson)
 		if err != nil {
 			return res, fmt.Errorf("decode target media for web page resolve: %w", err)
@@ -158,8 +165,9 @@ WHERE owner_user_id = $1 AND box_id = $2`, box.OwnerUserID, box.BoxID, int32(pts
 			if err != nil {
 				return res, err
 			}
-			// box 行取自 media 替换前：用解析结果与新 pts 覆盖（链接预览不改文本/实体，
-			// 故共享媒体索引无需重建）。
+			// The box row is taken from before the media replacement: override it with the resolved
+			// result and the new pts (a link preview does not change text/entities, so the shared
+			// media index does not need rebuilding).
 			msg.Media = req.Media
 			msg.Pts = pts
 			event := domain.UpdateEvent{
@@ -190,6 +198,82 @@ WHERE owner_user_id = $1 AND box_id = $2`, box.OwnerUserID, box.BoxID, int32(pts
 		committed = true
 		return res, nil
 	}
+	if req.WidgetData != nil {
+		// In-place widget data patch: only the media jsonb is rewritten
+		// (body/entities/edit_date untouched, so the message is not marked
+		// edited); per box it reserves account pts + appends a
+		// message_widget_data event + dispatches.
+		targetMedia, err := decodeMessageMedia(target.MediaJson)
+		if err != nil {
+			return res, fmt.Errorf("decode target media for widget data: %w", err)
+		}
+		if !domain.ApplyWidgetDataPatch(targetMedia, req.WidgetData) {
+			return res, domain.ErrMessageNotModified
+		}
+		mediaJSON, err := encodeMessageMedia(targetMedia)
+		if err != nil {
+			return res, fmt.Errorf("encode widget data media: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+UPDATE private_messages SET media = $3
+WHERE sender_user_id = $1 AND id = $2`, messageSenderID, target.PrivateMessageID, mediaJSON); err != nil {
+			return res, fmt.Errorf("update private message widget data: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+UPDATE message_boxes SET media = $3
+WHERE message_sender_id = $1 AND private_message_id = $2`, messageSenderID, target.PrivateMessageID, mediaJSON); err != nil {
+			return res, fmt.Errorf("update message box widget data: %w", err)
+		}
+		res.Edited = make([]domain.EditedMessageForUser, 0, len(boxes))
+		for _, box := range boxes {
+			pts, err := s.reservePts(ctx, tx, box.OwnerUserID)
+			if err != nil {
+				return res, fmt.Errorf("allocate widget data pts: %w", err)
+			}
+			if _, err := tx.Exec(ctx, `
+UPDATE message_boxes SET pts = $3
+WHERE owner_user_id = $1 AND box_id = $2`, box.OwnerUserID, box.BoxID, int32(pts)); err != nil {
+				return res, fmt.Errorf("bump message box pts for widget data: %w", err)
+			}
+			msg, err := messageFromVisibleBoxRow(box)
+			if err != nil {
+				return res, err
+			}
+			msg.Media = targetMedia
+			msg.Pts = pts
+			eventDate := req.EditDate
+			if eventDate == 0 {
+				eventDate = nowUnix()
+			}
+			event := domain.UpdateEvent{
+				UserID:   msg.OwnerUserID,
+				Type:     domain.UpdateEventMessageWidgetData,
+				Pts:      pts,
+				PtsCount: 1,
+				Date:     eventDate,
+				Message:  msg,
+				Peer:     msg.Peer,
+			}
+			if err := appendUserUpdateEvent(ctx, tx, qtx, msg.OwnerUserID, event); err != nil {
+				return res, fmt.Errorf("append widget data event: %w", err)
+			}
+			if err := enqueueDispatch(ctx, qtx, sqlcgen.EnqueueDispatchParams{
+				TargetUserID:     msg.OwnerUserID,
+				Pts:              int32(pts),
+				EventType:        string(domain.UpdateEventMessageWidgetData),
+				ExcludeAuthKeyID: authKeyIDToInt64(req.OriginAuthKeyID),
+				ExcludeSessionID: req.OriginSessionID,
+			}); err != nil {
+				return res, fmt.Errorf("enqueue widget data dispatch: %w", err)
+			}
+			res.Edited = append(res.Edited, domain.EditedMessageForUser{UserID: msg.OwnerUserID, Message: msg, Event: event})
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return res, fmt.Errorf("commit widget data tx: %w", err)
+		}
+		committed = true
+		return res, nil
+	}
 	if err := qtx.UpdatePrivateMessageEdit(ctx, sqlcgen.UpdatePrivateMessageEditParams{
 		SenderUserID:     messageSenderID,
 		PrivateMessageID: target.PrivateMessageID,
@@ -205,8 +289,8 @@ WHERE owner_user_id = $1 AND box_id = $2`, box.OwnerUserID, box.BoxID, int32(pts
 		return res, fmt.Errorf("update private message edit: %w", err)
 	}
 	if req.Media != nil {
-		// 媒体快照整体替换（live location 续报/停止）；先于 box 行编辑执行，
-		// 让 UpdateMessageBoxEdit RETURNING 直接带回新媒体。
+		// Media snapshot replaced wholesale (live location continuation/stop); executed before the
+		// box row edit, so UpdateMessageBoxEdit RETURNING brings back the new media directly.
 		mediaJSON, err := encodeMessageMedia(req.Media)
 		if err != nil {
 			return res, fmt.Errorf("encode edit message media: %w", err)
@@ -248,7 +332,8 @@ WHERE message_sender_id = $1 AND private_message_id = $2`, messageSenderID, targ
 		if err != nil {
 			return res, err
 		}
-		// 共享媒体索引(0118):编辑可换媒体、也可改文本链接实体 → 按编辑后有效媒体+实体逐 box 重建。
+		// Shared media index (0118): an edit can swap media or change text/link entities → rebuild
+		// per box from the effective media+entities after the edit.
 		if err := replaceMessageBoxMediaIndexTx(ctx, tx, msg.OwnerUserID, msg.Peer.ID, msg.ID, msg.Date, msg.Media, msg.Entities); err != nil {
 			return res, err
 		}

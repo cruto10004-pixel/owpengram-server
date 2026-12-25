@@ -3,6 +3,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
@@ -20,30 +21,61 @@ import (
 	"telesrv/internal/domain"
 	"telesrv/internal/identity"
 	"telesrv/internal/links"
+	"telesrv/internal/seed/catalog"
 )
 
 type Config struct {
-	Addr              string
-	PublicBaseURL     string
-	AppScheme         string
-	AppLinkBase       string
-	WebBaseURL        string
-	AppName           string
-	DownloadURL       string
-	StickerSets       StickerSetResolver
-	Users             UsernameResolver
-	Channels          PublicChannelResolver
-	Privacy           AnonymousPrivacyResolver
-	Photos            ProfilePhotoResolver
-	ModerationAppeals ModerationAppealResolver
-	// Identity is the admin-edited server name/description/icon, shown on the
-	// public root page. Optional: without it the page uses AppName.
-	Identity *identity.Store
-	// AdvertiseHost/ServerPort are the address clients connect to, the same
-	// pair the admin panel's add-server link carries. Optional: without them
-	// the root page offers the download instead of "Add to <app>".
-	AdvertiseHost string
-	ServerPort    int
+	Addr          string
+	PublicBaseURL string
+	AppScheme     string
+	AppLinkBase   string
+	WebBaseURL    string
+	AppName       string
+	// DefaultLanguage is the fallback for the public pages when the visitor's
+	// Accept-Language names no supported language. Empty means "en".
+	DefaultLanguage string
+	// CustomTemplatesDir, when set, points at a directory whose templates/
+	// subdirectory may override the embedded public pages file-by-file. An
+	// override that fails to parse or execute falls back to the embedded default.
+	CustomTemplatesDir string
+	StickerSets        StickerSetResolver
+	Users              UsernameResolver
+	Channels           PublicChannelResolver
+	Privacy            AnonymousPrivacyResolver
+	Photos             ProfilePhotoResolver
+	UniqueGifts        UniqueStarGiftResolver
+	GiftWithdrawals    StarGiftWithdrawalResolver
+	RevenueWithdrawals ChannelRevenueWithdrawalResolver
+	ContactTokens      ContactTokenResolver
+	CustomFragment     CustomFragmentHandler
+	GiftClaim          http.Handler
+	GiftClaimTest      http.Handler
+	// TonConnectBridge is the dapp-facing TON Connect relay (enqueue requests,
+	// poll the wallet's answers). Nil leaves the bridge unmounted.
+	TonConnectBridge http.Handler
+	// WalletStream is the SSE wallet transaction/account-state stream. Nil leaves
+	// it unmounted.
+	WalletStream http.Handler
+	MiniApps     http.Handler
+	// Serverless is the optional Telegram Serverless (tgcloud) management API.
+	// Nil leaves it unmounted.
+	Serverless http.Handler
+	// ServerlessBasePath is the URL path prefix Serverless is mounted under; it
+	// must match the CLI's TG_CLOUD_API_URL suffix. Empty means "/serverless".
+	ServerlessBasePath string
+	// ServerlessStatic serves hosted Mini App sites under ServerlessSitePath.
+	ServerlessStatic http.Handler
+	// ServerlessSitePath is the URL path prefix for hosted Mini App sites; empty
+	// means "/app".
+	ServerlessSitePath string
+	ModerationAppeals  ModerationAppealResolver
+	// AllowDevPayments registers the local dev/fiat Stars/Premium checkout
+	// (/payments/dev-stars). Denied by default; enable only in dev/test. The
+	// companion RPC gate (rpc.Config.AllowDevPayments) must be enabled too.
+	AllowDevPayments bool
+	// Payments registers the hosted external-provider checkout page, its status
+	// endpoint, and the signed provider callbacks. Nil keeps them unmounted.
+	Payments PaymentProviderHandler
 	// TelegramLogin is the optional OIDC/Login HTTP adapter. Public Web owns
 	// the listener so discovery/auth/token and public links share the exact
 	// externally registered origin behind one reverse proxy.
@@ -75,6 +107,31 @@ type ProfilePhotoResolver interface {
 	CurrentProfilePhotoKind(ctx context.Context, ownerType domain.PeerType, ownerID int64, kind domain.ProfilePhotoKind) (domain.Photo, bool, error)
 	GetPhoto(ctx context.Context, id int64) (domain.Photo, bool, error)
 	GetFile(ctx context.Context, req domain.FileDownloadRequest) (domain.FileChunk, bool, error)
+}
+
+type UniqueStarGiftResolver interface {
+	UniqueBySlug(ctx context.Context, slug string) (domain.UniqueStarGift, bool, error)
+}
+
+type StarGiftWithdrawalResolver interface {
+	ResolveWithdrawal(ctx context.Context, providerRequestID string) (domain.StarGiftWithdrawal, bool, error)
+	CompleteWithdrawal(ctx context.Context, providerRequestID string, date int) (domain.StarGiftWithdrawal, error)
+}
+
+type CustomFragmentHandler interface {
+	http.Handler
+	ServeWithdrawalPage(w http.ResponseWriter, r *http.Request, requestID string)
+}
+
+type ChannelRevenueWithdrawalResolver interface {
+	ResolveRevenueWithdrawal(ctx context.Context, token string) (domain.ChannelRevenueWithdrawal, bool, error)
+	CompleteRevenueWithdrawal(ctx context.Context, token string, date int) (domain.ChannelRevenueWithdrawal, error)
+}
+
+// ContactTokenResolver verifies a contacts.exportContactToken URL token and
+// returns the target user ID for a public contact landing page.
+type ContactTokenResolver interface {
+	ResolveContactToken(ctx context.Context, token string) (int64, bool, error)
 }
 
 type ModerationAppealResolver interface {
@@ -185,36 +242,122 @@ func newHandler(cfg Config, logger *zap.Logger) (http.Handler, error) {
 		publicHost = u.Host
 	}
 	h := &handler{
-		stickerSets:   cfg.StickerSets,
-		users:         cfg.Users,
-		channels:      cfg.Channels,
-		privacy:       cfg.Privacy,
-		photos:        cfg.Photos,
-		appeals:       cfg.ModerationAppeals,
-		publicBaseURL: cfg.PublicBaseURL,
-		publicHost:    publicHost,
-		appScheme:     cfg.AppScheme,
-		appLinks:      appLinks,
-		webBaseURL:    cfg.WebBaseURL,
-		appName:       cfg.AppName,
-		downloadURL:   cfg.DownloadURL,
-		identity:      cfg.Identity,
-		advertiseHost: strings.TrimSpace(cfg.AdvertiseHost),
-		serverPort:    cfg.ServerPort,
-		logger:        logger,
+		stickerSets:        cfg.StickerSets,
+		users:              cfg.Users,
+		channels:           cfg.Channels,
+		privacy:            cfg.Privacy,
+		photos:             cfg.Photos,
+		uniqueGifts:        cfg.UniqueGifts,
+		giftWithdrawals:    cfg.GiftWithdrawals,
+		revenueWithdrawals: cfg.RevenueWithdrawals,
+		customFragment:     cfg.CustomFragment,
+		appeals:            cfg.ModerationAppeals,
+		publicBaseURL:      cfg.PublicBaseURL,
+		appLinks:           appLinks,
+		contactTokens:      cfg.ContactTokens,
+		webBaseURL:         cfg.WebBaseURL,
+		appName:            cfg.AppName,
+		defaultLanguage:    normalizeLanguage(cfg.DefaultLanguage),
+		allowDevPayments:   cfg.AllowDevPayments,
+		payments:           cfg.Payments,
+		logger:             logger,
 	}
+	templates, err := loadTemplateSet(cfg.CustomTemplatesDir, logger)
+	if err != nil {
+		return nil, err
+	}
+	h.templates = templates
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", h.healthz)
-	mux.HandleFunc("GET /_public/assets/logo.png", h.brandLogo)
-	mux.HandleFunc("GET /_public/server-icon", h.serverIcon)
-	// The root is this server's own page; see serverlanding.go.
-	mux.HandleFunc("GET /{$}", h.serverLanding)
-	mux.HandleFunc("GET /_public/assets/fonts/{file}", h.brandFont)
+	if cfg.AllowDevPayments {
+		mux.HandleFunc("GET /payments/dev-stars", h.devStarsCheckout)
+	}
+	if cfg.Payments != nil && len(cfg.Payments.ProviderIDs()) > 0 {
+		mux.HandleFunc("GET /payments/checkout", h.paymentCheckout)
+		mux.HandleFunc("GET /payments/status", h.paymentStatus)
+		mux.HandleFunc("POST /payments/webhook/{provider}", h.paymentWebhook)
+	}
 	mux.HandleFunc("GET /_public/avatar/{username}/{photoID}", h.publicAvatar)
 	mux.HandleFunc("GET /_public/invite-avatar/{hash}/{photoID}", h.publicInviteAvatar)
 	mux.HandleFunc("GET /addstickers/{shortName}", h.addStickers)
 	mux.HandleFunc("GET /addemoji/{shortName}", h.addEmoji)
 	mux.HandleFunc("GET /addlist/{slug}", h.addList)
+	mux.HandleFunc("GET /joinchat/{hash}", h.joinChatLink)
+	mux.HandleFunc("GET /contact/{token}", h.contactToken)
+	mux.HandleFunc("GET /no-paid-messages/{token}", h.noPaidMessagesToken)
+	mux.HandleFunc("GET /emoji/{file}", h.emojiKeywords)
+	mux.HandleFunc("GET /nft/{slug}", h.uniqueGift)
+	mux.HandleFunc("GET /nft/{slug}/{$}", h.uniqueGift)
+	registerBearerCapabilityRoute(mux, "GET", publicRoutePrefix+"/gift-withdrawal/{requestID}", h.starGiftWithdrawal)
+	registerBearerCapabilityRoute(mux, "POST", publicRoutePrefix+"/gift-withdrawal/{requestID}", h.completeStarGiftWithdrawal)
+	registerBearerCapabilityRoute(mux, "GET", publicRoutePrefix+"/revenue-withdrawal/{requestID}", h.channelRevenueWithdrawal)
+	registerBearerCapabilityRoute(mux, "POST", publicRoutePrefix+"/revenue-withdrawal/{requestID}", h.completeChannelRevenueWithdrawal)
+	if cfg.CustomFragment != nil {
+		mux.Handle("GET /custom-fragment", cfg.CustomFragment)
+		mux.Handle("GET /custom-fragment/{$}", cfg.CustomFragment)
+		mux.Handle("GET /custom-fragment/tonconnect-manifest.json", cfg.CustomFragment)
+		mux.Handle("GET /custom-fragment/collection.json", cfg.CustomFragment)
+		mux.Handle("GET /custom-fragment/icon.svg", cfg.CustomFragment)
+		mux.Handle("GET /custom-fragment/metadata/gift/{slug}", cfg.CustomFragment)
+		mux.Handle("GET /custom-fragment/media/gift/{slug}", cfg.CustomFragment)
+		mux.Handle("POST /custom-fragment/api/gifts/{requestID}/{action}", cfg.CustomFragment)
+	}
+	if cfg.GiftClaim != nil {
+		mux.Handle("GET /claim", cfg.GiftClaim)
+		mux.Handle("GET /claim/{$}", cfg.GiftClaim)
+		mux.Handle("GET /claim/tonconnect-manifest.json", cfg.GiftClaim)
+		mux.Handle("GET /claim/icon.svg", cfg.GiftClaim)
+		mux.Handle("GET /claim/admin", cfg.GiftClaim)
+		mux.Handle("POST /claim/api/challenge", cfg.GiftClaim)
+		mux.Handle("POST /claim/api/verify", cfg.GiftClaim)
+		mux.Handle("POST /claim/api/mint", cfg.GiftClaim)
+		mux.Handle("POST /claim/api/confirm", cfg.GiftClaim)
+		mux.Handle("POST /claim/api/admin/status", cfg.GiftClaim)
+		mux.Handle("POST /claim/api/admin/export", cfg.GiftClaim)
+		mux.Handle("POST /claim/api/wallet/send", cfg.GiftClaim)
+		mux.Handle("POST /claim/api/wallet/release", cfg.GiftClaim)
+		mux.Handle("POST /claim/api/wallet/password", cfg.GiftClaim)
+		mux.Handle("POST /claim/api/wallet/withdraw", cfg.GiftClaim)
+	}
+	if cfg.GiftClaimTest != nil {
+		mux.Handle("GET /claimtest", cfg.GiftClaimTest)
+		mux.Handle("GET /claimtest/{$}", cfg.GiftClaimTest)
+		mux.Handle("GET /claimtest/tonconnect-manifest.json", cfg.GiftClaimTest)
+		mux.Handle("GET /claimtest/icon.svg", cfg.GiftClaimTest)
+		mux.Handle("GET /claimtest/admin", cfg.GiftClaimTest)
+		mux.Handle("POST /claimtest/api/challenge", cfg.GiftClaimTest)
+		mux.Handle("POST /claimtest/api/verify", cfg.GiftClaimTest)
+		mux.Handle("POST /claimtest/api/mint", cfg.GiftClaimTest)
+		mux.Handle("POST /claimtest/api/confirm", cfg.GiftClaimTest)
+		mux.Handle("POST /claimtest/api/admin/status", cfg.GiftClaimTest)
+		mux.Handle("POST /claimtest/api/admin/export", cfg.GiftClaimTest)
+		mux.Handle("POST /claimtest/api/wallet/send", cfg.GiftClaimTest)
+		mux.Handle("POST /claimtest/api/wallet/release", cfg.GiftClaimTest)
+		mux.Handle("POST /claimtest/api/wallet/password", cfg.GiftClaimTest)
+		mux.Handle("POST /claimtest/api/wallet/withdraw", cfg.GiftClaimTest)
+	}
+	if cfg.TonConnectBridge != nil {
+		mux.Handle("POST /tonconnect/bridge/message", cfg.TonConnectBridge)
+		mux.Handle("GET /tonconnect/bridge/message", cfg.TonConnectBridge)
+	}
+	if cfg.WalletStream != nil {
+		mux.Handle("POST /wallet/stream", cfg.WalletStream)
+		mux.Handle("GET /wallet/stream", cfg.WalletStream)
+	}
+	if cfg.MiniApps != nil {
+		mux.Handle("GET /botfather", cfg.MiniApps)
+		mux.Handle("GET /botfather/{$}", cfg.MiniApps)
+		mux.Handle("GET /stickers", cfg.MiniApps)
+		mux.Handle("GET /stickers/{$}", cfg.MiniApps)
+		mux.Handle("GET /api/miniapps/botfather/status", cfg.MiniApps)
+		mux.Handle("POST /api/miniapps/botfather/validate", cfg.MiniApps)
+		mux.Handle("GET /api/miniapps/botfather/bots", cfg.MiniApps)
+		mux.Handle("POST /api/miniapps/botfather/bots", cfg.MiniApps)
+		mux.Handle("GET /api/miniapps/stickers", cfg.MiniApps)
+		mux.Handle("GET /api/miniapps/stickers/mine", cfg.MiniApps)
+		mux.Handle("POST /api/miniapps/stickers", cfg.MiniApps)
+		mux.Handle("GET /api/miniapps/stickers/{shortName}", cfg.MiniApps)
+	}
 	if cfg.ModerationAppeals != nil {
 		mux.HandleFunc("GET /appeal/{token}", h.moderationAppeal)
 		mux.HandleFunc("POST /appeal/{token}", h.moderationAppeal)
@@ -235,27 +378,70 @@ func newHandler(cfg Config, logger *zap.Logger) (http.Handler, error) {
 	}
 	mux.HandleFunc("GET /{username}", h.usernameLink)
 	mux.HandleFunc("GET /{username}/{$}", h.usernameLink)
-	return publicSecurityHeaders(mux), nil
+	handler := publicSecurityHeaders(mux)
+	if cfg.Serverless != nil {
+		basePath := strings.TrimRight(strings.TrimSpace(cfg.ServerlessBasePath), "/")
+		if basePath == "" {
+			basePath = "/serverless"
+		}
+		// Intercept before the mux: a subtree mount would collide with the
+		// "/{username}/{$}" wildcard, which net/http rejects as ambiguous.
+		handler = serverlessPrefixHandler(basePath, cfg.Serverless, handler)
+	}
+	if cfg.ServerlessStatic != nil {
+		siteBase := strings.TrimRight(strings.TrimSpace(cfg.ServerlessSitePath), "/")
+		if siteBase == "" || !strings.HasPrefix(siteBase, "/") {
+			siteBase = "/app"
+		}
+		handler = serverlessPrefixHandler(siteBase, cfg.ServerlessStatic, handler)
+	}
+	return handler, nil
+}
+
+// serverlessPrefixHandler serves the management API from basePath (and below),
+// stripping the prefix, and delegates everything else to next. Without the
+// serverless handler, the mounted subtree simply does not exist.
+func serverlessPrefixHandler(basePath string, serverless http.Handler, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != basePath && !strings.HasPrefix(r.URL.Path, basePath+"/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		clone := r.Clone(r.Context())
+		clone.URL.Path = strings.TrimPrefix(r.URL.Path, basePath)
+		if clone.URL.Path == "" {
+			clone.URL.Path = "/"
+		}
+		serverless.ServeHTTP(w, clone)
+	})
 }
 
 type handler struct {
-	stickerSets   StickerSetResolver
-	users         UsernameResolver
-	channels      PublicChannelResolver
-	privacy       AnonymousPrivacyResolver
-	photos        ProfilePhotoResolver
-	appeals       ModerationAppealResolver
-	publicBaseURL string
-	publicHost    string
-	appScheme     string
-	appLinks      links.AppLinkBuilder
-	webBaseURL    string
-	appName       string
-	downloadURL   string
-	identity      *identity.Store
-	advertiseHost string
-	serverPort    int
-	logger        *zap.Logger
+	stickerSets        StickerSetResolver
+	users              UsernameResolver
+	channels           PublicChannelResolver
+	privacy            AnonymousPrivacyResolver
+	photos             ProfilePhotoResolver
+	uniqueGifts        UniqueStarGiftResolver
+	giftWithdrawals    StarGiftWithdrawalResolver
+	revenueWithdrawals ChannelRevenueWithdrawalResolver
+	customFragment     CustomFragmentHandler
+	appeals            ModerationAppealResolver
+	publicBaseURL      string
+	appLinks           links.AppLinkBuilder
+	contactTokens      ContactTokenResolver
+	webBaseURL         string
+	appName            string
+	defaultLanguage    string
+	allowDevPayments   bool
+	payments           PaymentProviderHandler
+	templates          *templateSet
+	logger             *zap.Logger
+}
+
+// translatorFor resolves the visitor's language for one request.
+func (h *handler) translatorFor(r *http.Request) Translator {
+	return newTranslator(resolveLanguage(r.Header.Get("Accept-Language"), h.defaultLanguage))
 }
 
 type moderationAppealPage struct {
@@ -270,16 +456,28 @@ type moderationAppealPage struct {
 	CanSubmit    bool
 }
 
-var moderationAppealTemplate = template.Must(template.New("moderation-appeal").Parse(`<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="referrer" content="no-referrer"><title>Moderation appeal · {{.AppName}}</title><style>
-body{font:16px/1.5 system-ui,sans-serif;background:#f4f6f8;color:#17212b;margin:0;padding:24px}.card{max-width:620px;margin:6vh auto;background:#fff;border-radius:16px;padding:28px;box-shadow:0 8px 32px #0002}h1{margin-top:0}textarea{box-sizing:border-box;width:100%;min-height:160px;padding:12px;border:1px solid #ccd4dc;border-radius:10px;font:inherit}button{border:0;border-radius:10px;padding:12px 18px;background:#2481cc;color:#fff;font-weight:600;cursor:pointer}.meta{color:#53606d}.error{color:#b42318}.done{color:#18864b;font-weight:600}
-</style></head><body><main class="card"><h1>Moderation appeal</h1><p class="meta">Case #{{.CaseID}} · link expires {{.ExpiresAt}}</p>
-{{if .Submitted}}{{if eq .AppealStatus "granted"}}<p class="done">Your appeal #{{.AppealID}} was granted. Reversible restrictions are being removed through the audited action queue.</p>
-{{else if eq .AppealStatus "rejected"}}<p class="error">Your appeal #{{.AppealID}} was not granted.</p>
-{{else}}<p class="done">Your appeal #{{.AppealID}} has been submitted. It will be reviewed by a separate moderation step.</p>{{end}}
-{{else}}{{if .Error}}<p class="error">{{.Error}}</p>{{end}}{{if .CanSubmit}}<p>Explain why the moderation decision should be reviewed. Do not include passwords, login codes, or payment details.</p><form method="post"><textarea name="appeal_text" maxlength="4000" required>{{.AppealText}}</textarea><p><button type="submit">Submit appeal</button></p></form>{{end}}{{end}}
-</main></body></html>`))
+type devStarsCheckoutPage struct {
+	AppName string
+	FormID  string
+}
+
+func (h *handler) devStarsCheckout(w http.ResponseWriter, r *http.Request) {
+	if !h.allowDevPayments {
+		http.NotFound(w, r)
+		return
+	}
+	raw := strings.TrimSpace(r.URL.Query().Get("form_id"))
+	formID, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || formID == 0 || raw != strconv.FormatInt(formID, 10) {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := h.templates.execute(w, "dev-stars-checkout", devStarsCheckoutPage{AppName: h.appName, FormID: raw}); err != nil {
+		h.logger.Warn("render dev Stars checkout failed", zap.Error(err))
+	}
+}
 
 func (h *handler) moderationAppeal(w http.ResponseWriter, r *http.Request) {
 	if h.appeals == nil {
@@ -348,9 +546,144 @@ func (h *handler) moderationAppeal(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.WriteHeader(status)
-	if err := moderationAppealTemplate.Execute(w, page); err != nil {
+	if err := h.templates.execute(w, "moderation-appeal", page); err != nil {
 		h.logger.Warn("render moderation appeal page failed",
 			zap.Int64("case_id", link.CaseID), zap.Error(err))
+	}
+}
+
+type starGiftWithdrawalPage struct {
+	AppName      string
+	Title        string
+	Slug         string
+	Status       string
+	OwnerAddress string
+	GiftAddress  string
+	ExpiresAt    string
+	CanComplete  bool
+}
+
+func (h *handler) starGiftWithdrawal(w http.ResponseWriter, r *http.Request) {
+	if h.customFragment != nil {
+		h.customFragment.ServeWithdrawalPage(w, r, r.PathValue("requestID"))
+		return
+	}
+	h.renderStarGiftWithdrawal(w, r, false)
+}
+
+func (h *handler) completeStarGiftWithdrawal(w http.ResponseWriter, r *http.Request) {
+	if h.customFragment != nil {
+		http.Error(w, "use the CustomFragment TON Connect flow", http.StatusMethodNotAllowed)
+		return
+	}
+	h.renderStarGiftWithdrawal(w, r, true)
+}
+
+func (h *handler) renderStarGiftWithdrawal(w http.ResponseWriter, r *http.Request, complete bool) {
+	requestID := strings.TrimSpace(r.PathValue("requestID"))
+	if h.giftWithdrawals == nil || requestID == "" || len(requestID) > 256 {
+		http.NotFound(w, r)
+		return
+	}
+	var withdrawal domain.StarGiftWithdrawal
+	var found bool
+	var err error
+	if complete {
+		withdrawal, err = h.giftWithdrawals.CompleteWithdrawal(r.Context(), requestID, int(time.Now().Unix()))
+		found = err == nil
+	} else {
+		withdrawal, found, err = h.giftWithdrawals.ResolveWithdrawal(r.Context(), requestID)
+	}
+	if err != nil || !found {
+		http.NotFound(w, r)
+		return
+	}
+	page := starGiftWithdrawalPage{AppName: h.appName, Title: withdrawal.Gift.Title, Slug: withdrawal.Gift.Slug,
+		Status: withdrawal.Status, OwnerAddress: withdrawal.Gift.OwnerAddress, GiftAddress: withdrawal.Gift.GiftAddress,
+		ExpiresAt:   time.Unix(int64(withdrawal.ExpiresAt), 0).UTC().Format(time.RFC3339),
+		CanComplete: withdrawal.Status == "pending" && withdrawal.ExpiresAt > int(time.Now().Unix())}
+	if page.Title == "" {
+		page.Title = "Collectible gift export"
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := h.templates.execute(w, "star-gift-withdrawal", page); err != nil {
+		h.logger.Warn("render star gift withdrawal", zap.Error(err))
+	}
+}
+
+type channelRevenueWithdrawalPage struct {
+	AppName     string
+	ChannelID   int64
+	Amount      int64
+	Unit        string
+	Status      string
+	ExpiresAt   string
+	CanComplete bool
+	Error       string
+}
+
+func (h *handler) channelRevenueWithdrawal(w http.ResponseWriter, r *http.Request) {
+	h.renderChannelRevenueWithdrawal(w, r, false)
+}
+
+func (h *handler) completeChannelRevenueWithdrawal(w http.ResponseWriter, r *http.Request) {
+	h.renderChannelRevenueWithdrawal(w, r, true)
+}
+
+func (h *handler) renderChannelRevenueWithdrawal(w http.ResponseWriter, r *http.Request, complete bool) {
+	token := strings.TrimSpace(r.PathValue("requestID"))
+	if h.revenueWithdrawals == nil || token == "" || len(token) > 256 {
+		http.NotFound(w, r)
+		return
+	}
+	now := int(time.Now().Unix())
+	var (
+		withdrawal domain.ChannelRevenueWithdrawal
+		found      bool
+		err        error
+	)
+	if complete {
+		withdrawal, err = h.revenueWithdrawals.CompleteRevenueWithdrawal(r.Context(), token, now)
+		found = err == nil
+	} else {
+		withdrawal, found, err = h.revenueWithdrawals.ResolveRevenueWithdrawal(r.Context(), token)
+	}
+	if !found && err == nil {
+		http.NotFound(w, r)
+		return
+	}
+	page := channelRevenueWithdrawalPage{AppName: h.appName, ChannelID: withdrawal.ChannelID,
+		Amount: withdrawal.Amount, Unit: "Stars", Status: withdrawal.Status}
+	if withdrawal.Currency == domain.ChannelRevenueTON {
+		page.Unit = "nanoton"
+	}
+	status := http.StatusOK
+	if err != nil {
+		switch {
+		case errors.Is(err, domain.ErrChannelRevenueWithdrawalExpired):
+			page.Status, page.Error, status = "expired", "This claim link has expired.", http.StatusGone
+		case errors.Is(err, domain.ErrChannelRevenueInsufficient):
+			page.Status, page.Error, status = "pending", "The channel no longer has enough available revenue for this claim.", http.StatusConflict
+		case errors.Is(err, domain.ErrChannelRevenueWithdrawalInvalid):
+			http.NotFound(w, r)
+			return
+		default:
+			h.logger.Warn("complete channel revenue withdrawal", zap.Error(err))
+			page.Status, page.Error, status = "pending", "The claim could not be completed. Please retry.", http.StatusInternalServerError
+		}
+	}
+	if withdrawal.ExpiresAt > 0 {
+		page.ExpiresAt = time.Unix(int64(withdrawal.ExpiresAt), 0).UTC().Format(time.RFC3339)
+	}
+	if page.Status == "pending" && withdrawal.ExpiresAt <= now {
+		page.Status = "expired"
+	}
+	page.CanComplete = err == nil && page.Status == "pending" && withdrawal.ExpiresAt > now
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	if renderErr := h.templates.execute(w, "channel-revenue-withdrawal", page); renderErr != nil {
+		h.logger.Warn("render channel revenue withdrawal", zap.Error(renderErr))
 	}
 }
 
@@ -373,33 +706,201 @@ func (h *handler) addList(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	app := h.appURL("addlist", slug)
+	app := h.appURL("addlist", "slug", slug)
+	lang := h.translatorFor(r)
 	data := pageData{
 		AppName:      h.appName,
+		Translator:   lang,
 		Title:        "Shared Folder",
-		KindLabel:    "shared folder",
+		KindLabel:    lang.Tr("kindSharedFolder"),
 		Subtitle:     slug,
-		Description:  "This page opens the app so you can preview and add this shared folder.",
+		Description:  lang.Tr("descSharedFolder"),
 		CanonicalURL: h.publicURL("addlist", slug),
 		AppURL:       template.URL(app),
 		DownloadURL:  h.downloadURL,
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "public, max-age=60")
-	if err := landingTemplate.Execute(w, data); err != nil {
+	// The body depends on Accept-Language, and the page is publicly
+	// cacheable, so a shared cache must key on it.
+	w.Header().Add("Vary", "Accept-Language")
+	if err := h.templates.execute(w, "landing", data); err != nil {
 		http.Error(w, "render shared folder page failed", http.StatusInternalServerError)
 	}
 }
 
-func (h *handler) usernameLink(w http.ResponseWriter, r *http.Request) {
-	raw := strings.TrimSpace(r.PathValue("username"))
-	if strings.HasPrefix(raw, "+") {
-		h.inviteLink(w, r, strings.TrimPrefix(raw, "+"))
+func (h *handler) joinChatLink(w http.ResponseWriter, r *http.Request) {
+	h.inviteLink(w, r, strings.TrimSpace(r.PathValue("hash")))
+}
+
+// inviteLink renders a landing page for /+HASH and /joinchat/HASH that opens
+// the invite in the app. It does not resolve the chat: the app shows the
+// preview (messages.checkChatInvite) once it opens the link.
+func (h *handler) inviteLink(w http.ResponseWriter, r *http.Request, hash string) {
+	if !links.ValidInviteHash(hash) {
+		h.serveUsernameNotFound(w, r, "+"+hash)
 		return
 	}
-	username := raw
+
+	app := h.appLinks.BuildInvite(hash)
+	lang := h.translatorFor(r)
+	data := pageData{
+		AppName:      h.appName,
+		Translator:   lang,
+		Title:        "Group Invite",
+		KindLabel:    lang.Tr("kindInviteLink"),
+		Subtitle:     "+" + hash,
+		Description:  lang.Tr("descInviteLink"),
+		CanonicalURL: h.publicBaseURL + "/+" + hash,
+		AppURL:       template.URL(app),
+		LegacyTgURL:  template.URL(legacyTgURL("join", "invite", hash)),
+	}
+	data.AppURLJS = template.JS(strconv.Quote(app))
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=60")
+	// The body depends on Accept-Language, and the page is publicly
+	// cacheable, so a shared cache must key on it.
+	w.Header().Add("Vary", "Accept-Language")
+	if err := h.templates.execute(w, "landing", data); err != nil {
+		http.Error(w, "render invite page failed", http.StatusInternalServerError)
+	}
+}
+
+func (h *handler) contactToken(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimSpace(r.PathValue("token"))
+	if h.contactTokens == nil || token == "" || len(token) > 512 {
+		http.NotFound(w, r)
+		return
+	}
+	userID, found, err := h.contactTokens.ResolveContactToken(r.Context(), token)
+	if err != nil {
+		h.logger.Warn("Public contact token resolution failed", zap.Error(err))
+		http.Error(w, "contact link lookup failed", http.StatusInternalServerError)
+		return
+	}
+	if !found || userID <= 0 {
+		http.NotFound(w, r)
+		return
+	}
+	appURL := h.appLinks.BuildUser(userID)
+	legacyTg := "tg://user?id=" + strconv.FormatInt(userID, 10)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	appName := template.HTMLEscapeString(h.appName)
+	_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>%s Contact</title></head><body><h1>%s Contact</h1><p><a href="%s">Open contact in %s</a></p><p><a href="%s">Open with tg://</a></p></body></html>`,
+		appName, appName, template.HTMLEscapeString(appURL), appName, template.HTMLEscapeString(legacyTg))
+}
+
+// emojiKeywords serves the seeded emoji keyword dictionary referenced by
+// messages.getEmojiURL (`/emoji/<lang>.json`).
+func (h *handler) emojiKeywords(w http.ResponseWriter, r *http.Request) {
+	file := strings.TrimSpace(r.PathValue("file"))
+	lang, ok := strings.CutSuffix(file, ".json")
+	if !ok || lang == "" || len(lang) > 32 {
+		http.NotFound(w, r)
+		return
+	}
+	set, found := catalog.EmojiKeywords(lang)
+	if !found {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	_ = json.NewEncoder(w).Encode(set)
+}
+
+// noPaidMessagesToken renders a minimal landing page for exported
+// contacts.exportNoPaidMessagesToken URLs so shared links do not 404. The token
+// is displayed for the recipient to paste/import in the app; the page is
+// uncached and never refers the token to third parties.
+func (h *handler) noPaidMessagesToken(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimSpace(r.PathValue("token"))
+	if token == "" || len(token) > domain.MaxNoPaidMessagesTokenLength || !utf8.ValidString(token) {
+		http.NotFound(w, r)
+		return
+	}
+	appName := template.HTMLEscapeString(h.appName)
+	escapedToken := template.HTMLEscapeString(token)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>%s No-Paid-Messages Token</title></head><body><h1>%s No-Paid-Messages Token</h1><p>Open this link in %s or import the token below in the app.</p><p><code>%s</code></p></body></html>`,
+		appName, appName, appName, escapedToken)
+}
+
+func (h *handler) uniqueGift(w http.ResponseWriter, r *http.Request) {
+	slug := r.PathValue("slug")
+	if h.uniqueGifts == nil || !validStarGiftSlugPath(slug) {
+		http.NotFound(w, r)
+		return
+	}
+	unique, found, err := h.uniqueGifts.UniqueBySlug(r.Context(), slug)
+	if err != nil {
+		h.logger.Error("Public unique star gift lookup failed", zap.String("slug", slug), zap.Error(err))
+		http.Error(w, "collectible gift lookup failed", http.StatusInternalServerError)
+		return
+	}
+	if !found {
+		http.NotFound(w, r)
+		return
+	}
+	canonicalSlug := unique.Slug
+	if unique.ID <= 0 || unique.GiftID <= 0 || unique.Num <= 0 ||
+		!validStarGiftSlugPath(canonicalSlug) || !strings.EqualFold(slug, canonicalSlug) ||
+		!utf8.ValidString(unique.Title) || utf8.RuneCountInString(unique.Title) > domain.MaxStarGiftTitleRunes {
+		h.logger.Error("Public unique star gift resolver returned invalid aggregate",
+			zap.String("requested_slug", slug), zap.String("resolved_slug", canonicalSlug),
+			zap.Int64("unique_id", unique.ID), zap.Int64("gift_id", unique.GiftID), zap.Int("num", unique.Num))
+		http.Error(w, "collectible gift lookup failed", http.StatusInternalServerError)
+		return
+	}
+	if slug != canonicalSlug || strings.HasSuffix(r.URL.Path, "/") {
+		http.Redirect(w, r, h.publicURL("nft", canonicalSlug), http.StatusPermanentRedirect)
+		return
+	}
+	title := strings.TrimSpace(unique.Title)
+	if title == "" {
+		title = "Collectible gift"
+	}
+	subtitle := fmt.Sprintf("Collectible #%d", unique.Num)
+	if unique.AvailabilityIssued > 0 && unique.AvailabilityTotal >= unique.AvailabilityIssued {
+		subtitle += fmt.Sprintf(" · %s/%s issued", groupedDecimal(unique.AvailabilityIssued), groupedDecimal(unique.AvailabilityTotal))
+	}
+	app := h.appURL("nft", "slug", canonicalSlug)
+	lang := h.translatorFor(r)
+	data := pageData{
+		AppName:      h.appName,
+		Translator:   lang,
+		Title:        title,
+		KindLabel:    lang.Tr("kindGift"),
+		Subtitle:     subtitle,
+		Description:  lang.Tr("descGift", h.appName),
+		CanonicalURL: h.publicURL("nft", canonicalSlug),
+		AppURL:       template.URL(app),
+		LegacyTgURL:  template.URL(legacyTgURL("nft", "slug", canonicalSlug)),
+	}
+	data.AppURLJS = template.JS(strconv.Quote(app))
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=60, must-revalidate")
+	// The body depends on Accept-Language, and the page is publicly
+	// cacheable, so a shared cache must key on it.
+	w.Header().Add("Vary", "Accept-Language")
+	if err := h.templates.execute(w, "landing", data); err != nil {
+		h.logger.Error("Render public unique star gift page failed", zap.String("slug", canonicalSlug), zap.Error(err))
+	}
+}
+
+func (h *handler) usernameLink(w http.ResponseWriter, r *http.Request) {
+	username := strings.TrimSpace(r.PathValue("username"))
+	// /+HASH is an invite link (the t.me form), not a username.
+	if hash, ok := strings.CutPrefix(username, "+"); ok {
+		h.inviteLink(w, r, hash)
+		return
+	}
 	if !validUsernamePath(username) {
-		h.serveUsernameNotFound(w, username)
+		h.serveUsernameNotFound(w, r, username)
 		return
 	}
 	params, ok := publicResolveQuery(r.URL.RawQuery)
@@ -414,32 +915,37 @@ func (h *handler) usernameLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !found {
-		h.serveUsernameNotFound(w, username)
+		h.serveUsernameNotFound(w, r, username)
 		return
 	}
 	// owpg://<host>/<username> — built from params BEFORE "domain" is added
 	// below, since owpg encodes the username in the path, not as a query key.
 	app := h.appUsernameURL(peer.username, params)
 	params.Set("domain", peer.username)
+	legacy := schemeURLValues("tg", "resolve", params)
+	lang := h.translatorFor(r)
 	description := peer.about
 	if description == "" {
-		description = peer.fallbackDescription(h.appName)
+		description = peer.fallbackDescription(lang, h.appName)
 	}
 	grad := avatarGradient(peer.id)
 	data := usernamePageData{
 		AppName:      h.appName,
+		Translator:   lang,
 		AppInitial:   appInitial(h.appName),
 		Title:        peer.title,
 		Username:     peer.username,
 		Verified:     peer.verified,
-		Extra:        peer.extra(),
+		Extra:        peer.extra(lang),
 		Description:  description,
 		AboutText:    peer.about,
 		CanonicalURL: h.publicUsernameURL(peer.username),
 		HomeURL:      h.publicBaseURL + "/",
 		DownloadURL:  h.downloadURL,
 		AppURL:       template.URL(app),
-		ButtonLabel:  peer.buttonLabel(),
+		LegacyTgURL:  template.URL(legacy),
+		WebURL:       template.URL(publicWebAppURL(h.webBaseURL, legacy)),
+		ButtonLabel:  peer.buttonLabel(lang),
 		Initials:     peer.initials(),
 		GradFrom:     grad[0],
 		GradTo:       grad[1],
@@ -453,7 +959,10 @@ func (h *handler) usernameLink(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "public, max-age=60, must-revalidate")
-	if err := usernameLandingTemplate.Execute(w, data); err != nil {
+	// The body depends on Accept-Language, and the page is publicly
+	// cacheable, so a shared cache must key on it.
+	w.Header().Add("Vary", "Accept-Language")
+	if err := h.templates.execute(w, "username-landing", data); err != nil {
 		h.logger.Error("Render public username page failed", zap.String("username", peer.username), zap.Error(err))
 	}
 }
@@ -652,20 +1161,25 @@ func (h *handler) serveSet(w http.ResponseWriter, r *http.Request, pathKind stri
 	if count == 0 {
 		count = len(docs)
 	}
-	app := h.appURL(canonicalKind, set.ShortName)
+	app := h.appURL(canonicalKind, "set", set.ShortName)
+	lang := h.translatorFor(r)
 	data := pageData{
 		AppName:      h.appName,
+		Translator:   lang,
 		Title:        fallbackTitle(set),
-		KindLabel:    kindLabel(set),
-		Subtitle:     fmt.Sprintf("@%s · %d %s", set.ShortName, count, itemNoun(set, count)),
-		Description:  "This page opens the app so you can preview and install the set. Files are still fetched by the app through MTProto.",
+		KindLabel:    kindLabel(lang, set),
+		Subtitle:     fmt.Sprintf("@%s · %d %s", set.ShortName, count, itemNoun(lang, set, count)),
+		Description:  lang.Tr("descSet"),
 		CanonicalURL: h.publicURL(canonicalKind, set.ShortName),
 		AppURL:       template.URL(app),
 		DownloadURL:  h.downloadURL,
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "public, max-age=60")
-	if err := landingTemplate.Execute(w, data); err != nil {
+	// The body depends on Accept-Language, and the page is publicly
+	// cacheable, so a shared cache must key on it.
+	w.Header().Add("Vary", "Accept-Language")
+	if err := h.templates.execute(w, "landing", data); err != nil {
 		http.Error(w, "render sticker set page failed", http.StatusInternalServerError)
 	}
 }
@@ -869,51 +1383,50 @@ func validatePublicPeerText(title, about string) error {
 	return nil
 }
 
-func (p publicPeer) buttonLabel() string {
+func (p publicPeer) buttonLabel(lang Translator) string {
 	switch p.kind {
 	case publicPeerBot:
-		return "Start Bot"
+		return lang.Tr("startBot")
 	case publicPeerChannel:
-		return "View Channel"
+		return lang.Tr("viewChannel")
 	case publicPeerSupergroup:
-		return "View Group"
+		return lang.Tr("viewGroup")
 	default:
-		return "Send Message"
+		return lang.Tr("sendMessage")
 	}
 }
 
-// inviteButtonLabel is used on invite-link preview pages, where the viewer is
-// not yet a member — "Join", not "View" like the public-username page.
-func (p publicPeer) inviteButtonLabel() string {
-	if p.kind == publicPeerSupergroup {
-		return "Join Group"
-	}
-	return "Join Channel"
-}
-
-func (p publicPeer) extra() string {
+func (p publicPeer) extra(lang Translator) string {
 	switch p.kind {
 	case publicPeerBot:
-		return "bot"
+		return lang.Tr("extraBot")
 	case publicPeerChannel:
-		return groupedDecimal(p.memberCount) + " " + plural(p.memberCount, "subscriber", "subscribers")
+		noun := lang.Tr("extraSubscribers")
+		if p.memberCount == 1 {
+			noun = lang.Tr("extraSubscriber")
+		}
+		return groupedDecimal(p.memberCount) + " " + noun
 	case publicPeerSupergroup:
-		return groupedDecimal(p.memberCount) + " " + plural(p.memberCount, "member", "members")
+		noun := lang.Tr("extraMembers")
+		if p.memberCount == 1 {
+			noun = lang.Tr("extraMember")
+		}
+		return groupedDecimal(p.memberCount) + " " + noun
 	default:
 		return ""
 	}
 }
 
-func (p publicPeer) fallbackDescription(appName string) string {
+func (p publicPeer) fallbackDescription(lang Translator, appName string) string {
 	switch p.kind {
 	case publicPeerBot:
-		return "Open " + appName + " to start a chat with this bot."
+		return lang.Tr("descBotOpen", appName)
 	case publicPeerChannel:
-		return "Open " + appName + " to view and join this channel."
+		return lang.Tr("descChannelOpen", appName)
 	case publicPeerSupergroup:
-		return "Open " + appName + " to view and join this group."
+		return lang.Tr("descSupergroupOpen", appName)
 	default:
-		return "Open " + appName + " to send a message to @" + p.username + "."
+		return lang.Tr("descUserOpen", appName, p.username)
 	}
 }
 
@@ -1093,7 +1606,16 @@ func publicWebAppURL(webBaseURL, legacyURL string) string {
 
 func publicSecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; font-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+		miniAppPath := strings.HasPrefix(r.URL.Path, "/botfather") || strings.HasPrefix(r.URL.Path, "/stickers") || strings.HasPrefix(r.URL.Path, "/api/miniapps/")
+		if miniAppPath {
+			// These pages are intentionally self-contained: no Telegram or CDN
+			// origin is allowed to become an accidental dependency.
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+		} else if strings.HasPrefix(r.URL.Path, "/custom-fragment") || strings.HasPrefix(r.URL.Path, "/gift-withdrawal/") || strings.HasPrefix(r.URL.Path, "/claim") {
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self' data: https:; style-src 'unsafe-inline'; script-src 'unsafe-inline' https://unpkg.com https://telegram.org; connect-src 'self' https: wss:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+		} else {
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+		}
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -1158,28 +1680,25 @@ func fallbackTitle(set domain.StickerSet) string {
 	return set.ShortName
 }
 
-func kindLabel(set domain.StickerSet) string {
+func kindLabel(lang Translator, set domain.StickerSet) string {
 	switch {
 	case set.Kind == domain.StickerSetKindEmoji || set.Emojis:
-		return "custom emoji set"
+		return lang.Tr("kindEmojiSet")
 	case set.Kind == domain.StickerSetKindMasks || set.Masks:
-		return "mask set"
+		return lang.Tr("kindMaskSet")
 	default:
-		return "sticker set"
+		return lang.Tr("kindStickerSet")
 	}
 }
 
-func itemNoun(set domain.StickerSet, count int) string {
+func itemNoun(lang Translator, set domain.StickerSet, count int) string {
 	if set.Kind == domain.StickerSetKindEmoji || set.Emojis {
-		if count == 1 {
-			return "custom emoji"
-		}
-		return "custom emoji"
+		return lang.Tr("nounCustomEmoji")
 	}
 	if count == 1 {
-		return "sticker"
+		return lang.Tr("nounSticker")
 	}
-	return "stickers"
+	return lang.Tr("nounStickers")
 }
 
 // appURL/appInviteURL/appUsernameURL build owpg://<host>/<path> deep links —
@@ -1215,6 +1734,7 @@ func schemeURL(scheme, kind, key, value string) string {
 }
 
 type pageData struct {
+	Translator
 	AppName      string
 	Title        string
 	KindLabel    string
@@ -1228,6 +1748,7 @@ type pageData struct {
 }
 
 type usernamePageData struct {
+	Translator
 	AppName      string
 	AppInitial   string
 	Title        string
@@ -1248,385 +1769,25 @@ type usernamePageData struct {
 	WebURL       template.URL
 }
 
-func (h *handler) serveUsernameNotFound(w http.ResponseWriter, username string) {
-	message := "This is not a valid public " + h.appName + " username."
-	if username != "" {
-		message = "@" + username + " is not an active public " + h.appName + " username."
-	}
-	h.serveNotFound(w, message)
+type usernameNotFoundPage struct {
+	Translator
+	AppName  string
+	Username string
+	HomeURL  string
 }
 
-func (h *handler) serveInviteNotFound(w http.ResponseWriter) {
-	h.serveNotFound(w, "This invite link is not active anymore.")
-}
-
-func (h *handler) serveNotFound(w http.ResponseWriter, message string) {
+func (h *handler) serveUsernameNotFound(w http.ResponseWriter, r *http.Request, username string) {
+	lang := h.translatorFor(r)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "public, max-age=30, must-revalidate")
+	// The body depends on Accept-Language, and the page is publicly cacheable,
+	// so a shared cache must key on it (set before WriteHeader).
+	w.Header().Add("Vary", "Accept-Language")
 	w.WriteHeader(http.StatusNotFound)
-	if err := usernameNotFoundTemplate.Execute(w, struct {
-		Message     string
-		HomeURL     string
-		AppName     string
-		DownloadURL string
-	}{Message: message, HomeURL: h.publicBaseURL + "/", AppName: h.appName, DownloadURL: h.downloadURL}); err != nil {
-		h.logger.Error("Render public not-found page failed", zap.Error(err))
+	if err := h.templates.execute(w, "username-not-found", usernameNotFoundPage{
+		Translator: lang,
+		Username:   username, HomeURL: h.publicBaseURL + "/", AppName: h.appName,
+	}); err != nil {
+		h.logger.Error("Render public username not-found page failed", zap.String("username", username), zap.Error(err))
 	}
 }
-
-// publicPageStyleSheet is the shared visual system for every public landing
-// page (username profile, not-found, sticker/addlist): CSS variables (light
-// theme + dark-scheme override), the card/avatar/button component classes,
-// and the floating background orbs. Fonts are self-hosted (no Google Fonts
-// CDN call from visitors' browsers) via the /_public/assets/fonts/ route.
-const publicPageStyleSheet = `
-  @font-face{font-family:'Plus Jakarta Sans';font-style:normal;font-weight:400;font-display:swap;src:url('/_public/assets/fonts/plus-jakarta-sans-400.woff2') format('woff2')}
-  @font-face{font-family:'Plus Jakarta Sans';font-style:normal;font-weight:500;font-display:swap;src:url('/_public/assets/fonts/plus-jakarta-sans-500.woff2') format('woff2')}
-  @font-face{font-family:'Plus Jakarta Sans';font-style:normal;font-weight:600;font-display:swap;src:url('/_public/assets/fonts/plus-jakarta-sans-600.woff2') format('woff2')}
-  @font-face{font-family:'Plus Jakarta Sans';font-style:normal;font-weight:700;font-display:swap;src:url('/_public/assets/fonts/plus-jakarta-sans-700.woff2') format('woff2')}
-  @font-face{font-family:'Plus Jakarta Sans';font-style:normal;font-weight:800;font-display:swap;src:url('/_public/assets/fonts/plus-jakarta-sans-800.woff2') format('woff2')}
-  :root{
-    --accent:#2563eb; --accent-bright:#38bdf8;
-    --grad:linear-gradient(135deg,#38bdf8 0%,#2563eb 55%,#1e40af 100%);
-    --bg:#f7f9fc; --surface:#ffffff; --surface-2:#f1f5f9; --line:#e2e8f0; --line-strong:#cbd5e1;
-    --ink:#050508; --body:#3f4b5c; --muted:#64748b;
-    --hero-glow:rgba(37,99,235,0.14); --hero-grid:rgba(5,5,8,0.04);
-    --radius:18px; --radius-lg:24px;
-    --shadow:0 28px 70px -36px rgba(5,5,8,0.35);
-  }
-  @media (prefers-color-scheme: dark){
-    :root{
-      --accent:#60a5fa; --accent-bright:#7dd3fc;
-      --grad:linear-gradient(135deg,#7dd3fc 0%,#3b82f6 50%,#2563eb 100%);
-      --bg:#08080e; --surface:#12121a; --surface-2:#181822; --line:#222228; --line-strong:#2e2e36;
-      --ink:#f8fafc; --body:#a8b4c4; --muted:#7b8798;
-      --hero-glow:rgba(59,130,246,0.25); --hero-grid:rgba(255,255,255,0.04);
-      --shadow:0 32px 80px -40px rgba(0,0,0,0.75);
-    }
-  }
-  *{box-sizing:border-box}
-  html,body{height:100%}
-  body{
-    margin:0; color:var(--body); background:var(--bg);
-    font-family:'Plus Jakarta Sans',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;
-    -webkit-font-smoothing:antialiased; line-height:1.65;
-    min-height:100vh; display:flex; flex-direction:column;
-    background-image:
-      radial-gradient(900px 480px at 50% -8%, var(--hero-glow) 0%, rgba(0,0,0,0) 70%),
-      linear-gradient(var(--hero-grid) 1px, transparent 1px),
-      linear-gradient(90deg, var(--hero-grid) 1px, transparent 1px);
-    background-size:auto, 44px 44px, 44px 44px;
-    background-attachment:fixed;
-  }
-  h1,h2,h3{color:var(--ink); letter-spacing:-0.03em; font-weight:800; margin:0}
-  a{color:var(--accent); text-decoration:none}
-  header{
-    display:flex; align-items:center; justify-content:space-between;
-    padding:18px 26px; max-width:1100px; width:100%; margin:0 auto;
-  }
-  .brand{display:flex; align-items:center; gap:11px; font-weight:800; font-size:19px; color:var(--ink); letter-spacing:-0.02em}
-  .brand img{width:34px; height:34px; border-radius:9px; display:block}
-  .btn{
-    display:inline-flex; align-items:center; justify-content:center; gap:8px;
-    font-weight:700; font-size:0.92rem; padding:12px 20px; border-radius:11px;
-    border:none; cursor:pointer; text-decoration:none; line-height:1; transition:transform .16s ease, box-shadow .16s ease, background .16s ease, border-color .16s ease, color .16s ease;
-    font-family:inherit;
-  }
-  .btn:hover{transform:translateY(-1px)}
-  .btn-primary{background:var(--grad); color:#fff; box-shadow:0 12px 28px -14px rgba(37,99,235,0.65); width:100%}
-  .btn-primary:hover{box-shadow:0 16px 36px -14px rgba(37,99,235,0.75)}
-  .btn-ghost{background:var(--surface); color:var(--ink); border:1px solid var(--line)}
-  .btn-ghost:hover{border-color:var(--accent); color:var(--accent)}
-  main{flex:1; display:flex; align-items:center; justify-content:center; padding:24px}
-  .card{
-    width:100%; max-width:430px; background:var(--surface);
-    border:1px solid var(--line); border-radius:var(--radius-lg); padding:38px 30px 30px;
-    text-align:center; box-shadow:var(--shadow);
-  }
-  .avatar-wrap{position:relative; width:124px; height:124px; margin:0 auto 20px}
-  .avatar{position:absolute; inset:0; width:124px; height:124px; border-radius:50%; display:block}
-  .avatar-photo{object-fit:cover; background:var(--surface-2)}
-  .name{font-size:25px; font-weight:800; line-height:1.2; color:var(--ink); word-break:break-word; display:inline-flex; align-items:center; gap:8px; justify-content:center}
-  .badge{width:20px; height:20px; flex:0 0 auto}
-  .sub{color:var(--muted); font-size:15px; margin-top:6px; font-weight:500}
-  .about{color:var(--body); font-size:15px; line-height:1.6; margin-top:18px; white-space:pre-wrap; word-break:break-word; text-align:center}
-  .actions{margin-top:26px; display:grid; gap:10px}
-  .scam{display:inline-block; margin-top:12px; color:#e5484d; border:1px solid rgba(229,72,77,0.25); background:rgba(229,72,77,0.08); font-size:12px; font-weight:700; letter-spacing:.4px; padding:4px 10px; border-radius:8px}
-  .nf-emoji{font-size:60px; line-height:1; margin-bottom:14px}
-  @media (max-width:480px){ .card{padding:30px 22px 24px} header{padding:16px 18px} }
-
-  /* Floating background orbs. */
-  .bg-orbs{position:fixed; inset:-60px; z-index:-1; pointer-events:none; transition:transform .3s ease-out; will-change:transform}
-  .bg-orb{position:absolute; border-radius:50%; filter:blur(100px); pointer-events:none}
-  .bg-orb--1{width:700px; height:700px; top:-15%; left:-10%; background:color-mix(in srgb,var(--accent-bright) 40%,transparent); animation:orbFloat1 20s ease-in-out infinite}
-  .bg-orb--2{width:600px; height:600px; top:25%; right:-15%; background:color-mix(in srgb,var(--accent) 38%,transparent); animation:orbFloat2 24s ease-in-out infinite}
-  .bg-orb--3{width:500px; height:500px; bottom:-15%; left:30%; background:color-mix(in srgb,var(--accent-bright) 30%,transparent); animation:orbFloat3 28s ease-in-out infinite}
-  @keyframes orbFloat1{0%,100%{transform:translate(0,0) scale(1)}33%{transform:translate(60px,-40px) scale(1.08)}66%{transform:translate(-30px,30px) scale(.92)}}
-  @keyframes orbFloat2{0%,100%{transform:translate(0,0) scale(1)}33%{transform:translate(-50px,-35px) scale(.93)}66%{transform:translate(45px,25px) scale(1.07)}}
-  @keyframes orbFloat3{0%,100%{transform:translate(0,0) scale(1)}33%{transform:translate(40px,45px) scale(1.06)}66%{transform:translate(-55px,-25px) scale(.94)}}
-  @media (max-width:720px){ .bg-orb{filter:blur(60px)} .bg-orb--1{width:350px;height:350px} .bg-orb--2{width:300px;height:300px} .bg-orb--3{width:250px;height:250px} }
-  @media (prefers-reduced-motion: reduce){ .bg-orb{animation:none} }
-
-  /* Drifting line-icon particles. */
-  .bg-icons{position:fixed; inset:0; z-index:-1; overflow:hidden; pointer-events:none; color:var(--accent)}
-  .bg-icon{position:absolute; left:0; top:0; will-change:transform}
-`
-
-// publicBgOrbsMarkup is the floating-orb + particle container markup, placed
-// right after <body> on every public landing page.
-const publicBgOrbsMarkup = `
-  <div class="bg-orbs" aria-hidden="true">
-    <div class="bg-orb bg-orb--1"></div>
-    <div class="bg-orb bg-orb--2"></div>
-    <div class="bg-orb bg-orb--3"></div>
-  </div>
-  <div class="bg-icons" aria-hidden="true"></div>`
-
-// publicBgIconsScript drives the orb parallax and drifting line-icon
-// particles. Self-contained vanilla JS, no external requests.
-const publicBgIconsScript = `
-  <script>
-    (function(){
-      var reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      var orbs = document.querySelector('.bg-orbs');
-      var box = document.querySelector('.bg-icons');
-      var mx = 0.5, my = 0.5;
-      window.addEventListener('pointermove', function(e){
-        mx = e.clientX / window.innerWidth;
-        my = e.clientY / window.innerHeight;
-        if (orbs) orbs.style.transform = 'translate(' + ((mx-0.5)*30) + 'px,' + ((my-0.5)*30) + 'px)';
-      }, { passive: true });
-
-      if (!box || reduce) return;
-
-      var defs = [
-        '<rect x="2.5" y="3.5" width="19" height="12" rx="2"/><path d="M8 20h8M12 15.5V20"/>',
-        '<rect x="3.5" y="4" width="17" height="6" rx="2"/><rect x="3.5" y="14" width="17" height="6" rx="2"/><path d="M7 7h.01M7 17h.01"/>',
-        '<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M3 7l9 6.5L21 7"/>',
-        '<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.6 2.5 4 5.7 4 9s-1.4 6.5-4 9c-2.6-2.5-4-5.7-4-9s1.4-6.5 4-9z"/>',
-        '<rect x="7" y="3" width="10" height="18" rx="2.4"/><path d="M11 18h2"/>',
-        '<path d="M8 6l-6 6 6 6M16 6l6 6-6 6"/>',
-        '<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/>',
-        '<path d="M12 3l7 3v5c0 4.5-3 7.6-7 9-4-1.4-7-4.5-7-9V6l7-3z"/><path d="M8.8 12.2l2.1 2.1 4.3-4.3"/>',
-        '<path d="M21.5 3.5l-19 7.5 5.5 2.5 3 5 3-2 5.5 5z"/><path d="M11 14l8.5-8.5"/>',
-        '<rect x="4.5" y="11" width="15" height="9" rx="2.2"/><path d="M8 11V8a4 4 0 0 1 7.5-1.9"/><path d="M12 15v2"/>',
-        '<path d="M12 3v12"/><path d="M7.5 10.5L12 15l4.5-4.5"/><path d="M5 20h14"/>',
-        '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
-        '<path d="M12 2l3.1 6.3L22 9.5l-5 4.9 1.2 7L12 17.3 5.8 21.4 7 14.4l-5-4.9 6.9-1.2z"/>',
-        '<path d="M14.5 17.5L19 13l-4.5-4.5M9.5 6.5L5 11l4.5 4.5"/>',
-        '<polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>',
-        '<path d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/><path d="M15 12h4M17 10v4"/>',
-        '<rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>',
-        '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/>',
-        '<path d="M21 11.5a8.38 8.38 0 01-.9 3.8 8.5 8.5 0 01-7.6 4.7 8.38 8.38 0 01-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 01-.9-3.8 8.5 8.5 0 014.7-7.6 8.38 8.38 0 013.8-.9h.5a8.48 8.48 0 018 8v.5z"/>',
-        '<path d="M21 15a2 2 0 01-2 2H7l-4 4V5a2 2 0 012-2h14a2 2 0 012 2z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
-        '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/>',
-        '<circle cx="12" cy="12" r="10"/><path d="M12 6v12M6 12h12"/>'
-      ];
-      var SVGNS = 'http://www.w3.org/2000/svg';
-      var ps = [];
-
-      function build(){
-        box.textContent = '';
-        ps.length = 0;
-        var w = window.innerWidth, h = window.innerHeight, margin = 60;
-        var count = w < 720 ? 16 : 28;
-        for (var i = 0; i < count; i++){
-          var size = 22 + Math.random() * 30;
-          var el = document.createElementNS(SVGNS, 'svg');
-          el.setAttribute('class', 'bg-icon');
-          el.setAttribute('viewBox', '0 0 24 24');
-          el.setAttribute('fill', 'none');
-          el.setAttribute('stroke', 'currentColor');
-          el.setAttribute('stroke-width', '1.6');
-          el.setAttribute('stroke-linecap', 'round');
-          el.setAttribute('stroke-linejoin', 'round');
-          el.style.width = size + 'px';
-          el.style.height = size + 'px';
-          el.innerHTML = defs[i % defs.length];
-          var op = 0.18 + Math.random() * 0.12;
-          el.style.opacity = op;
-          box.appendChild(el);
-          ps.push({
-            x: margin + Math.random() * (w - margin * 2),
-            y: margin + Math.random() * (h - margin * 2),
-            vx: (Math.random() - 0.5) * 0.3,
-            vy: (Math.random() - 0.5) * 0.3,
-            size: size, rot: Math.random() * 360,
-            rotSpeed: (Math.random() - 0.5) * 0.08, el: el
-          });
-        }
-      }
-
-      function tick(){
-        var w = window.innerWidth, h = window.innerHeight;
-        for (var i = 0; i < ps.length; i++){
-          var a = ps[i];
-          a.x += a.vx; a.y += a.vy; a.rot += a.rotSpeed;
-          var half = a.size / 2;
-          if (a.x < half){ a.x = half; a.vx *= -1; }
-          if (a.x > w - half){ a.x = w - half; a.vx *= -1; }
-          if (a.y < half){ a.y = half; a.vy *= -1; }
-          if (a.y > h - half){ a.y = h - half; a.vy *= -1; }
-          for (var j = i + 1; j < ps.length; j++){
-            var b = ps[j];
-            var dx = b.x - a.x, dy = b.y - a.y;
-            var dist = Math.sqrt(dx * dx + dy * dy);
-            var minD = (a.size + b.size) / 2 + 20;
-            if (dist < minD && dist > 0.01){
-              var f = (minD - dist) / minD * 0.02, nx = dx / dist, ny = dy / dist;
-              a.vx -= nx * f; a.vy -= ny * f; b.vx += nx * f; b.vy += ny * f;
-            }
-          }
-        }
-        for (var k = 0; k < ps.length; k++){
-          var p = ps[k];
-          p.el.style.transform = 'translate(' + p.x + 'px,' + p.y + 'px) rotate(' + p.rot + 'deg)';
-        }
-        requestAnimationFrame(tick);
-      }
-
-      build();
-      window.addEventListener('resize', build);
-      requestAnimationFrame(tick);
-    })();
-  </script>`
-
-var usernameLandingTemplate = template.Must(template.New("username-landing").Parse(`<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#2563eb">
-  <title>{{.Title}}{{if .Username}} (@{{.Username}}){{end}} - {{.AppName}}</title>
-  <meta name="description" content="{{.Description}}">
-  <meta name="robots" content="index,follow,max-image-preview:large">
-  <link rel="canonical" href="{{.CanonicalURL}}">
-  <link rel="icon" type="image/png" href="/_public/assets/logo.png">
-  <meta property="og:type" content="profile">
-  <meta property="og:site_name" content="{{.AppName}}">
-  <meta property="og:title" content="{{.Title}}">
-  <meta property="og:description" content="{{.Description}}">
-  <meta property="og:url" content="{{.CanonicalURL}}">
-  {{if .PhotoURL}}<meta property="og:image" content="{{.PhotoURL}}">{{end}}
-  <meta property="al:android:url" content="{{.AppURL}}">
-  <meta property="al:ios:url" content="{{.AppURL}}">
-  <meta name="twitter:card" content="summary">
-  <meta name="twitter:title" content="{{.Title}}">
-  <meta name="twitter:description" content="{{.Description}}">
-  {{if .PhotoURL}}<meta name="twitter:image" content="{{.PhotoURL}}">{{end}}
-  <style>` + publicPageStyleSheet + `
-    .extra{color:var(--muted); font-size:14px; margin-top:2px}
-  </style>
-</head>
-<body>` + publicBgOrbsMarkup + `
-  <header>
-    <a class="brand" href="{{.HomeURL}}" aria-label="{{.AppName}} home">
-      <img src="/_public/assets/logo.png" alt="{{.AppName}}">
-      <span>{{.AppName}}</span>
-    </a>
-    <a class="btn btn-ghost" href="{{.DownloadURL}}">Download</a>
-  </header>
-  <main>
-    <div class="card">
-      <div class="avatar-wrap">
-        <svg class="avatar" viewBox="0 0 124 124" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-          <defs><linearGradient id="ag" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0" stop-color="{{.GradFrom}}"/><stop offset="1" stop-color="{{.GradTo}}"/>
-          </linearGradient></defs>
-          <circle cx="62" cy="62" r="62" fill="url(#ag)"/>
-          <text x="62" y="64" text-anchor="middle" dominant-baseline="central"
-                font-family="'Plus Jakarta Sans',Arial,sans-serif" font-size="46" font-weight="700" fill="#fff">{{.Initials}}</text>
-        </svg>
-        {{if .PhotoURL}}<img class="avatar avatar-photo" src="{{.PhotoURL}}" alt="" loading="eager" onerror="this.remove()">{{end}}
-      </div>
-      <div class="name">
-        <span>{{.Title}}</span>
-        {{if .Verified}}<svg class="badge" viewBox="0 0 24 24" fill="none" aria-label="Verified"><circle cx="12" cy="12" r="11" fill="#2563eb"/><path d="M7 12.5l3.2 3.2L17 9" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>{{end}}
-      </div>
-      {{if .Username}}<div class="sub">@{{.Username}}</div>{{end}}
-      {{if .Extra}}<div class="extra">{{.Extra}}</div>{{end}}
-      {{if .AboutText}}<div class="about">{{.AboutText}}</div>{{end}}
-      <div class="actions">
-        <a class="btn btn-primary" href="{{.AppURL}}">{{.ButtonLabel}}</a>
-        {{if .WebURL}}<a class="btn btn-ghost" href="{{.WebURL}}">Open in Web</a>{{end}}
-      </div>
-    </div>
-  </main>` + publicBgIconsScript + `
-</body>
-</html>
-`))
-
-var usernameNotFoundTemplate = template.Must(template.New("username-not-found").Parse(`<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#2563eb">
-  <meta name="robots" content="noindex,nofollow">
-  <title>Nothing found - {{.AppName}}</title>
-  <link rel="icon" type="image/png" href="/_public/assets/logo.png">
-  <style>` + publicPageStyleSheet + `</style>
-</head>
-<body>` + publicBgOrbsMarkup + `
-  <header>
-    <a class="brand" href="{{.HomeURL}}" aria-label="{{.AppName}} home">
-      <img src="/_public/assets/logo.png" alt="{{.AppName}}">
-      <span>{{.AppName}}</span>
-    </a>
-    <a class="btn btn-ghost" href="{{.DownloadURL}}">Download</a>
-  </header>
-  <main>
-    <div class="card">
-      <div class="nf-emoji">🤔</div>
-      <h2 style="font-size:22px">Nothing found</h2>
-      <div class="about">{{.Message}}</div>
-    </div>
-  </main>` + publicBgIconsScript + `
-</body>
-</html>
-`))
-
-var landingTemplate = template.Must(template.New("landing").Parse(`<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#2563eb">
-  <title>{{.Title}} - {{.AppName}}</title>
-  <link rel="canonical" href="{{.CanonicalURL}}">
-  <link rel="icon" type="image/png" href="/_public/assets/logo.png">
-  <meta property="og:title" content="{{.Title}}">
-  <meta property="og:description" content="{{.Description}}">
-  <meta property="og:url" content="{{.CanonicalURL}}">
-  <meta name="robots" content="noindex">
-  <style>` + publicPageStyleSheet + `
-    .kind{display:inline-block; color:var(--accent); background:color-mix(in srgb,var(--accent) 12%,transparent); font-size:12.5px; font-weight:700; letter-spacing:.3px; padding:4px 10px; border-radius:8px; margin-bottom:14px}
-  </style>
-</head>
-<body>` + publicBgOrbsMarkup + `
-  <header>
-    <a class="brand" href="{{.CanonicalURL}}" aria-label="{{.AppName}}">
-      <img src="/_public/assets/logo.png" alt="{{.AppName}}">
-      <span>{{.AppName}}</span>
-    </a>
-    <a class="btn btn-ghost" href="{{.DownloadURL}}">Download</a>
-  </header>
-  <main>
-    <div class="card">
-      <div class="kind">{{.KindLabel}}</div>
-      <h2 style="font-size:24px">{{.Title}}</h2>
-      {{if .Subtitle}}<div class="sub">{{.Subtitle}}</div>{{end}}
-      {{if .Description}}<div class="about">{{.Description}}</div>{{end}}
-      <div class="actions"><a class="btn btn-primary" href="{{.AppURL}}">Open in {{.AppName}}</a></div>
-      {{if .LegacyTgURL}}<div class="sub">Old test clients only: <a href="{{.LegacyTgURL}}" style="color:inherit;text-decoration:underline">open with tg://</a></div>{{end}}
-    </div>
-  </main>` + publicBgIconsScript + `
-  {{if .AppURLJS}}<script>
-    window.setTimeout(function () {
-      window.location.href = {{.AppURLJS}};
-    }, 250);
-  </script>{{end}}
-</body>
-</html>
-`))

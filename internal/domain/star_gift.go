@@ -10,21 +10,23 @@ import (
 	"time"
 )
 
-// Star gift（payments.sendStarsForm + inputInvoiceStarGift）领域模型。目录和不可变版本
-// 持久化在 star_gift_catalog(_revisions)；peer 收到的礼物实例落 peer_star_gifts。
-// 与 Stars 账本配合：发礼 Debit、转换回 Stars 时 Credit。
+// Star gift (payments.sendStarsForm + inputInvoiceStarGift) domain model. The catalog and
+// immutable revisions persist in star_gift_catalog(_revisions); gift instances received by
+// a peer land in peer_star_gifts. Works with the Stars ledger: sending a gift debits,
+// converting back to Stars credits.
 
-// StarGift 是一个可购买礼物目录项。RevisionID 标识不可变的标题/价格/动画快照。
+// StarGift is a purchasable gift catalog entry. RevisionID identifies the immutable
+// title/price/animation snapshot.
 type StarGift struct {
 	ID            int64
 	RevisionID    int64
-	Stars         int64    // 购买价（Stars）
-	ConvertStars  int64    // 收礼人可转换回的 Stars
-	UpgradeStars  int64    // 升级为唯一礼物所需 Stars；0 表示当前不可升级
-	UpgradeTotal  int      // 当前已发布属性池允许发行的唯一礼物总量
-	UpgradeIssued int      // 当前已发行数量
-	Title         string   // 可选标题
-	Sticker       Document // 礼物贴纸快照（tg 投影必须是带 sticker 属性的有效 Document，否则客户端丢弃）
+	Stars         int64    // purchase price (Stars)
+	ConvertStars  int64    // Stars the recipient can convert back
+	UpgradeStars  int64    // Stars required to upgrade to a unique gift; 0 means not currently upgradable
+	UpgradeTotal  int      // total unique gifts the currently published attribute pool may issue
+	UpgradeIssued int      // number currently issued
+	Title         string   // optional title
+	Sticker       Document // gift sticker snapshot (the tg projection must be a valid Document with a sticker attribute, or clients drop it)
 
 	// Layer 228 regular-gift shape. Static release facts live in the immutable
 	// catalog revision; AvailabilityRemains/AvailabilityResale are the current
@@ -53,6 +55,19 @@ type StarGift struct {
 	AuctionRoundDuration int
 	UpgradeVariants      int
 	Background           *StarGiftBackground
+
+	// AddedAt is the Unix time the entry entered this deployment's catalog
+	// (star_gift_catalog.created_at). It is the durable release signal behind the
+	// Layer 235 starGift.new flag; 0 means "unknown", never "new".
+	AddedAt int
+}
+
+// IsNew reports whether the catalog entry is still within the Layer 235
+// starGift.new window relative to now (Unix seconds). The signal is the entry's
+// catalog insertion time (AddedAt); an unknown time (0) is never new. A clock
+// that has moved backwards does not resurrect an entry.
+func (g StarGift) IsNew(now int64) bool {
+	return g.AddedAt > 0 && now >= int64(g.AddedAt) && now-int64(g.AddedAt) <= StarGiftNewWindowSeconds
 }
 
 // StarGiftBackground is the release-level palette used by auction cards and
@@ -63,37 +78,37 @@ type StarGiftBackground struct {
 	TextColor   int
 }
 
-// SavedStarGift 是一条已收到的礼物实例（peer_star_gifts 一行）。
+// SavedStarGift is one received gift instance (a peer_star_gifts row).
 type SavedStarGift struct {
 	ID                       int64
-	Owner                    Peer  // 收礼 peer（user/channel）
-	FromUserID               int64 // 送礼人（匿名也保留真实值供账本，下发时按 NameHidden 决定是否暴露）
+	Owner                    Peer  // recipient peer (user/channel)
+	FromUserID               int64 // sender (the real value is kept for the ledger even when anonymous; dispatch decides visibility by NameHidden)
 	GiftID                   int64 // → StarGift.ID
-	RevisionID               int64 // → star_gift_catalog_revisions.id，历史查询必须按此版本投影
-	MsgID                    int   // 用户礼物的私聊 msg_id；频道礼物不进历史，固定为 0
-	SavedID                  int64 // 频道礼物 inputSavedStarGiftChat.saved_id；用户礼物为 0
-	Date                     int   // 收到时刻 Unix 秒
-	NameHidden               bool  // 送礼人请求隐藏姓名
-	Unsaved                  bool  // 未展示在个人资料（saveStarGift 切换）
-	Converted                bool  // 已转换回 Stars（终态，从列表排除）
+	RevisionID               int64 // → star_gift_catalog_revisions.id; historical queries must project by this revision
+	MsgID                    int   // private-chat msg_id for user gifts; channel gifts do not enter history and are fixed at 0
+	SavedID                  int64 // inputSavedStarGiftChat.saved_id for channel gifts; 0 for user gifts
+	Date                     int   // receive time, Unix seconds
+	NameHidden               bool  // sender requested the name be hidden
+	Unsaved                  bool  // not shown on the profile (toggled by saveStarGift)
+	Converted                bool  // converted back to Stars (terminal; excluded from lists)
 	LifecycleStatus          StarGiftLifecycleStatus
-	ConvertStars             int64  // 转换可退回的 Stars
-	PrepaidUpgradeStars      int64  // 送礼人随礼物预付的唯一礼物升级额
-	PrepaidUpgradeHash       string // 第三方单独代付升级的一次性 entitlement
+	ConvertStars             int64  // Stars refundable by conversion
+	PrepaidUpgradeStars      int64  // unique-gift upgrade amount the sender prepaid with the gift
+	PrepaidUpgradeHash       string // one-time entitlement for a third party paying for an upgrade separately
 	GiftNum                  int    // auction-acquired release number for regular gifts
-	PaidStars                int64  // 实际成交价（拍卖中标价）；0 表示按目录 revision 价投影
-	Message                  string // 附言（可选）
+	PaidStars                int64  // actual transaction price (auction winning bid); 0 means project at the catalog revision price
+	Message                  string // attached message (optional)
 	MessageEntities          []MessageEntity
-	UniqueGiftID             int64 // 非 0 表示已升级为唯一礼物；与 Converted 互斥
+	UniqueGiftID             int64 // non-zero means upgraded to a unique gift; mutually exclusive with Converted
 	TransferStars            int64
 	CanExportAt              int
 	CanTransferAt            int
 	CanResellAt              int
 	DropOriginalDetailsStars int64
 	CanCraftAt               int
-	UpgradeMsgID             int   // 当前 owner 侧承载 messageActionStarGiftUnique 的消息 id；所有权转移时随新消息更新
-	PinnedOrder              int   // >0 表示资料页置顶顺序
-	CollectionIDs            []int // 当前所属集合；按集合顺序稳定返回
+	UpgradeMsgID             int   // id of the current owner-side message carrying messageActionStarGiftUnique; updated with the new message on ownership transfer
+	PinnedOrder              int   // >0 means profile pin order
+	CollectionIDs            []int // collections it currently belongs to; returned stably in collection order
 	Unique                   *UniqueStarGift
 }
 
@@ -104,13 +119,17 @@ const (
 	StarGiftLifecycleConverted StarGiftLifecycleStatus = "converted"
 	StarGiftLifecycleBurned    StarGiftLifecycleStatus = "burned"
 	StarGiftLifecycleExported  StarGiftLifecycleStatus = "exported"
+	// StarGiftLifecycleDeleted is the terminal state of payments.deleteStarGift: the gift
+	// leaves the profile page, but the history row is retained (upgrade commands, offers
+	// and transfer records all reference it, so it cannot be hard-deleted).
+	StarGiftLifecycleDeleted StarGiftLifecycleStatus = "deleted"
 )
 
 func (s StarGiftLifecycleStatus) Live() bool {
 	return s == StarGiftLifecycleActive
 }
 
-// StarGiftCollectibleAttributeKind 是唯一礼物三个必选属性槽位。
+// StarGiftCollectibleAttributeKind is the three required attribute slots of a unique gift.
 type StarGiftCollectibleAttributeKind string
 
 const (
@@ -142,9 +161,11 @@ func (k StarGiftAttributeRarityKind) Valid() bool {
 	}
 }
 
-// StarGiftCollectibleAttribute 是已发布属性池的一项。RarityKind/RarityPermille
-// 是客户端展示事实；普通升级把非 crafted 的 permille 值当相对权重，不要求合计为 1000。
-// 每类仍必须提供至少两个客户端可区分的普通升级属性，否则 TDesktop 的升级滚动无法结束。
+// StarGiftCollectibleAttribute is one entry of the published attribute pool. RarityKind/
+// RarityPermille are client-visible facts; a regular upgrade treats non-crafted permille
+// values as relative weights and does not require them to sum to 1000. Each kind must still
+// provide at least two client-distinguishable regular upgrade attributes, or TDesktop's
+// upgrade spinning cannot finish.
 type StarGiftCollectibleAttribute struct {
 	ID                    int64
 	CollectibleRevisionID int64
@@ -168,7 +189,7 @@ type StarGiftCollectibleAttribute struct {
 	ThumbBlob *FileBlob
 }
 
-// StarGiftCollectibleRevision 是某普通礼物的一份不可变、可发布属性池。
+// StarGiftCollectibleRevision is an immutable, publishable attribute pool for one regular gift.
 type StarGiftCollectibleRevision struct {
 	ID                   int64
 	GiftID               int64
@@ -188,7 +209,7 @@ type StarGiftCollectibleRevision struct {
 	SourceManifestSHA256 []byte
 }
 
-// StarGiftCollectibleWrite 是后台创建/发布属性池的协议无关输入。
+// StarGiftCollectibleWrite is the protocol-agnostic input for creating/publishing an attribute pool from the backend.
 type StarGiftCollectibleWrite struct {
 	GiftID               int64
 	UpgradeStars         int64
@@ -203,7 +224,7 @@ type StarGiftCollectibleWrite struct {
 	SourceManifestSHA256 []byte
 }
 
-// UniqueStarGift 是一份已经发行的唯一礼物。属性、编号与 slug 一经创建永久不变。
+// UniqueStarGift is one already-issued unique gift. Its attributes, number and slug are permanent once created.
 type UniqueStarGift struct {
 	ID                      int64
 	GiftID                  int64
@@ -245,7 +266,70 @@ type UniqueStarGift struct {
 	OriginalMessage         string
 	OriginalMessageEntities []MessageEntity
 	OriginalNameHidden      bool
+	Unsaved                 bool // true when the source saved gift is hidden from the owner's profile
 	CreatedAt               time.Time
+}
+
+// ResaleTONAmount is the TON-denominated resale price in nanoton, or 0 when the
+// gift is not listed for TON.
+func (g UniqueStarGift) ResaleTONAmount() int64 {
+	if g.ResellAmount == nil || g.ResellAmount.Currency != StarGiftCurrencyTON {
+		return 0
+	}
+	return g.ResellAmount.Amount
+}
+
+// StarGiftClaimChallenge binds a short-lived, single-use TON Proof payload to
+// one Gramsrv user and one already exported collectible.
+type StarGiftClaimChallenge struct {
+	Payload   string
+	UserID    int64
+	Unique    UniqueStarGift
+	ExpiresAt int
+}
+
+type StarGiftOnChainClaim struct {
+	Payload      string
+	UserID       int64
+	UniqueGiftID int64
+	// ExpectedPreviousWallet is the last wallet observed by the database before
+	// the TON proof was verified.  CommitClaim uses it as a compare-and-swap
+	// guard so a transfer/reconciliation racing the claim cannot overwrite a
+	// newer owner projection.
+	ExpectedPreviousWallet string
+	WalletAddress          string
+	GiftAddress            string
+	ClaimedAt              int
+}
+
+type StarGiftOnChainClaimResult struct {
+	Gift            UniqueStarGift
+	PreviousWallet  string
+	ProfileUsername string
+}
+
+// StarGiftAdminExport marks a collectible as owned by a wallet purely in the
+// database. It is a test-agent facility: no TON transaction is sent, so the
+// projection is display-only and the ownership sync leaves it untouched.
+type StarGiftAdminExport struct {
+	UniqueGiftID  int64
+	WalletName    string
+	WalletAddress string
+	ExportedBy    int64
+	Date          int
+}
+
+// WHY: the panel addresses a gift by slug, NFT address or id and may host it on
+// a chosen profile, so UniqueGiftID may be zero while Ref carries the lookup and
+// HostPeer* overrides the relayer default the Mini App path relies on.
+type StarGiftWalletBind struct {
+	UniqueGiftID  int64
+	Ref           string
+	WalletName    string
+	WalletAddress string
+	ActorUserID   int64
+	HostPeerType  string
+	HostPeerID    int64
 }
 
 // CollectibleEmojiStatus projects an immutable unique gift into the complete
@@ -269,6 +353,17 @@ func CollectibleEmojiStatus(g UniqueStarGift) (EmojiStatusCollectible, bool) {
 		status.PatternDocumentID = g.Pattern.Document.ID
 	}
 	return status, status.Valid()
+}
+
+func GiftPeerColor(g UniqueStarGift) CollectiblePeerColor {
+	if g.ID <= 0 || g.Burned || g.Model.Document == nil || g.Model.Document.ID <= 0 || g.Pattern.Document == nil || g.Pattern.Document.ID <= 0 {
+		return CollectiblePeerColor{}
+	}
+	return CollectiblePeerColor{
+		ID: g.ID, GiftEmojiID: g.Model.Document.ID, BackgroundEmojiID: g.Pattern.Document.ID,
+		AccentColor:  g.Backdrop.CenterColor,
+		StripeColors: [3]int{g.Backdrop.CenterColor, g.Backdrop.PatternColor, g.Backdrop.EdgeColor},
+	}
 }
 
 type StarGiftCurrency string
@@ -308,7 +403,7 @@ func (a StarGiftAmount) Valid() bool {
 	}
 }
 
-// StarGiftUpgradePreview 是客户端升级弹窗所需的当前价格和属性样例。
+// StarGiftUpgradePreview is the current price and sample attributes needed by the client's upgrade dialog.
 type StarGiftUpgradePreview struct {
 	GiftID       int64
 	Revision     int
@@ -390,6 +485,7 @@ type AdminStarGiftGrantResult struct {
 type StarGiftPurchaseRequest struct {
 	BuyerUserID      int64
 	BuyerPremium     bool
+	BuyerIsBot       bool
 	To               Peer
 	GiftID           int64
 	RevisionID       int64
@@ -544,9 +640,20 @@ func (p StarGiftMarketPolicy) Valid() bool {
 }
 
 type StarGiftResaleFilter struct {
-	GiftID      int64
+	// GiftID is the single-gift filter used by payments.getResaleStarGifts.
+	GiftID int64
+	// GiftIDs is the merged (Layer 235 payments.getResaleStarGiftsMerged) gift
+	// filter. A nil/empty slice means "every gift in the catalog"; when non-empty
+	// it takes precedence over GiftID.
+	GiftIDs []int64
+	// Query is an optional case-insensitive substring match on the gift's
+	// title/slug. Empty disables it.
+	Query       string
 	SortByPrice bool
 	SortByNum   bool
+	// SortDesc reverses the selected order. It is only meaningful for the merged
+	// method; the legacy method leaves it false.
+	SortDesc    bool
 	ForCraft    bool
 	StarsOnly   bool
 	ModelIDs    []int64
@@ -627,6 +734,10 @@ type StarGiftOfferRequest struct {
 	Date            int
 	OriginAuthKeyID [8]byte
 	OriginSessionID int64
+	// OfferID / OfferAddress are set only for an on-chain marketplace offer
+	// (payments.sendStarGiftOnchainOffer); the Stars offer path leaves them zero.
+	OfferID      int64
+	OfferAddress string
 }
 
 type StarGiftOffer struct {
@@ -643,6 +754,10 @@ type StarGiftOffer struct {
 	ExpiresAt    int
 	ResolvedAt   int
 	Gift         UniqueStarGift
+	// Onchain marks an on-chain marketplace offer (no Stars escrow).
+	Onchain      bool
+	OfferID      int64
+	OfferAddress string
 }
 
 type StarGiftOfferResult struct {
@@ -655,8 +770,17 @@ type StarGiftOfferResult struct {
 }
 
 type StarGiftResolveOfferRequest struct {
-	OwnerUserID     int64
-	OfferMsgID      int
+	OwnerUserID int64
+	// ActorUserID is the on-chain offer participant resolving the offer: the
+	// seller for accept/decline, the buyer for cancel. Zero falls back to
+	// OwnerUserID. The lookup accepts either participant, so a buyer can cancel
+	// its own offer.
+	ActorUserID int64
+	OfferMsgID  int
+	// Decline marks a seller-side decline. Accept and cancel return a payload the
+	// client still has to sign, so they are read-only lookups: the row advances
+	// only once the (reconciled) chain state says so, and a lost or abandoned
+	// transaction can be retried.
 	Decline         bool
 	Date            int
 	OriginAuthKeyID [8]byte
@@ -670,6 +794,16 @@ type StarGiftCraftRequest struct {
 	Date            int
 	OriginAuthKeyID [8]byte
 	OriginSessionID int64
+}
+
+// StarGiftCraftSource is loaded by the server from owned collectible gifts.
+type StarGiftCraftSource struct {
+	UniqueID      int64
+	GiftID        int64
+	ModelID       int64
+	ModelName     string
+	AnimationJSON []byte
+	Backdrop      StarGiftCollectibleAttribute
 }
 
 type StarGiftCraftResult struct {
@@ -753,6 +887,23 @@ type StarGiftWithdrawalRequest struct {
 	Date   int
 }
 
+// StarGiftDeleteRequest is the input of payments.deleteStarGift: the caller wants to delete
+// the regular gift they received. Upgraded collectibles, limited/auction gifts and gifts
+// that still carry Stars cannot be deleted.
+type StarGiftDeleteRequest struct {
+	UserID int64
+	Ref    SavedStarGiftRef
+	Date   int
+}
+
+// StarGiftDeleteResult reports the deletion result. A gift upgraded to a collectible (NFT)
+// cannot be deleted, so UniqueGiftID is always 0.
+type StarGiftDeleteResult struct {
+	SavedGiftID  int64
+	UniqueGiftID int64
+	Deleted      bool
+}
+
 type StarGiftWithdrawal struct {
 	ProviderRequestID string
 	URL               string
@@ -789,6 +940,17 @@ type ChannelRevenueWithdrawalRequest struct {
 	TokenDigest            []byte
 	Date                   int
 	ExpiresAt              int
+}
+
+// ChannelRevenueWalletWithdrawalRequest is the wallet-direct channel revenue
+// withdrawal (payments.withdrawStarsRevenueToWallet): the store atomically
+// debits the channel's revenue and credits the creator, with no claim URL.
+type ChannelRevenueWalletWithdrawalRequest struct {
+	ChannelID     int64
+	CreatorUserID int64
+	Currency      ChannelRevenueCurrency
+	Amount        int64 // zero withdraws the whole balance
+	Date          int
 }
 
 // ChannelRevenuePasswordStateChangedError means payout admission observed a
@@ -837,19 +999,19 @@ type ChannelRevenueWithdrawal struct {
 	UserBalanceAfter     int64
 }
 
-// StarGiftCollection 是 peer 资料页中的礼物集合；一份礼物可属于多个集合。
+// StarGiftCollection is a gift collection on a peer's profile; a gift may belong to several collections.
 type StarGiftCollection struct {
 	Owner        Peer
 	CollectionID int
 	Title        string
-	GiftIDs      []int64 // peer_star_gifts.id，按集合内顺序
+	GiftIDs      []int64 // peer_star_gifts.id, in collection order
 	Hash         int64
 	SortOrder    int
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
 }
 
-// StarGiftCollectionPatch 描述 updateStarGiftCollection 的局部更新。
+// StarGiftCollectionPatch describes a partial update of updateStarGiftCollection.
 type StarGiftCollectionPatch struct {
 	Title     *string
 	DeleteIDs []int64
@@ -857,7 +1019,7 @@ type StarGiftCollectionPatch struct {
 	Order     []int64
 }
 
-// StarGiftAnimationFormat 是后台导入源格式。服务端最终总是存储规范化 TGS。
+// StarGiftAnimationFormat is the backend import source format. The server always stores normalized TGS.
 type StarGiftAnimationFormat string
 
 const (
@@ -865,7 +1027,7 @@ const (
 	StarGiftAnimationLottie StarGiftAnimationFormat = "lottie"
 )
 
-// StarGiftAnimation 是已规范化并验证的动画。JSON 用于后台播放，TGS 用于客户端。
+// StarGiftAnimation is a normalized and validated animation. JSON is used for backend playback, TGS for clients.
 type StarGiftAnimation struct {
 	SourceName   string
 	SourceFormat StarGiftAnimationFormat
@@ -879,9 +1041,11 @@ type StarGiftAnimation struct {
 	OutPoint     float64
 }
 
-// StarGiftCatalogWrite 是 store 原子创建目录版本所需的协议无关数据。
+// StarGiftCatalogWrite is the protocol-agnostic data the store needs to atomically create a catalog revision.
 type StarGiftCatalogWrite struct {
-	GiftID               int64 // 0 创建新礼物；非 0 为该礼物创建新 revision
+	// ReserveAuctionSlug rejects a new release that would reuse an existing auction or collectible namespace.
+	ReserveAuctionSlug   bool
+	GiftID               int64 // 0 creates a new gift; non-zero creates a new revision for that gift
 	Title                string
 	Stars                int64
 	ConvertStars         int64
@@ -1040,7 +1204,7 @@ type StarGiftCatalogBundleResult struct {
 	Collectible *StarGiftCollectibleRevision
 }
 
-// StarGiftCatalogEntry 是管理后台目录视图。
+// StarGiftCatalogEntry is the admin backend catalog view.
 type StarGiftCatalogEntry struct {
 	Gift          StarGift
 	Enabled       bool
@@ -1058,9 +1222,11 @@ type StarGiftCatalogEntry struct {
 	UpdatedAt     time.Time
 }
 
-// SavedStarGiftRef 是 payments.getSavedStarGift/saveStarGift/convertStarGift 的协议中立引用。
-// 用户礼物使用 inputSavedStarGiftUser.msg_id；频道礼物使用 inputSavedStarGiftChat.peer + saved_id；
-// 已升级的唯一礼物也可使用官方 inputSavedStarGiftSlug.slug。三种身份必须互斥。
+// SavedStarGiftRef is the protocol-neutral reference for
+// payments.getSavedStarGift/saveStarGift/convertStarGift. User gifts use
+// inputSavedStarGiftUser.msg_id; channel gifts use inputSavedStarGiftChat.peer + saved_id;
+// an upgraded unique gift may also use the official inputSavedStarGiftSlug.slug. The three
+// identities must be mutually exclusive.
 type SavedStarGiftRef struct {
 	Owner   Peer
 	MsgID   int
@@ -1082,17 +1248,18 @@ func (r SavedStarGiftRef) Valid() bool {
 	}
 }
 
-// SavedStarGiftPage 是一页已收到礼物 + keyset 分页游标。
+// SavedStarGiftPage is one page of received gifts plus a keyset pagination cursor.
 type SavedStarGiftPage struct {
 	Gifts      []SavedStarGift
-	NextOffset string // 空 = 无更多页（末页必须省略，客户端据此停止翻页）
-	Count      int    // 总数（未转换、按 excludeUnsaved 过滤后）
+	NextOffset string // empty = no more pages (must be omitted on the last page; clients stop paging on it)
+	Count      int    // total (unconverted, after excludeUnsaved filtering)
 }
 
 // SavedStarGiftListCursor is the composite keyset cursor for the profile gift
 // order: pinned gifts first by PinnedOrder, then unpinned gifts by ID DESC.
 // PinnedOrder == 0 identifies the unpinned segment.
 type SavedStarGiftListCursor struct {
+	Date        int
 	PinnedOrder int
 	ID          int64
 }
@@ -1110,27 +1277,38 @@ type SavedStarGiftFilter struct {
 	ExcludeUnique       bool
 	ExcludeUpgradable   bool
 	ExcludeUnupgradable bool
-	CollectionID        int
-	Offset              string
-	Limit               int
+	// ExcludeHosted corresponds to exclude_hosted: keep only gifts a peer owns/received
+	// itself, excluding collectibles hosted on-chain on the profile by a host.
+	ExcludeHosted bool
+	// SortByValue corresponds to sort_by_value: sort by price rather than receive time.
+	SortByValue bool
+	// PeerColorAvailable corresponds to peer_color_available: return only collectibles
+	// whose palette can be used as the collectible-message palette.
+	PeerColorAvailable bool
+	CollectionID       int
+	Offset             string
+	Limit              int
 }
 
-// Star gift 边界常量。
+// Star gift boundary constants.
 const (
-	// MaxSavedStarGiftsLimit 是 getSavedStarGifts 单页上限。
+	// MaxSavedStarGiftsLimit is the per-page cap of getSavedStarGifts.
 	MaxSavedStarGiftsLimit = 100
-	// MaxStarGiftMessageRunes 限制附言长度（对齐 stargifts_message_length_max 量级）。
+	// MaxStarGiftMessageRunes bounds the attached-message length (aligned with the
+	// stargifts_message_length_max magnitude).
 	MaxStarGiftMessageRunes = 255
-	// MaxStarGiftsOffsetBytes 是 keyset 游标字符串长度上限。
+	// MaxStarGiftsOffsetBytes is the maximum length of a keyset cursor string.
 	MaxStarGiftsOffsetBytes = 64
-	// MaxStarGiftTGSBytes 限制后台导入的压缩动画，避免管理面上传成为容量旁路。
+	// MaxStarGiftTGSBytes bounds compressed animations imported from the backend, so an
+	// admin-panel upload cannot become a capacity bypass.
 	MaxStarGiftTGSBytes int64 = 512 << 10
-	// MaxStarGiftLottieBytes 限制解压后的 Lottie JSON。
+	// MaxStarGiftLottieBytes bounds the decompressed Lottie JSON.
 	MaxStarGiftLottieBytes int64 = 4 << 20
-	// MaxStarGiftAnimationFrameRate / Seconds 限制管理后台播放器和客户端动画时间轴。
+	// MaxStarGiftAnimationFrameRate / Seconds bound the admin backend player and the
+	// client animation timeline.
 	MaxStarGiftAnimationFrameRate = 120
 	MaxStarGiftAnimationSeconds   = 30
-	// MaxStarGiftCatalogSize 是当前普通礼物目录的有界上限。
+	// MaxStarGiftCatalogSize is the bounded cap of the current regular gift catalog.
 	MaxStarGiftCatalogSize                  = 500
 	MaxStarGiftTitleRunes                   = 128
 	MaxStarGiftSlugBytes                    = 255
@@ -1138,18 +1316,39 @@ const (
 	MaxStarGiftCollectionTitleRunes         = 12
 	MaxStarGiftCollectionsPerPeer           = 100
 	MaxStarGiftCollectionItems              = 1000
+	// MaxStarGiftResaleGiftIDs bounds the merged resale gift_ids vector. The
+	// catalog itself is capped at MaxStarGiftCatalogSize, and a client asks for a
+	// handful of gifts at a time, so this only rejects an oversized request.
+	MaxStarGiftResaleGiftIDs = 100
+	// MaxStarGiftResaleAttributes bounds the merged resale explicit attribute
+	// vector (the attributes_hash client filter is opaque and never reverse
+	// engineered, so the explicit vector is the only server-side selector).
+	MaxStarGiftResaleAttributes = 100
+	// MaxStarGiftResaleQueryRunes bounds the merged resale title/slug query.
+	MaxStarGiftResaleQueryRunes = 64
+	// StarGiftNewWindowSeconds is how long a catalog entry keeps the Layer 235
+	// starGift.new flag. This deployment receives no upstream release feed, so a
+	// gift is "new" while its star_gift_catalog.created_at is within this window;
+	// AddedAt=0 (unknown) is never new.
+	StarGiftNewWindowSeconds = 7 * 24 * 60 * 60
 	// MaxPinnedStarGifts matches stargifts_pinned_to_top_limit advertised to
 	// official clients. Pin requests are complete replacement vectors.
 	MaxPinnedStarGifts = 6
+	// MinStarGiftResaleStars is the floor of a Stars resale price. It equals the
+	// clients' built-in stars_stargift_resale_amount_min default and is
+	// advertised under that key in help.getAppConfig. It is deliberately flat: a
+	// floor derived from the cheapest listing only ever ratchets up.
+	MinStarGiftResaleStars int64 = 125
 )
 
-// Star gift 哨兵错误（rpc 层 errors.Is 映射为 tgerr）。
+// Star gift sentinel errors (the rpc layer maps them to tgerr via errors.Is).
 var (
-	// ErrStarGiftInvalid 表示礼物 id 不在目录里。
+	// ErrStarGiftInvalid means the gift id is not in the catalog.
 	ErrStarGiftInvalid = errors.New("stargift: invalid gift id")
-	// ErrStarGiftNotFound 表示找不到该已收到礼物实例。
+	// ErrStarGiftNotFound means the received gift instance could not be found.
 	ErrStarGiftNotFound = errors.New("stargift: saved gift not found")
-	// ErrStarGiftAlreadyConverted 表示礼物已转换回 Stars（不可重复转换）。
+	// ErrStarGiftAlreadyConverted means the gift was already converted back to Stars
+	// (it cannot be converted again).
 	ErrStarGiftAlreadyConverted       = errors.New("stargift: already converted")
 	ErrStarGiftFileInvalid            = errors.New("stargift: invalid animation file")
 	ErrStarGiftCatalogFull            = errors.New("stargift: catalog full")
@@ -1158,24 +1357,28 @@ var (
 	ErrStarGiftAlreadyUpgraded        = errors.New("stargift: already upgraded")
 	ErrStarGiftCollectibleSoldOut     = errors.New("stargift: collectible supply exhausted")
 	ErrStarGiftCollectibleInvalid     = errors.New("stargift: invalid collectible definition")
-	// ErrStarGiftCollectibleSlugTaken: collectible slugs are "<prefix>-<num>"
-	// with num counted per gift, so two gifts sharing a prefix would mint the
-	// same slug and every upgrade after the first would fail.
-	ErrStarGiftCollectibleSlugTaken        = errors.New("stargift: collectible slug prefix is already used by another gift")
-	ErrStarGiftCollectionNotFound          = errors.New("stargift: collection not found")
-	ErrStarGiftCollectionsFull             = errors.New("stargift: collections full")
-	ErrStarGiftUnavailable                 = errors.New("stargift: unavailable")
-	ErrStarGiftOwnerInvalid                = errors.New("stargift: owner invalid")
-	ErrStarGiftTransferUnavailable         = errors.New("stargift: transfer unavailable")
-	ErrStarGiftResaleUnavailable           = errors.New("stargift: resale unavailable")
-	ErrStarGiftOfferInvalid                = errors.New("stargift: offer invalid")
-	ErrStarGiftOfferExpired                = errors.New("stargift: offer expired")
-	// ErrStarGiftRecipientUnavailable 表示收礼人对其它用户呈 deleted 墓碑
-	// （冻结账号），礼物不能再被送出。
-	ErrStarGiftRecipientUnavailable = errors.New("stargift: recipient account unavailable")
-	ErrStarGiftCraftUnavailable            = errors.New("stargift: craft unavailable")
-	ErrStarGiftAuctionUnavailable          = errors.New("stargift: auction unavailable")
-	ErrStarGiftWithdrawalUnavailable       = errors.New("stargift: withdrawal provider unavailable")
+	ErrStarGiftCollectionNotFound     = errors.New("stargift: collection not found")
+	ErrStarGiftCollectionsFull        = errors.New("stargift: collections full")
+	ErrStarGiftUnavailable            = errors.New("stargift: unavailable")
+	ErrStarGiftOwnerInvalid           = errors.New("stargift: owner invalid")
+	ErrStarGiftTransferUnavailable    = errors.New("stargift: transfer unavailable")
+	ErrStarGiftResaleUnavailable      = errors.New("stargift: resale unavailable")
+	// ErrStarGiftDeleteUnavailable means this gift cannot currently be deleted: converted,
+	// exported, upgraded to a collectible, limited or auction gift, still carrying a
+	// conversion price or prepaid upgrade Stars, or already deleted.
+	ErrStarGiftDeleteUnavailable = errors.New("stargift: delete unavailable")
+	ErrStarGiftOfferInvalid      = errors.New("stargift: offer invalid")
+	ErrStarGiftOfferExpired      = errors.New("stargift: offer expired")
+	// ErrStarGiftRecipientUnavailable means the recipient appears as a deleted tombstone
+	// to other users (a frozen account), so the gift can no longer be sent.
+	ErrStarGiftRecipientUnavailable  = errors.New("stargift: recipient account unavailable")
+	ErrStarGiftCraftUnavailable      = errors.New("stargift: craft unavailable")
+	ErrStarGiftAuctionUnavailable    = errors.New("stargift: auction unavailable")
+	ErrStarGiftWithdrawalUnavailable = errors.New("stargift: withdrawal provider unavailable")
+	// ErrStarGiftExportCooldown means can_export_at has not yet elapsed: the server clock
+	// has not reached the exportable moment, and no client input can trigger the
+	// withdrawal early.
+	ErrStarGiftExportCooldown              = errors.New("stargift: export cooldown active")
 	ErrChannelRevenueWithdrawalInvalid     = errors.New("channel revenue: withdrawal invalid")
 	ErrChannelRevenueWithdrawalExpired     = errors.New("channel revenue: withdrawal expired")
 	ErrChannelRevenueInsufficient          = errors.New("channel revenue: insufficient balance")
@@ -1183,7 +1386,11 @@ var (
 	ErrStarGiftFormExpired                 = errors.New("stargift: payment form expired")
 	ErrStarGiftFormPurposeInvalid          = errors.New("stargift: payment form purpose invalid")
 	ErrStarGiftFormAmountMismatch          = errors.New("stargift: payment form amount mismatch")
+	ErrStarGiftNotConvertible              = errors.New("stargift: not convertible")
+	ErrStarGiftIdempotencyConflict         = errors.New("stargift: idempotency conflict")
 )
+
+var ErrStarGiftListed = errors.New("сначала снимите подарок с продажи")
 
 var starGiftCollectibleSlugPrefix = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,47}$`)
 
@@ -1191,7 +1398,7 @@ var starGiftCollectibleSlugPrefix = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,47}
 // blobs/documents are allocated. This is the validation boundary used by admin dry-runs.
 func ValidateStarGiftCollectibleDraft(write StarGiftCollectibleWrite) error {
 	write.SlugPrefix = strings.TrimSpace(strings.ToLower(write.SlugPrefix))
-	if write.GiftID <= 0 || write.UpgradeStars <= 0 || write.SupplyTotal <= 0 ||
+	if write.GiftID <= 0 || write.UpgradeStars < 0 || write.SupplyTotal <= 0 ||
 		!starGiftCollectibleSlugPrefix.MatchString(write.SlugPrefix) || strings.TrimSpace(write.CommandID) == "" {
 		return ErrStarGiftCollectibleInvalid
 	}
@@ -1231,15 +1438,17 @@ func ValidateStarGiftCollectibleWrite(write StarGiftCollectibleWrite) error {
 }
 
 // validateStarGiftUpgradePreviewPool protects the official-client animation contract. The
-// preview response includes the target attribute plus the published selectable pool; TDesktop
-// deduplicates models and patterns by document identity and needs a non-target item in every
-// category before its spinner can transition to the finished state.
+// preview response includes the target attribute plus the published selectable pool. A pool may
+// intentionally contain one deterministic model or pattern; when it contains several entries,
+// every entry must still have its own document identity so clients do not deduplicate the pool.
+// Only attributes with a positive weight are selectable: the preview sample and the upgrade draw
+// skip zero-weight attributes, so they cannot make up the two backdrops a preview needs.
 func validateStarGiftUpgradePreviewPool(write StarGiftCollectibleWrite, requireStoredAsset bool) error {
 	validateAnimated := func(kind StarGiftCollectibleAttributeKind, attributes []StarGiftCollectibleAttribute) error {
 		selectable := 0
 		documents := make(map[int64]struct{}, len(attributes))
 		for _, attribute := range attributes {
-			if attribute.RarityKind != StarGiftRarityPermille || attribute.Crafted {
+			if attribute.RarityKind != StarGiftRarityPermille || attribute.Crafted || attribute.RarityPermille <= 0 {
 				continue
 			}
 			selectable++
@@ -1250,11 +1459,11 @@ func validateStarGiftUpgradePreviewPool(write StarGiftCollectibleWrite, requireS
 				documents[attribute.Document.ID] = struct{}{}
 			}
 		}
-		if selectable < 2 {
-			return fmt.Errorf("%w: %s preview requires at least two selectable attributes", ErrStarGiftCollectibleInvalid, kind)
+		if selectable < 1 {
+			return fmt.Errorf("%w: %s preview requires a selectable attribute", ErrStarGiftCollectibleInvalid, kind)
 		}
-		if requireStoredAsset && len(documents) < 2 {
-			return fmt.Errorf("%w: %s preview requires at least two distinct documents", ErrStarGiftCollectibleInvalid, kind)
+		if requireStoredAsset && len(documents) != selectable {
+			return fmt.Errorf("%w: %s preview attributes require distinct documents", ErrStarGiftCollectibleInvalid, kind)
 		}
 		return nil
 	}
@@ -1270,11 +1479,13 @@ func validateStarGiftUpgradePreviewPool(write StarGiftCollectibleWrite, requireS
 		if attribute.RarityKind != StarGiftRarityPermille || attribute.Crafted {
 			continue
 		}
-		selectableBackdrops++
 		if _, exists := seenBackdropIDs[attribute.BackdropID]; exists {
 			return fmt.Errorf("%w: duplicate backdrop_id %d", ErrStarGiftCollectibleInvalid, attribute.BackdropID)
 		}
 		seenBackdropIDs[attribute.BackdropID] = struct{}{}
+		if attribute.RarityPermille > 0 {
+			selectableBackdrops++
+		}
 	}
 	if selectableBackdrops < 2 {
 		return fmt.Errorf("%w: backdrop preview requires at least two selectable attributes", ErrStarGiftCollectibleInvalid)
@@ -1295,10 +1506,15 @@ func validateStarGiftAttributes(attributes []StarGiftCollectibleAttribute, kind 
 			return ErrStarGiftCollectibleInvalid
 		}
 		if rarityKind == StarGiftRarityPermille {
-			if attribute.RarityPermille <= 0 || attribute.RarityPermille > 1000 || attribute.Crafted {
+			if attribute.RarityPermille < 0 || attribute.RarityPermille > 1000 || attribute.Crafted {
 				return ErrStarGiftCollectibleInvalid
 			}
-			selectable++
+			// permille 0 is a legal weight: the attribute stays in the pool (it must be
+			// retained to render existing collectibles) but is never drawn at random, so
+			// it does not count toward the selectable total.
+			if attribute.RarityPermille > 0 {
+				selectable++
+			}
 		} else if attribute.RarityPermille != 0 || !attribute.Crafted || kind != StarGiftCollectibleModel {
 			return ErrStarGiftCollectibleInvalid
 		}
@@ -1368,7 +1584,7 @@ func validStarGiftCollectibleDocument(document Document, kind StarGiftCollectibl
 	return false
 }
 
-// StarGiftCatalogHash 由客户端可见目录字段折叠出稳定 hash，供 getStarGifts NotModified。
+// StarGiftCatalogHash folds the client-visible catalog fields into a stable hash for getStarGifts NotModified.
 func StarGiftCatalogHash(catalog []StarGift) int {
 	var h uint64
 	for _, g := range catalog {
@@ -1388,7 +1604,7 @@ func StarGiftCatalogHash(catalog []StarGift) int {
 	return int(h & 0x7fffffff)
 }
 
-// StarGiftCollectionsHash 按服务端返回顺序折叠每个集合自己的稳定 hash。
+// StarGiftCollectionsHash folds each collection's own stable hash in the server's return order.
 func StarGiftCollectionsHash(collections []StarGiftCollection) int64 {
 	var h uint64
 	for _, collection := range collections {
@@ -1412,8 +1628,8 @@ func StarGiftCollectionHash(title string, giftIDs []int64) int64 {
 // EncodeSavedStarGiftListCursor encodes the exact profile-order key of the last
 // visible gift. The version prefix keeps this cursor distinct from other star
 // gift lists that are ordered only by instance ID.
-func EncodeSavedStarGiftListCursor(pinnedOrder int, id int64) string {
-	if pinnedOrder < 0 || id <= 0 {
+func EncodeSavedStarGiftListCursor(pinnedOrder, date int, id int64) string {
+	if pinnedOrder < 0 || date < 0 || id <= 0 {
 		return ""
 	}
 	raw := "v1:" + strconv.Itoa(pinnedOrder) + ":" + strconv.FormatInt(id, 10)
@@ -1445,13 +1661,47 @@ func DecodeSavedStarGiftListCursor(s string) (SavedStarGiftListCursor, bool) {
 	return SavedStarGiftListCursor{PinnedOrder: int(order), ID: id}, true
 }
 
+// EncodeSavedStarGiftPriceCursor encodes the keyset cursor for sort_by_value ordering
+// (price descending, ties by instance id descending). Price may be 0, so only id is validated.
+func EncodeSavedStarGiftPriceCursor(price, id int64) string {
+	if id <= 0 {
+		return ""
+	}
+	raw := "v2:" + strconv.FormatInt(price, 10) + ":" + strconv.FormatInt(id, 10)
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+// DecodeSavedStarGiftPriceCursor decodes a price cursor; returns ok=false when it cannot be parsed (including stale v1 cursors).
+func DecodeSavedStarGiftPriceCursor(s string) (price int64, id int64, ok bool) {
+	if s == "" {
+		return 0, 0, false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil {
+		return 0, 0, false
+	}
+	parts := strings.Split(string(raw), ":")
+	if len(parts) != 3 || parts[0] != "v2" {
+		return 0, 0, false
+	}
+	price, err = strconv.ParseInt(parts[1], 10, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	id, err = strconv.ParseInt(parts[2], 10, 64)
+	if err != nil || id <= 0 {
+		return 0, 0, false
+	}
+	return price, id, true
+}
+
 // EncodeStarGiftCursor / DecodeStarGiftCursor are simple instance-ID cursors
 // used by star gift lists whose order is strictly ID DESC (for example craft).
 func EncodeStarGiftCursor(id int64) string {
 	return base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(id, 10)))
 }
 
-// DecodeStarGiftCursor 反解游标；无法解析（含空串）返回 ok=false（调用方从首页开始）。
+// DecodeStarGiftCursor decodes a cursor; returns ok=false when it cannot be parsed (including the empty string), and the caller starts from the first page.
 func DecodeStarGiftCursor(s string) (int64, bool) {
 	if s == "" {
 		return 0, false

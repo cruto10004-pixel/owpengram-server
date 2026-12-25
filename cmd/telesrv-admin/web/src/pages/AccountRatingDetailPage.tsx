@@ -1,16 +1,22 @@
-import { ArrowLeft, Calculator, RefreshCw, SlidersHorizontal, User } from "lucide-react";
+import { ArrowLeft, Calculator, RefreshCw, SlidersHorizontal, User } from "../components/icons";
 import { useEffect, useState } from "react";
 import { api, errorMessage } from "../api";
 import { ActionButton } from "../components/ActionButton";
 import { Alert, Badge, EmptyRow, LoadingSurface, Metric, PageFrame, SectionHead, SplitLayout, Summary } from "../components/ui";
-import { useI18n } from "../i18n";
 import { displayUsername, formatDate, formatQuantity, formatSigned, toNumeric } from "../lib/format";
 import type { Navigate } from "../routing";
 import type { AccountRatingDetail, AccountRatingEventKind, AccountRatingRow } from "../types";
 import { LevelBadge, RatingProgress, levelProgress } from "./AccountRatingsPage";
 
+const eventKindLabels: Record<AccountRatingEventKind, string> = {
+  stars: "Stars",
+  activity: "Activity",
+  moderation: "Moderation",
+  manual: "Manual",
+  recompute: "Recompute"
+};
+
 export function AccountRatingDetailPage({ userID, navigate }: { userID: string; navigate: Navigate }) {
-  const { t } = useI18n();
   const [detail, setDetail] = useState<AccountRatingDetail | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -36,7 +42,7 @@ export function AccountRatingDetailPage({ userID, navigate }: { userID: string; 
     return <Alert>{error}</Alert>;
   }
   if (!detail) {
-    return <LoadingSurface label={busy ? t("rating.loadingDetail") : t("account.waitingData")} />;
+    return <LoadingSurface label={busy ? "Loading rating..." : "Waiting for data"} />;
   }
 
   const rating = detail.rating;
@@ -49,15 +55,15 @@ export function AccountRatingDetailPage({ userID, navigate }: { userID: string; 
 
   return (
     <PageFrame
-      title={t("rating.detailTitle", { user: displayUsername(rating.Username) || rating.FirstName || rating.UserID })}
-      eyebrow={t("rating.detailEyebrow")}
+      title={`Rating: ${displayUsername(rating.Username) || rating.FirstName || rating.UserID}`}
+      eyebrow="Account rating"
       actions={
         <>
           <button className="btn icon-text" type="button" onClick={() => navigate("/account-ratings")}>
-            <ArrowLeft size={15} /> {t("common.backToList")}
+            <ArrowLeft size={15} /> Back to list
           </button>
           <button className="btn icon-text" type="button" onClick={load} disabled={busy}>
-            <RefreshCw size={15} className={busy ? "spin" : ""} /> {t("common.refresh")}
+            <RefreshCw size={15} className={busy ? "spin" : ""} /> Refresh
           </button>
         </>
       }
@@ -68,25 +74,25 @@ export function AccountRatingDetailPage({ userID, navigate }: { userID: string; 
           <div className="stacked-sections">
             <section className="entity-head">
               <div>
-                <div className="entity-title">{displayUsername(rating.Username) || rating.FirstName || t("bots.unnamed")}</div>
-                <div className="entity-subtitle">{t("rating.userID")}: {rating.UserID}</div>
+                <div className="entity-title">{displayUsername(rating.Username) || rating.FirstName || "Unnamed"}</div>
+                <div className="entity-subtitle">User ID: {rating.UserID}</div>
               </div>
               <div className="entity-badges">
                 <LevelBadge level={rating.Level} />
-                {pending !== 0 && <Badge tone="warn">{t("rating.pendingBadge", { amount: formatSigned(rating.PendingStars) })}</Badge>}
+                {pending !== 0 && <Badge tone="warn">{`Pending ${formatSigned(rating.PendingStars)}`}</Badge>}
               </div>
             </section>
 
             <div className="metric-row">
-              <Metric label={t("rating.stars")} value={formatQuantity(rating.Stars)} mono />
-              <Metric label={t("rating.level")} value={String(rating.Level)} tone="good" />
+              <Metric label="Stars" value={formatQuantity(rating.Stars)} mono />
+              <Metric label="Level" value={String(rating.Level)} tone="good" />
               <Metric
-                label={t("rating.nextLevel")}
-                value={rating.HasNextLevel ? formatQuantity(rating.NextLevelStars) : t("rating.maxLevel")}
+                label="Next level"
+                value={rating.HasNextLevel ? formatQuantity(rating.NextLevelStars) : "Max level"}
                 mono={rating.HasNextLevel}
               />
               <Metric
-                label={t("rating.toNextLevel")}
+                label="To next level"
                 value={rating.HasNextLevel ? formatQuantity(String(progress.remaining)) : "-"}
                 mono
                 tone={rating.HasNextLevel && progress.percent >= 80 ? "good" : "neutral"}
@@ -94,17 +100,17 @@ export function AccountRatingDetailPage({ userID, navigate }: { userID: string; 
             </div>
 
             <section className="section-block">
-              <SectionHead title={t("rating.breakdownTitle")} text={t("rating.breakdownHint")} />
+              <SectionHead title="Score breakdown" text="How the current score is composed" />
               <Breakdown rating={rating} />
               <div className="summary-grid">
-                <Summary label={t("rating.currentLevelStars")} value={formatQuantity(rating.CurrentLevelStars)} mono />
+                <Summary label="Current level stars" value={formatQuantity(rating.CurrentLevelStars)} mono />
                 <Summary
-                  label={t("rating.nextLevelStars")}
-                  value={rating.HasNextLevel ? formatQuantity(rating.NextLevelStars) : t("rating.maxLevel")}
+                  label="Next level stars"
+                  value={rating.HasNextLevel ? formatQuantity(rating.NextLevelStars) : "Max level"}
                   mono={rating.HasNextLevel}
                 />
-                <Summary label={t("rating.computedAt")} value={formatDate(rating.ComputedAt) || "-"} />
-                <Summary label={t("common.updatedAt")} value={formatDate(rating.UpdatedAt) || "-"} />
+                <Summary label="Computed at" value={formatDate(rating.ComputedAt) || "-"} />
+                <Summary label="Updated at" value={formatDate(rating.UpdatedAt) || "-"} />
               </div>
               <div className="progress-wide">
                 <RatingProgress row={rating} />
@@ -113,26 +119,26 @@ export function AccountRatingDetailPage({ userID, navigate }: { userID: string; 
 
             {pending !== 0 && (
               <section className="section-block">
-                <SectionHead title={t("rating.pendingTitle")} text={t("rating.pendingHint")} />
+                <SectionHead title="Pending change" text="Queued and not yet applied to the score" />
                 <div className="summary-grid">
-                  <Summary label={t("rating.pending")} value={formatSigned(rating.PendingStars)} mono />
-                  <Summary label={t("rating.pendingDate")} value={formatDate(rating.PendingDate) || "-"} />
+                  <Summary label="Pending" value={formatSigned(rating.PendingStars)} mono />
+                  <Summary label="Pending since" value={formatDate(rating.PendingDate) || "-"} />
                 </div>
               </section>
             )}
 
             <section className="section-block">
-              <SectionHead title={t("rating.eventsTitle")} text={t("rating.eventsHint")} />
+              <SectionHead title="Events" text="History of changes to this score" />
               <div className="table-wrap">
                 <table className="data-table">
                   <thead>
                     <tr>
-                      <th>{t("common.id")}</th>
-                      <th>{t("rating.eventKind")}</th>
-                      <th>{t("rating.amount")}</th>
-                      <th>{t("audit.reason")}</th>
-                      <th>{t("audit.actor")}</th>
-                      <th>{t("common.time")}</th>
+                      <th>ID</th>
+                      <th>Kind</th>
+                      <th>Amount</th>
+                      <th>Reason</th>
+                      <th>Actor</th>
+                      <th>Time</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -155,13 +161,13 @@ export function AccountRatingDetailPage({ userID, navigate }: { userID: string; 
         }
         side={
           <section className="action-dock">
-            <div className="dock-title">{t("rating.actionDock")}</div>
+            <div className="dock-title">Actions</div>
             <button className="btn icon-text" type="button" onClick={() => navigate(`/accounts/${rating.UserID}`)}>
-              <User size={15} /> {t("rating.openAccount")}
+              <User size={15} /> Open account
             </button>
             <div className="action-stack">
               <ActionButton
-                label={t("rating.recompute")}
+                label="Recompute"
                 icon={<Calculator size={15} />}
                 tone="neutral"
                 path="/api/actions/recompute-account-rating"
@@ -169,10 +175,10 @@ export function AccountRatingDetailPage({ userID, navigate }: { userID: string; 
                 onDone={load}
               />
             </div>
-            <p className="bot-create-note">{t("rating.recomputeHint")}</p>
-            <div className="dock-title">{t("rating.adjustTitle")}</div>
+            <p className="bot-create-note">Recomputes the score from ledger and activity data right now, ignoring the schedule.</p>
+            <div className="dock-title">Manual adjustment</div>
             <label className="duration-field">
-              <span>{t("rating.adjustAmount")}</span>
+              <span>Amount</span>
               <input
                 value={adjustment}
                 onChange={(event) => setAdjustment(event.target.value)}
@@ -183,7 +189,7 @@ export function AccountRatingDetailPage({ userID, navigate }: { userID: string; 
             </label>
             <div className="action-stack">
               <ActionButton
-                label={t("rating.adjust")}
+                label="Adjust"
                 icon={<SlidersHorizontal size={15} />}
                 tone="warn"
                 path="/api/actions/adjust-account-rating"
@@ -197,7 +203,7 @@ export function AccountRatingDetailPage({ userID, navigate }: { userID: string; 
                 }}
               />
             </div>
-            <p className="bot-create-note">{t("rating.adjustHint")}</p>
+            <p className="bot-create-note">Adds a manual component to the score. Use a negative number to subtract.</p>
           </section>
         }
       />
@@ -206,14 +212,13 @@ export function AccountRatingDetailPage({ userID, navigate }: { userID: string; 
 }
 
 function Breakdown({ rating }: { rating: AccountRatingRow }) {
-  const { t } = useI18n();
   // PenaltyComponent is stored as a positive magnitude and subtracted by the
   // scorer, so it is shown (and summed) as a negative contribution.
   const components = [
-    { key: "stars", label: t("rating.componentStars"), hint: t("rating.componentStarsHint"), value: toNumeric(rating.StarsComponent) },
-    { key: "activity", label: t("rating.componentActivity"), hint: t("rating.componentActivityHint"), value: toNumeric(rating.ActivityComponent) },
-    { key: "penalty", label: t("rating.componentPenalty"), hint: t("rating.componentPenaltyHint"), value: -toNumeric(rating.PenaltyComponent) },
-    { key: "manual", label: t("rating.componentManual"), hint: t("rating.componentManualHint"), value: toNumeric(rating.ManualComponent) }
+    { key: "stars", label: "Stars", hint: "Net Stars received minus spent", value: toNumeric(rating.StarsComponent) },
+    { key: "activity", label: "Activity", hint: "Messages sent and account age", value: toNumeric(rating.ActivityComponent) },
+    { key: "penalty", label: "Penalty", hint: "Moderation cases, scam/fake flags", value: -toNumeric(rating.PenaltyComponent) },
+    { key: "manual", label: "Manual", hint: "Operator adjustments", value: toNumeric(rating.ManualComponent) }
   ];
   const scale = Math.max(1, ...components.map((item) => Math.abs(item.value)));
   // The score is clamped at zero, and a delayed increase sits in PendingStars
@@ -242,20 +247,19 @@ function Breakdown({ rating }: { rating: AccountRatingRow }) {
           );
         })}
         <div className="breakdown-row total">
-          <div className="breakdown-label"><strong>{t("rating.componentTotal")}</strong></div>
+          <div className="breakdown-label"><strong>Total</strong></div>
           <div className="breakdown-value mono">{formatQuantity(rating.Stars)}</div>
         </div>
       </div>
       {pending === 0 && sum !== total && (
-        <Alert>{t("rating.breakdownMismatch", { sum: formatQuantity(String(sum)), total: formatQuantity(rating.Stars) })}</Alert>
+        <Alert>{`Components sum to ${formatQuantity(String(sum))} but the score is ${formatQuantity(rating.Stars)}.`}</Alert>
       )}
-      {pending !== 0 && <p className="bot-create-note">{t("rating.breakdownPending", { amount: formatSigned(rating.PendingStars) })}</p>}
+      {pending !== 0 && <p className="bot-create-note">{`A pending change of ${formatSigned(rating.PendingStars)} is not reflected above yet.`}</p>}
     </>
   );
 }
 
 function EventKind({ kind }: { kind: AccountRatingEventKind }) {
-  const { t } = useI18n();
   const tone = kind === "moderation" ? "danger" : kind === "manual" ? "warn" : kind === "recompute" ? "neutral" : "good";
-  return <Badge tone={tone}>{t(`rating.kind.${kind}`)}</Badge>;
+  return <Badge tone={tone}>{eventKindLabels[kind] ?? kind}</Badge>;
 }

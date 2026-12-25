@@ -10,9 +10,9 @@ import (
 	"telesrv/internal/store"
 )
 
-// TestSendMonoforumMessageAndHistoryPostgres 回归频道私信(monoforum)发送+读历史的 PG 实现:
-// 私信存进 channel_messages 的 saved_peer 维度、复用 channel pts;按订阅者分子会话、幂等、无串话。
-// 门控于 TELESRV_TEST_POSTGRES_DSN。
+// TestSendMonoforumMessageAndHistoryPostgres regression for the PG implementation of channel Direct Messages (monoforum) send + history read:
+// direct messages are stored in channel_messages' saved_peer dimension and reuse channel pts; subscriber sub-dialogs, idempotency, no crosstalk.
+// Gated on TELESRV_TEST_POSTGRES_DSN.
 func TestSendMonoforumMessageAndHistoryPostgres(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
@@ -107,8 +107,8 @@ func TestSendMonoforumMessageAndHistoryPostgres(t *testing.T) {
 	if mainHist.Count != 1 || len(mainHist.Messages) != 1 {
 		t.Fatalf("main monoforum history count=%d len=%d, want only service message", mainHist.Count, len(mainHist.Messages))
 	}
-	// monoforum 的服务消息是创建消息(渲染 "Direct messages were enabled in this channel."),
-	// paid_messages_price 只进母广播频道。
+	// The monoforum's service message is the creation message (rendered "Direct messages were enabled in this channel."),
+	// and paid_messages_price goes only into the parent broadcast channel.
 	if action := mainHist.Messages[0].Action; action == nil || action.Type != domain.ChannelActionCreate {
 		t.Fatalf("main monoforum action = %+v, want channel_create", action)
 	}
@@ -128,7 +128,7 @@ func TestSendMonoforumMessageAndHistoryPostgres(t *testing.T) {
 		}
 	}
 
-	// 幂等。
+	// Idempotency.
 	dup, err := channels.SendMonoforumMessage(ctx, domain.SendMonoforumMessageRequest{MonoforumID: monoID, SenderUserID: sub.ID, SavedPeer: subPeer, RandomID: 111, Message: "hi", SuggestedPost: suggestedPost, Forward: forward, Date: 1700001004})
 	if err != nil {
 		t.Fatalf("dup send: %v", err)
@@ -147,7 +147,7 @@ func TestSendMonoforumMessageAndHistoryPostgres(t *testing.T) {
 		t.Fatalf("monoforum fingerprint length = %d, want 32", len(monoforumFingerprint))
 	}
 
-	// 历史(经 scanChannelMessage 读回 saved_peer)。
+	// History (saved_peer read back via scanChannelMessage).
 	hist, err := channels.ListMonoforumHistory(ctx, domain.MonoforumHistoryFilter{MonoforumID: monoID, SavedPeer: subPeer, Limit: 10})
 	if err != nil {
 		t.Fatalf("history: %v", err)
@@ -177,7 +177,7 @@ func TestSendMonoforumMessageAndHistoryPostgres(t *testing.T) {
 		t.Fatalf("invalid monoforum reply err = %v, want ErrReplyMessageIDInvalid", err)
 	}
 
-	// 另一个订阅者不串会话。
+	// Another subscriber does not cross conversations.
 	otherPeer := domain.Peer{Type: domain.PeerTypeUser, ID: other.ID}
 	otherMessage, err := channels.SendMonoforumMessage(ctx, domain.SendMonoforumMessageRequest{MonoforumID: monoID, SenderUserID: other.ID, SavedPeer: otherPeer, RandomID: 201, Message: "other", Date: 1700001005})
 	if err != nil {
@@ -333,8 +333,8 @@ WHERE m.channel_id = $1 AND m.id = $2`, monoID, otherMessage.Message.ID, sub.ID)
 		t.Fatalf("subscriber active channels = %v, %v; want monoforum %d", activeChannelIDs, err, monoID)
 	}
 
-	// 去重按订阅者子会话维度(迁移 0022 唯一索引含 saved_peer_id):管理员用相同 random_id 向两个不同
-	// 订阅者发,不得互相去重(与 memory 行为一致)。
+	// Dedup is per subscriber sub-dialog (migration 0022's unique index includes saved_peer_id): an admin sending the same random_id
+	// to two different subscribers must not dedup against each other (consistent with memory behavior).
 	a, err := channels.SendMonoforumMessage(ctx, domain.SendMonoforumMessageRequest{MonoforumID: monoID, SenderUserID: owner.ID, SavedPeer: subPeer, RandomID: 9001, Message: "to sub", Date: 1700001010})
 	if err != nil {
 		t.Fatalf("dedup send A: %v", err)
@@ -360,7 +360,7 @@ WHERE m.channel_id = $1 AND m.id = $2`, monoID, otherMessage.Message.ID, sub.ID)
 	}); !errors.Is(err, domain.ErrMessageRandomIDDuplicate) {
 		t.Fatalf("mismatched saved-peer fingerprint err = %v, want ErrMessageRandomIDDuplicate", err)
 	}
-	// 同一子会话真重发仍去重。
+	// A genuine resend in the same sub-dialog is still deduped.
 	again, err := channels.SendMonoforumMessage(ctx, domain.SendMonoforumMessageRequest{MonoforumID: monoID, SenderUserID: owner.ID, SavedPeer: subPeer, RandomID: 9001, Message: "to sub", Date: 1700001012})
 	if err != nil {
 		t.Fatalf("dedup resend A: %v", err)
@@ -369,7 +369,7 @@ WHERE m.channel_id = $1 AND m.id = $2`, monoID, otherMessage.Message.ID, sub.ID)
 		t.Fatalf("same-sublist retry not deduped: again=%+v want dup of %d", again.Message, a.Message.ID)
 	}
 
-	// 订阅者子会话列表:两个订阅者,按 top 消息 id 倒序(other 最后发,排首)。
+	// Subscriber sub-dialog list: two subscribers, ordered by top message id descending (other sent last, so comes first).
 	dialogs, err := channels.ListMonoforumDialogs(ctx, domain.MonoforumDialogsFilter{MonoforumID: monoID, Limit: 10})
 	if err != nil {
 		t.Fatalf("list dialogs: %v", err)
@@ -430,5 +430,123 @@ WHERE m.channel_id = $1 AND m.id = $2`, monoID, otherMessage.Message.ID, sub.ID)
 	}
 	if ptsAfterReplay != ptsBeforeReplay || eventsAfterReplay != eventsBeforeReplay {
 		t.Fatalf("deleted monoforum replay mutated pts/events = %d/%d, want %d/%d", ptsAfterReplay, eventsAfterReplay, ptsBeforeReplay, eventsBeforeReplay)
+	}
+}
+
+func TestSendPaidMonoforumMessageLedgerPostgres(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	suffix := randomSuffix(t)
+	users := NewUserStore(pool)
+	owner, err := users.Create(ctx, domain.User{AccessHash: 191, Phone: "+1789" + suffix + "41", FirstName: "PaidMonoOwner"})
+	if err != nil {
+		t.Fatalf("create owner: %v", err)
+	}
+	sub, err := users.Create(ctx, domain.User{AccessHash: 192, Phone: "+1789" + suffix + "42", FirstName: "PaidMonoSub"})
+	if err != nil {
+		t.Fatalf("create sub: %v", err)
+	}
+	other, err := users.Create(ctx, domain.User{AccessHash: 193, Phone: "+1789" + suffix + "43", FirstName: "PaidMonoOther"})
+	if err != nil {
+		t.Fatalf("create other: %v", err)
+	}
+	channels := NewChannelStore(pool)
+	broadcast, err := channels.CreateChannel(ctx, domain.CreateChannelRequest{CreatorUserID: owner.ID, Title: "Paid Mono " + suffix, Broadcast: true, Date: 1700002000})
+	if err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+	enabled, err := channels.SetPaidMessagesPrice(ctx, owner.ID, broadcast.Channel.ID, 10, true)
+	if err != nil {
+		t.Fatalf("enable paid DM: %v", err)
+	}
+	monoID := enabled.Channel.LinkedMonoforumID
+	t.Cleanup(func() {
+		_, _ = pool.Exec(ctx, "DELETE FROM channels WHERE id = ANY($1::bigint[])", []int64{broadcast.Channel.ID, monoID})
+		_, _ = pool.Exec(ctx, "DELETE FROM users WHERE id = ANY($1::bigint[])", []int64{owner.ID, sub.ID, other.ID})
+	})
+	stars := NewStarsStore(pool)
+	if _, _, err := stars.EnsureGrant(ctx, sub.ID, 25, 1700002000); err != nil {
+		t.Fatalf("grant subscriber stars: %v", err)
+	}
+	if _, _, err := stars.EnsureGrant(ctx, other.ID, 5, 1700002000); err != nil {
+		t.Fatalf("grant other stars: %v", err)
+	}
+	subPeer := domain.Peer{Type: domain.PeerTypeUser, ID: sub.ID}
+	var beforeMessages int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM channel_messages WHERE channel_id=$1`, monoID).Scan(&beforeMessages); err != nil {
+		t.Fatalf("count messages before paid send: %v", err)
+	}
+	lowReq := domain.SendMonoforumMessageRequest{MonoforumID: monoID, SenderUserID: sub.ID, SavedPeer: subPeer, RandomID: 4001, Message: "too low", AllowPaidStars: 9, Date: 1700002001}
+	var required *domain.StarsPaymentRequiredError
+	if _, err := channels.SendMonoforumMessage(ctx, lowReq); !errors.As(err, &required) || required.Stars != 10 {
+		t.Fatalf("low authorization err = %v, want 10-Star payment required", err)
+	}
+	var afterLowMessages int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM channel_messages WHERE channel_id=$1`, monoID).Scan(&afterLowMessages); err != nil || afterLowMessages != beforeMessages {
+		t.Fatalf("low authorization message count = %d/%v, want %d", afterLowMessages, err, beforeMessages)
+	}
+
+	paidReq := domain.SendMonoforumMessageRequest{MonoforumID: monoID, SenderUserID: sub.ID, SavedPeer: subPeer, RandomID: 4002, Message: "paid", AllowPaidStars: 99, Date: 1700002002}
+	paid, err := channels.SendMonoforumMessage(ctx, paidReq)
+	if err != nil {
+		t.Fatalf("paid send: %v", err)
+	}
+	if paid.Message.PaidMessageStars != 10 || paid.SenderStarsBalance == nil || paid.SenderStarsBalance.Balance != 15 {
+		t.Fatalf("paid result = %+v balance=%+v, want actual 10 and balance 15", paid.Message, paid.SenderStarsBalance)
+	}
+	var senderBalance, channelBalance, persistedPaid int64
+	if err := pool.QueryRow(ctx, `SELECT balance FROM stars_balances WHERE user_id=$1`, sub.ID).Scan(&senderBalance); err != nil {
+		t.Fatalf("load sender balance: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT balance FROM channel_stars_balances WHERE channel_id=$1`, broadcast.Channel.ID).Scan(&channelBalance); err != nil {
+		t.Fatalf("load channel balance: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT paid_message_stars FROM channel_messages WHERE channel_id=$1 AND id=$2`, monoID, paid.Message.ID).Scan(&persistedPaid); err != nil {
+		t.Fatalf("load persisted paid stars: %v", err)
+	}
+	if senderBalance != 15 || channelBalance != 8 || persistedPaid != 10 {
+		t.Fatalf("persisted sender/channel/message = %d/%d/%d, want 15/8/10", senderBalance, channelBalance, persistedPaid)
+	}
+	paidRevenue, err := stars.PaidMessagesChannelRevenue(ctx, sub.ID, broadcast.Channel.ID)
+	if err != nil || paidRevenue != 8 {
+		t.Fatalf("paid channel message revenue = %d err=%v, want 8 (matching channel balance)", paidRevenue, err)
+	}
+
+	replay, err := channels.SendMonoforumMessage(ctx, paidReq)
+	if err != nil {
+		t.Fatalf("paid replay: %v", err)
+	}
+	if !replay.Duplicate || replay.Message.ID != paid.Message.ID || replay.SenderStarsBalance == nil || replay.SenderStarsBalance.Balance != 15 {
+		t.Fatalf("paid replay = %+v, want exact original and balance 15", replay)
+	}
+	if err := pool.QueryRow(ctx, `SELECT balance FROM stars_balances WHERE user_id=$1`, sub.ID).Scan(&senderBalance); err != nil || senderBalance != 15 {
+		t.Fatalf("paid replay sender balance = %d/%v, want 15", senderBalance, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT balance FROM channel_stars_balances WHERE channel_id=$1`, broadcast.Channel.ID).Scan(&channelBalance); err != nil || channelBalance != 8 {
+		t.Fatalf("paid replay channel balance = %d/%v, want 8", channelBalance, err)
+	}
+
+	admin, err := channels.SendMonoforumMessage(ctx, domain.SendMonoforumMessageRequest{
+		MonoforumID: monoID, SenderUserID: owner.ID, SavedPeer: subPeer, RandomID: 4003, Message: "free admin reply", AllowPaidStars: 100, Date: 1700002003,
+	})
+	if err != nil {
+		t.Fatalf("admin reply: %v", err)
+	}
+	if admin.Message.PaidMessageStars != 0 || admin.SenderStarsBalance != nil {
+		t.Fatalf("admin reply charged: message=%+v balance=%+v", admin.Message, admin.SenderStarsBalance)
+	}
+
+	otherPeer := domain.Peer{Type: domain.PeerTypeUser, ID: other.ID}
+	if _, err := channels.SendMonoforumMessage(ctx, domain.SendMonoforumMessageRequest{
+		MonoforumID: monoID, SenderUserID: other.ID, SavedPeer: otherPeer, RandomID: 4004, Message: "insufficient", AllowPaidStars: 10, Date: 1700002004,
+	}); !errors.Is(err, domain.ErrStarsInsufficient) {
+		t.Fatalf("insufficient err = %v, want ErrStarsInsufficient", err)
+	}
+	var otherBalance int64
+	if err := pool.QueryRow(ctx, `SELECT balance FROM stars_balances WHERE user_id=$1`, other.ID).Scan(&otherBalance); err != nil || otherBalance != 5 {
+		t.Fatalf("insufficient sender balance = %d/%v, want 5", otherBalance, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT balance FROM channel_stars_balances WHERE channel_id=$1`, broadcast.Channel.ID).Scan(&channelBalance); err != nil || channelBalance != 8 {
+		t.Fatalf("insufficient channel balance = %d/%v, want 8", channelBalance, err)
 	}
 }

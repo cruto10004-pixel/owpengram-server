@@ -52,7 +52,7 @@ func TestStoredRichMessageMissingLayerDecodesAsExact228(t *testing.T) {
 	}
 }
 
-func TestNewRichMessageStoresExact229Profile(t *testing.T) {
+func TestNewRichMessageStoresExact230Profile(t *testing.T) {
 	r := &Router{}
 	rich, err := r.domainRichMessageFromInput(context.Background(), &tg.InputRichMessage{
 		Blocks: []tg.PageBlockClass{&tg.PageBlockBlockquote{
@@ -68,7 +68,7 @@ func TestNewRichMessageStoresExact229Profile(t *testing.T) {
 		t.Fatalf("stored blocks layer = %d, want canonical %d", rich.BlocksLayer, tlprofile.ProfileCanonical)
 	}
 	if got := binary.LittleEndian.Uint32(rich.Blocks[8:12]); got != 0x66d1670b {
-		t.Fatalf("stored blockquote constructor = %#08x, want Layer 229", got)
+		t.Fatalf("stored blockquote constructor = %#08x, want Layer 230", got)
 	}
 }
 
@@ -102,7 +102,7 @@ func TestLayer228SenderRichMessageProjectsToLayer229Receiver(t *testing.T) {
 		t.Fatalf("storage layer = %d, want canonical %d", stored.BlocksLayer, tlprofile.ProfileCanonical)
 	}
 	if got := binary.LittleEndian.Uint32(stored.Blocks[8:12]); got != 0x66d1670b {
-		t.Fatalf("storage constructor = %#08x, want Layer 229", got)
+		t.Fatalf("storage constructor = %#08x, want Layer 230", got)
 	}
 
 	projected, err := tgRichMessage(stored)
@@ -178,7 +178,7 @@ func TestInvalidStoredRichMessageDoesNotPanicBaseProjection(t *testing.T) {
 	}
 }
 
-// richTextBlocks 构造一组纯文本 IV 页面块，用于富文本往返断言。
+// richTextBlocks builds a set of plain-text IV page blocks for rich-text round-trip assertions.
 func richTextBlocks() []tg.PageBlockClass {
 	return richTextBlocksWith("Rich Title", "First paragraph.")
 }
@@ -355,7 +355,7 @@ func collectOrderedListNums(blocks []tg.PageBlockClass) []string {
 	return nums
 }
 
-// assertRichTextBlocks 校验投影出的 RichMessage 携带 richTextBlocks 的两个块（标题+段落）。
+// assertRichTextBlocks verifies the projected RichMessage carries the two blocks from richTextBlocks (heading + paragraph).
 func assertRichTextBlocks(t *testing.T, label string, rich tg.RichMessage) {
 	t.Helper()
 	if !rich.Rtl {
@@ -667,7 +667,18 @@ func TestRichMessageBlockFormatsEncodeDecode(t *testing.T) {
 	for _, id := range []int64{2, 5, 6} {
 		files.docs[id] = domain.Document{ID: id, AccessHash: id + 100, DCID: 2, MimeType: "application/octet-stream", Size: 64}
 	}
-	rich, err := r.domainRichMessageFromInput(ctx, &tg.InputRichMessage{Blocks: blocks})
+	rich, err := r.domainRichMessageFromInput(ctx, &tg.InputRichMessage{
+		Blocks: blocks,
+		Photos: []tg.InputPhotoClass{
+			&tg.InputPhoto{ID: 1, AccessHash: 101},
+			&tg.InputPhoto{ID: 4, AccessHash: 104},
+		},
+		Documents: []tg.InputDocumentClass{
+			&tg.InputDocument{ID: 2, AccessHash: 102},
+			&tg.InputDocument{ID: 5, AccessHash: 105},
+			&tg.InputDocument{ID: 6, AccessHash: 106},
+		},
+	})
 	if err != nil {
 		t.Fatalf("domain rich message: %v", err)
 	}
@@ -684,8 +695,9 @@ func TestRichMessageBlockFormatsEncodeDecode(t *testing.T) {
 	}
 }
 
-// TestSendMessageRichMessageTextBlocksRoundTrip 验证 Layer 227 富文本（inputRichMessage 的
-// blocks 形态）经 send → 发送方 echo / getMessages / getRichMessage 全链路原样往返。
+// TestSendMessageRichMessageTextBlocksRoundTrip verifies Layer 227 rich text (the
+// inputRichMessage blocks form) round-trips verbatim through the whole chain:
+// send -> sender echo / getMessages / getRichMessage.
 func TestSendMessageRichMessageTextBlocksRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	r, owner, friend := newMediaTestRouter(t)
@@ -709,7 +721,7 @@ func TestSendMessageRichMessageTextBlocksRoundTrip(t *testing.T) {
 	}
 	assertRichTextBlocks(t, "send echo", rich)
 
-	// getMessages（发送方按 box id 拉取）也应带富文本。
+	// getMessages (the sender pulling by box id) should also carry the rich text.
 	got, err := r.onMessagesGetMessages(WithUserID(ctx, owner.ID), []tg.InputMessageClass{&tg.InputMessageID{ID: echo.ID}})
 	if err != nil {
 		t.Fatalf("get messages: %v", err)
@@ -721,7 +733,7 @@ func TestSendMessageRichMessageTextBlocksRoundTrip(t *testing.T) {
 	}
 	assertRichTextBlocks(t, "getMessages", rich)
 
-	// getRichMessage（按 peer+id 拉取完整富文本）应带富文本。
+	// getRichMessage (pulling the full rich text by peer+id) should carry the rich text.
 	gotRich, err := r.onMessagesGetRichMessage(WithUserID(ctx, owner.ID), &tg.MessagesGetRichMessageRequest{
 		Peer: &tg.InputPeerUser{UserID: friend.ID, AccessHash: friend.AccessHash},
 		ID:   echo.ID,
@@ -737,8 +749,9 @@ func TestSendMessageRichMessageTextBlocksRoundTrip(t *testing.T) {
 	assertRichTextBlocks(t, "getRichMessage", rich)
 }
 
-// TestSendMessageRichOnlyHeadingTableRoundTrip 覆盖 TDesktop rich editor 的真实发送形态：
-// messages.sendMessage 带 f_rich_message（标题与表格 blocks），但 message:string 为空。
+// TestSendMessageRichOnlyHeadingTableRoundTrip covers TDesktop rich editor's real
+// send shape: messages.sendMessage with f_rich_message (heading and table blocks)
+// but an empty message:string.
 func TestSendMessageRichOnlyHeadingTableRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	r, owner, friend := newMediaTestRouter(t)
@@ -909,8 +922,9 @@ func TestSaveDraftRichMessageRoundTrip(t *testing.T) {
 	assertRichTextBlocks(t, "draft", rich)
 }
 
-// TestGetRichMessageWrongPeerReturnsEmpty 验证 getRichMessage 的 peer 校验：用不匹配的 peer
-// 拉取应返回 messageEmpty（不跨会话泄漏）。
+// TestGetRichMessageWrongPeerReturnsEmpty verifies getRichMessage's peer
+// validation: pulling with a mismatched peer should return messageEmpty (no
+// cross-dialog leakage).
 func TestGetRichMessageWrongPeerReturnsEmpty(t *testing.T) {
 	ctx := context.Background()
 	r, owner, friend := newMediaTestRouter(t)
@@ -926,7 +940,7 @@ func TestGetRichMessageWrongPeerReturnsEmpty(t *testing.T) {
 	}
 	echo := newMessageFromUpdates(t, updates)
 
-	// 用 self peer（≠ 该消息盒的 peer=friend）拉取 → messageEmpty。
+	// Pull with the self peer (different from the message box's peer=friend) -> messageEmpty.
 	gotRich, err := r.onMessagesGetRichMessage(WithUserID(ctx, owner.ID), &tg.MessagesGetRichMessageRequest{
 		Peer: &tg.InputPeerSelf{},
 		ID:   echo.ID,
@@ -943,8 +957,9 @@ func TestGetRichMessageWrongPeerReturnsEmpty(t *testing.T) {
 	}
 }
 
-// TestSendMessageRichMessageEmbeddedPhoto 验证富文本内嵌图片：按 id 解析为媒体快照存储，
-// 投影时复用 tgPhoto 还原。
+// TestSendMessageRichMessageEmbeddedPhoto verifies an embedded image in rich
+// text: it is resolved by id and stored as a media snapshot, then restored via
+// tgPhoto during projection.
 func TestSendMessageRichMessageEmbeddedPhoto(t *testing.T) {
 	ctx := context.Background()
 	r, owner, friend := newMediaTestRouter(t)
@@ -1043,7 +1058,18 @@ func TestRichMessageMediaClosureResolvesBlockReferences(t *testing.T) {
 		},
 	}
 
-	rich, err := r.domainRichMessageFromInput(ctx, &tg.InputRichMessage{Blocks: blocks})
+	rich, err := r.domainRichMessageFromInput(ctx, &tg.InputRichMessage{
+		Blocks: blocks,
+		Photos: []tg.InputPhotoClass{
+			&tg.InputPhoto{ID: 889, AccessHash: 989},
+			&tg.InputPhoto{ID: 890, AccessHash: 990},
+			&tg.InputPhoto{ID: 891, AccessHash: 991},
+		},
+		Documents: []tg.InputDocumentClass{
+			&tg.InputDocument{ID: 990, AccessHash: 1090},
+			&tg.InputDocument{ID: 991, AccessHash: 1091},
+		},
+	})
 	if err != nil {
 		t.Fatalf("resolve block media closure: %v", err)
 	}
@@ -1068,6 +1094,81 @@ func TestRichMessageMediaClosureRejectsUnknownReference(t *testing.T) {
 	}
 }
 
+func TestRichMessageMediaReferencesRequireMatchingAccessHash(t *testing.T) {
+	ctx := context.Background()
+	r, _, _ := newMediaTestRouter(t)
+	files := r.deps.Files.(*fakeFiles)
+	files.photos[901] = domain.Photo{
+		ID: 901, AccessHash: 42, DCID: 2,
+		Sizes: []domain.PhotoSize{{Kind: domain.PhotoSizeKindDefault, Type: "x", W: 800, H: 600, Size: 123}},
+	}
+	files.docs[902] = domain.Document{
+		ID: 902, AccessHash: 43, DCID: 2, MimeType: "video/mp4", Size: 456,
+	}
+	photoBlocks := []tg.PageBlockClass{
+		&tg.PageBlockParagraph{Text: &tg.TextPlain{Text: "see photo"}},
+		&tg.PageBlockPhoto{PhotoID: 901, Caption: richEmptyCaption()},
+	}
+	videoBlocks := []tg.PageBlockClass{
+		&tg.PageBlockParagraph{Text: &tg.TextPlain{Text: "see video"}},
+		&tg.PageBlockVideo{VideoID: 902, Caption: richEmptyCaption()},
+	}
+	for _, tc := range []struct {
+		name  string
+		input *tg.InputRichMessage
+		want  string
+	}{
+		{
+			name:  "photo block without input photo",
+			input: &tg.InputRichMessage{Blocks: photoBlocks},
+			want:  "PHOTO_INVALID",
+		},
+		{
+			name: "photo with zero access hash",
+			input: &tg.InputRichMessage{
+				Blocks: photoBlocks,
+				Photos: []tg.InputPhotoClass{&tg.InputPhoto{ID: 901}},
+			},
+			want: "PHOTO_INVALID",
+		},
+		{
+			name: "photo with wrong access hash",
+			input: &tg.InputRichMessage{
+				Blocks: photoBlocks,
+				Photos: []tg.InputPhotoClass{&tg.InputPhoto{ID: 901, AccessHash: 99}},
+			},
+			want: "PHOTO_INVALID",
+		},
+		{
+			name:  "document block without input document",
+			input: &tg.InputRichMessage{Blocks: videoBlocks},
+			want:  "MEDIA_INVALID",
+		},
+		{
+			name: "document with wrong access hash",
+			input: &tg.InputRichMessage{
+				Blocks:    videoBlocks,
+				Documents: []tg.InputDocumentClass{&tg.InputDocument{ID: 902, AccessHash: 99}},
+			},
+			want: "MEDIA_INVALID",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := r.domainRichMessageFromInput(ctx, tc.input); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %s", err, tc.want)
+			}
+		})
+	}
+	rich, err := r.domainRichMessageFromInput(ctx, &tg.InputRichMessage{
+		Blocks:    photoBlocks,
+		Photos:    []tg.InputPhotoClass{&tg.InputPhoto{ID: 901, AccessHash: 42}},
+		Documents: []tg.InputDocumentClass{},
+	})
+	if err != nil || len(rich.Photos) != 1 || rich.Photos[0].ID != 901 {
+		t.Fatalf("matching rich photo = %+v err=%v", rich, err)
+	}
+}
+
 func TestChannelRichPhotoHistoryExactLayerRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	r, owner, channel := newRichChannelTestRouter(t)
@@ -1085,8 +1186,9 @@ func TestChannelRichPhotoHistoryExactLayerRoundTrip(t *testing.T) {
 				&tg.PageBlockParagraph{Text: &tg.TextPlain{Text: "Android full-screen photo"}},
 				&tg.PageBlockPhoto{PhotoID: 889, Caption: richEmptyCaption()},
 			},
-			// Deliberately omit Photos: the PageBlock graph is the authoritative
-			// selection and the uploaded server object completes the output closure.
+			// The referenced photo must be backed by an input photo carrying its
+			// real access_hash; block ids alone are not an authorization capability.
+			Photos: []tg.InputPhotoClass{&tg.InputPhoto{ID: 889, AccessHash: 42}},
 		},
 	})
 	if err != nil {
@@ -1159,7 +1261,7 @@ func slicesEqual(got, want []int64) bool {
 	return true
 }
 
-// singleStoredMessage 从 messages.messages 取出唯一一条非空 *tg.Message。
+// singleStoredMessage extracts the single non-empty *tg.Message from messages.messages.
 func singleStoredMessage(t *testing.T, res tg.MessagesMessagesClass) *tg.Message {
 	t.Helper()
 	box, ok := res.(*tg.MessagesMessages)
@@ -1272,4 +1374,21 @@ func newRichDraftTestRouter(t *testing.T) (*Router, domain.User, domain.User) {
 		Files:   &fakeFiles{docs: map[int64]domain.Document{}, photos: map[int64]domain.Photo{}},
 	}, zaptest.NewLogger(t), clock.System)
 	return r, owner, friend
+}
+
+func TestStoredRichMessageExplicit229ProfileIsRetained(t *testing.T) {
+	blocks := []tg.PageBlockClass{&tg.PageBlockBlockquote{Collapsed: true, Text: &tg.TextPlain{Text: "stored 229"}, Caption: &tg.TextEmpty{}}}
+	var wire bin.Buffer
+	if err := tlprofile.EncodePageBlockVector(tlprofile.Profile229, blocks, &wire); err != nil {
+		t.Fatal(err)
+	}
+	rich := &domain.MessageRichMessage{BlocksLayer: 229, Blocks: wire.Copy()}
+	got, err := tgRichMessage(rich)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quote := got.Blocks[0].(*tg.PageBlockBlockquote)
+	if !quote.Collapsed || quote.Text.(*tg.TextPlain).Text != "stored 229" || rich.BlocksLayer != 229 {
+		t.Fatalf("229 snapshot changed: %+v", got)
+	}
 }

@@ -7,48 +7,32 @@ import (
 	"strings"
 )
 
-// loginCodeTemplateCodePlaceholder marks where the actual OTP code is
-// substituted into a (possibly admin-edited) login-code message template.
-// Unlike the old hardcoded "Login code: %s" format, the template body is no
-// longer fixed, so the substituted code's bold MessageEntity offset/length
-// must be computed dynamically from wherever the placeholder actually lands
-// -- see OfficialLoginCodeMessage. It must appear exactly once in any
-// template that reaches OfficialLoginCodeMessage (see
-// ValidateLoginCodeMessageTemplate): zero occurrences would silently drop
-// the code from the message entirely, and two-or-more is ambiguous about
-// which occurrence is "the" code.
+// loginCodeTemplateCodePlaceholder marks the position in a login-code message template that is replaced with the real verification code.
+// The template body is no longer the old hard-coded "Login code: %s", so the bold MessageEntity
+// offset/length of the code must be computed dynamically from the placeholder's actual position (see OfficialLoginCodeMessage).
+// Any template entering OfficialLoginCodeMessage must contain this placeholder exactly once
+// (see ValidateLoginCodeMessageTemplate): zero occurrences silently lose the code, and two or more
+// make it impossible to tell which one is the "real verification code".
 const loginCodeTemplateCodePlaceholder = "{{code}}"
 
-// DefaultLoginCodeMessageTemplate is the built-in, final-fallback copy for
-// the 777000 login-code delivery message. It is sent for every login code
-// regardless of delivery channel (phone SMS or email) -- see the
-// LoginCodeDeliveryStore implementations in internal/store/{postgres,memory},
-// which all pass the same code through unconditionally, and
-// internal/app/auth's recordLoginMessage (the new-account bootstrap path).
-// Unlike DefaultWelcomeMessage{Phone,Email}Template there is only one
-// template: the message never varies by channel. Supports {{server_name}}
-// (see RenderWelcomeMessageTemplate) and requires the {{code}} placeholder
-// exactly once (see ValidateLoginCodeMessageTemplate).
+// DefaultLoginCodeMessageTemplate is the built-in final fallback text for the 777000 login-code delivery message.
+// All login codes (SMS/email) share the same template, which does not vary by delivery channel. It supports the {{server_name}}
+// placeholder (see RenderWelcomeMessageTemplate) and must contain {{code}} exactly once
+// (see ValidateLoginCodeMessageTemplate).
 const DefaultLoginCodeMessageTemplate = `Login code: {{code}}. Do not give this code to anyone, even if they say they are from {{server_name}}!
 
 This code can be used to log in to your {{server_name}} account. We never ask it for anything else.
 
 If you didn't request this code by trying to log in on another device, simply ignore this message.`
 
-// ErrLoginCodeMessageTemplateMissingCode is returned when a candidate
-// login-code message template does not contain the {{code}} placeholder
-// exactly once -- see ValidateLoginCodeMessageTemplate. The admin-API layer
-// (cmd/telesrv-admin) must reject a save with this error outright rather
-// than silently accepting it: a template with zero {{code}} occurrences
-// would never deliver the actual OTP to the user at all.
+// ErrLoginCodeMessageTemplateMissingCode means a candidate login-code template does not contain
+// the {{code}} placeholder exactly once. The admin API layer must reject such a save outright rather than accept it silently:
+// zero occurrences mean the real verification code would never be delivered to the user.
 var ErrLoginCodeMessageTemplateMissingCode = errors.New("login code message template must contain the {{code}} placeholder exactly once")
 
-// ValidateLoginCodeMessageTemplate requires the {{code}} placeholder to
-// appear exactly once. Zero occurrences is a functional break (the OTP
-// itself would never reach the user), and two-or-more is ambiguous (which
-// occurrence gets the bold entity and the substitution?) -- both are
-// rejected outright, never silently patched around by e.g. appending the
-// code somewhere the admin didn't put it.
+// ValidateLoginCodeMessageTemplate requires the {{code}} placeholder to appear exactly once.
+// Zero is functionally broken (the code itself never reaches the user), and two or more is ambiguous
+// (which one is replaced and bolded?) — both are rejected outright, never silently patched.
 func ValidateLoginCodeMessageTemplate(template string) error {
 	if strings.Count(template, loginCodeTemplateCodePlaceholder) != 1 {
 		return ErrLoginCodeMessageTemplateMissingCode
@@ -56,24 +40,17 @@ func ValidateLoginCodeMessageTemplate(template string) error {
 	return nil
 }
 
-// ResolveLoginCodeMessageTemplate picks the final template body, in order:
-// an explicit admin-panel override (panelOverride, as stored raw in
-// identity.Info -- empty means "not configured"), then an explicit env-var
-// default (envDefault, empty means "not configured"), then the compiled-in
-// DefaultLoginCodeMessageTemplate. It is a pure function so the precedence
-// logic can be unit-tested without touching the identity store or config --
-// those live in internal/app/auth, which resolves this fresh on every
-// login-code delivery (never cached) so an admin-panel edit takes effect
-// immediately, mirroring ResolveWelcomeMessageTemplate. Unlike that
-// resolver there is no per-method branching: every login code, regardless
-// of delivery channel, uses the same template.
+// ResolveLoginCodeMessageTemplate picks the final template body by priority: an explicit admin-panel override
+// (panelOverride, stored verbatim in identity.Info, empty means unset) → an explicit environment-variable default
+// (envDefault, empty means unset) → the built-in DefaultLoginCodeMessageTemplate. A pure function,
+// for dependency-free testing of its priority without depending on the identity store / config. The caller (internal/app/auth)
+// resolves it live before each delivery (never cached), so admin-panel edits take effect immediately — consistent with
+// ResolveWelcomeMessageTemplate's semantics. The login-code template does not branch by channel.
 //
-// This does not itself validate the {{code}} placeholder -- callers that
-// persist an override (the admin API) must call
-// ValidateLoginCodeMessageTemplate before saving. OfficialLoginCodeMessage
-// re-validates whatever it resolves to anyway, as defense in depth against
-// an invalid value that reached here some other way (a hand-edited
-// identity.json, an out-of-band env var change).
+// This function itself does not validate the {{code}} placeholder — the caller that persists an override (the admin API) must
+// call ValidateLoginCodeMessageTemplate before saving. OfficialLoginCodeMessage validates the
+// resolved result again, as defense in depth against illegal values arriving by other routes (hand-edited identity.json,
+// out-of-range environment variables).
 func ResolveLoginCodeMessageTemplate(panelOverride, envDefault string) string {
 	if t := strings.TrimSpace(panelOverride); t != "" {
 		return panelOverride
@@ -116,13 +93,10 @@ type LoginCodeDeliveryResult struct {
 // Telegram's official notification account. Persistence assigns ID, UID and
 // Pts atomically.
 //
-// template is rendered ({{server_name}} substituted, then {{code}} replaced
-// with the actual code) and the resulting bold MessageEntity is positioned
-// dynamically from wherever {{code}} actually landed after substitution --
-// never assumed from a fixed prefix, since template is admin-editable (see
-// ValidateLoginCodeMessageTemplate). A template that is empty or fails
-// validation falls back to DefaultLoginCodeMessageTemplate instead of ever
-// shipping a message with no code in it.
+// The template is rendered first ({{server_name}} replaced, then {{code}} replaced with the real code),
+// and the bold MessageEntity is located dynamically from the actual position of {{code}} after replacement — never assuming a fixed prefix,
+// because the template can be edited by an admin (see ValidateLoginCodeMessageTemplate). When the template is empty or
+// fails validation it falls back to DefaultLoginCodeMessageTemplate and never delivers a message with no code.
 func OfficialLoginCodeMessage(userID int64, template, code string, date int) (Message, error) {
 	if userID <= 0 || IsSystemUserID(userID) || strings.TrimSpace(code) == "" || len(code) > 64 || date < 0 || date > math.MaxInt32 {
 		return Message{}, fmt.Errorf("%w: user=%d code_length=%d date=%d", ErrLoginCodeDeliveryInvalid, userID, len(code), date)
@@ -133,11 +107,9 @@ func OfficialLoginCodeMessage(userID int64, template, code string, date int) (Me
 	rendered := RenderWelcomeMessageTemplate(template)
 	idx := strings.Index(rendered, loginCodeTemplateCodePlaceholder)
 	if idx < 0 {
-		// Unreachable in practice: template was just validated (or is the
-		// compiled-in default) to contain the placeholder exactly once, and
-		// {{server_name}} substitution cannot remove or relocate an
-		// unrelated placeholder. Guarded anyway rather than ever ship a
-		// message silently missing its code.
+		// Actually unreachable: the template was just validated (or is the built-in default) guaranteeing the placeholder exactly once,
+		// and the {{server_name}} replacement never removes or moves an unrelated placeholder. Still defensive,
+		// never delivering a message that silently lost the code.
 		rendered = DefaultLoginCodeMessageTemplate
 		idx = strings.Index(rendered, loginCodeTemplateCodePlaceholder)
 	}

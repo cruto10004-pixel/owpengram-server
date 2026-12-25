@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -1324,7 +1325,6 @@ func TestValidateTelegramLoginConfigRejectsUnsafeOrUnboundedSettings(t *testing.
 		{name: "id token ttl too long", mutate: func(c *Config) { c.TelegramLoginIDTokenTTL = 25 * time.Hour }},
 		{name: "retention too short", mutate: func(c *Config) { c.TelegramLoginRetention = 59 * time.Minute }},
 		{name: "sweep unbounded", mutate: func(c *Config) { c.TelegramLoginSweepBatch = 1001 }},
-		{name: "invalid proxy CIDR", mutate: func(c *Config) { c.TelegramLoginTrustedProxyCIDRs = []string{"10.0.0.0/33"} }},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1332,6 +1332,32 @@ func TestValidateTelegramLoginConfigRejectsUnsafeOrUnboundedSettings(t *testing.
 			tc.mutate(&cfg)
 			if err := validateTelegramLoginConfig(cfg); err == nil {
 				t.Fatal("unsafe Telegram Login config was accepted")
+			}
+		})
+	}
+}
+
+func TestValidateTrustedProxyConfigRejectsInvalidCIDRs(t *testing.T) {
+	valid := Config{
+		TelegramLoginTrustedProxyCIDRs: []string{"127.0.0.0/8", "10.0.0.0/8"},
+		TrustedProxyCIDRs:              []string{"::1/128", "192.0.2.0/24"},
+	}
+	if err := validateTrustedProxyConfig(valid); err != nil {
+		t.Fatalf("valid config: %v", err)
+	}
+	tests := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{name: "invalid telegram login proxy CIDR", mutate: func(c *Config) { c.TelegramLoginTrustedProxyCIDRs = []string{"10.0.0.0/33"} }},
+		{name: "invalid trusted proxy CIDR", mutate: func(c *Config) { c.TrustedProxyCIDRs = []string{"not-a-cidr"} }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := valid
+			tc.mutate(&cfg)
+			if err := validateTrustedProxyConfig(cfg); err == nil {
+				t.Fatal("invalid trusted proxy CIDR was accepted")
 			}
 		})
 	}
@@ -1359,6 +1385,180 @@ func TestLoadRejectsInvalidPublicBaseURL(t *testing.T) {
 
 	if _, err := Load(); err == nil {
 		t.Fatal("Load succeeded with a query-bearing public base URL")
+	}
+}
+
+func TestLoadCustomFragmentPublicBaseURL(t *testing.T) {
+	disableDefaultConfigFile(t)
+	t.Setenv("TELESRV_PUBLIC_BASE_URL", "https://links.example.test")
+	t.Setenv("TELESRV_CUSTOM_FRAGMENT_PUBLIC_BASE_URL", "https://fragment.example.test")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.CustomFragmentPublicBaseURL != "https://fragment.example.test" {
+		t.Fatalf("CustomFragmentPublicBaseURL = %q", cfg.CustomFragmentPublicBaseURL)
+	}
+}
+
+func TestLoadCustomFragmentABI(t *testing.T) {
+	disableDefaultConfigFile(t)
+	t.Setenv("TELESRV_CUSTOM_FRAGMENT_ABI", "v2")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := cfg.CustomFragmentABI.String(); got != "v2" {
+		t.Fatalf("CustomFragmentABI = %q, want v2", got)
+	}
+
+	t.Setenv("TELESRV_CUSTOM_FRAGMENT_ABI", "nope")
+	if _, err := Load(); err == nil {
+		t.Fatal("unknown CustomFragment ABI was accepted")
+	}
+}
+
+func TestLoadTONDefaultsOffline(t *testing.T) {
+	disableDefaultConfigFile(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.TONEnabled {
+		t.Fatal("TON must be disabled by default")
+	}
+	if cfg.TON.Network != "mainnet" || !cfg.TON.UsePublicPool {
+		t.Fatalf("unexpected default TON config: %+v", cfg.TON)
+	}
+}
+
+func TestLoadTONEnabledParsesEverything(t *testing.T) {
+	disableDefaultConfigFile(t)
+	t.Setenv("TELESRV_TON_ENABLE", "1")
+	t.Setenv("TELESRV_WALLET_STATE_DIR", t.TempDir())
+	t.Setenv("TELESRV_TON_NETWORK", "testnet")
+	t.Setenv("TELESRV_TON_USE_PUBLIC_POOL", "0")
+	t.Setenv("TELESRV_TON_LITESERVERS", "127.0.0.1:4443=Zm9vYmFy, [::1]:4444=YmFy")
+	t.Setenv("TELESRV_TON_GAS_FORWARD_NANOTON", "1000000")
+	t.Setenv("TELESRV_TON_GAS_SEND_MODE", "1")
+	t.Setenv("TELESRV_TON_GAS_BOUNCE", "0")
+	t.Setenv("TELESRV_TON_GAS_EXPIRY", "2m")
+	t.Setenv("TELESRV_TON_GAS_MAX_FEE_NANOTON", "20000000")
+	t.Setenv("TELESRV_TON_STAKING_POOL", "0:0000000000000000000000000000000000000000000000000000000000000000")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.TONEnabled {
+		t.Fatal("TONEnabled = false")
+	}
+	if cfg.TON.StakingPoolAddress == "" {
+		t.Fatal("staking pool address was not parsed")
+	}
+	if cfg.TON.Network != "testnet" || cfg.TON.UsePublicPool || len(cfg.TON.Liteservers) != 2 {
+		t.Fatalf("unexpected network config: %+v", cfg.TON)
+	}
+	if cfg.TON.Liteservers[1].Address != "[::1]:4444" || cfg.TON.Liteservers[1].PublicKey != "YmFy" {
+		t.Fatalf("unexpected second endpoint: %+v", cfg.TON.Liteservers[1])
+	}
+	gas := cfg.TON.Gas
+	if gas.ForwardNanoton != 1_000_000 || gas.SendMode != 1 || gas.Bounce || gas.Expiry != 2*time.Minute || gas.MaxFeeNanoton != 20_000_000 {
+		t.Fatalf("unexpected gas policy: %+v", gas)
+	}
+}
+
+func TestLoadTONGiftMarketABI(t *testing.T) {
+	disableDefaultConfigFile(t)
+	t.Setenv("TELESRV_TON_ENABLE", "1")
+	t.Setenv("TELESRV_WALLET_STATE_DIR", t.TempDir())
+	t.Setenv("TELESRV_TON_GIFT_MARKET_ABI", "v2")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := cfg.TON.GiftMarketABI.String(); got != "v2" {
+		t.Fatalf("GiftMarketABI = %q, want v2", got)
+	}
+
+	t.Setenv("TELESRV_TON_GIFT_MARKET_ABI", "nonsense")
+	if _, err := Load(); err == nil {
+		t.Fatal("unknown TON gift market ABI was accepted")
+	}
+}
+
+func TestLoadTONAuctionConfig(t *testing.T) {
+	disableDefaultConfigFile(t)
+	t.Setenv("TELESRV_TON_ENABLE", "1")
+	t.Setenv("TELESRV_WALLET_STATE_DIR", t.TempDir())
+	t.Setenv("TELESRV_TON_AUCTION_ADDRESS", "0:0000000000000000000000000000000000000000000000000000000000000000")
+	t.Setenv("TELESRV_TON_AUCTION_OPEN_VALUE_NANOTON", "123")
+	t.Setenv("TELESRV_TON_AUCTION_OWNER_USER_ID", "42")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.TON.AuctionAddress == "" {
+		t.Fatal("auction address was not parsed")
+	}
+	if cfg.TON.AuctionOpenValueNanoton != 123 {
+		t.Fatalf("AuctionOpenValueNanoton = %d, want 123", cfg.TON.AuctionOpenValueNanoton)
+	}
+	if cfg.TONAuctionOwnerUserID != 42 {
+		t.Fatalf("TONAuctionOwnerUserID = %d, want 42", cfg.TONAuctionOwnerUserID)
+	}
+}
+
+func TestLoadTONOfflineOnlyWhenEnabled(t *testing.T) {
+	disableDefaultConfigFile(t)
+	t.Setenv("TELESRV_TON_OFFLINE", "1")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.TONOffline {
+		t.Fatal("TON_OFFLINE must not take effect while TON is disabled")
+	}
+	t.Setenv("TELESRV_TON_ENABLE", "1")
+	t.Setenv("TELESRV_WALLET_STATE_DIR", t.TempDir())
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.TONOffline {
+		t.Fatal("TON_OFFLINE not parsed")
+	}
+}
+
+func TestLoadTONRejectsBadValues(t *testing.T) {
+	tests := []struct {
+		name string
+		env  map[string]string
+	}{
+		{name: "enable without wallet dir", env: map[string]string{"TELESRV_TON_ENABLE": "1"}},
+		{name: "unknown network", env: map[string]string{"TELESRV_TON_NETWORK": "devnet"}},
+		{name: "self hosted without servers", env: map[string]string{"TELESRV_TON_USE_PUBLIC_POOL": "0"}},
+		{name: "bad liteserver", env: map[string]string{"TELESRV_TON_LITESERVERS": "no-port"}},
+		{name: "non-numeric gas", env: map[string]string{"TELESRV_TON_GAS_FORWARD_NANOTON": "lots"}},
+		{name: "send mode out of range", env: map[string]string{"TELESRV_TON_GAS_SEND_MODE": "256"}},
+		{name: "carry all balance", env: map[string]string{"TELESRV_TON_GAS_SEND_MODE": "128"}},
+		{name: "fee above cap", env: map[string]string{"TELESRV_TON_GAS_MAX_FEE_NANOTON": "9999999999"}},
+		{name: "expiry too long", env: map[string]string{"TELESRV_TON_GAS_EXPIRY": "1h"}},
+		{name: "bad staking pool", env: map[string]string{"TELESRV_TON_STAKING_POOL": "not-an-address"}},
+		{name: "bad auction address", env: map[string]string{"TELESRV_TON_AUCTION_ADDRESS": "not-an-address"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			disableDefaultConfigFile(t)
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			if _, err := Load(); err == nil {
+				t.Fatalf("Load succeeded with %v", tc.env)
+			}
+		})
 	}
 }
 
@@ -1442,6 +1642,191 @@ func TestLoadRejectsNonTelesrvConfigKeys(t *testing.T) {
 
 	if _, err := Load(); err == nil {
 		t.Fatal("Load succeeded with unsupported config key, want error")
+	}
+}
+
+func TestValidateStarGiftConfigRejectsNegativeInternalTONGrant(t *testing.T) {
+	cfg := Config{
+		StarGiftSweepInterval:         time.Second,
+		StarGiftSweepBatch:            1,
+		StarGiftTONStartingGrant:      -1,
+		StarGiftStarsProceedsPermille: 1000,
+		StarGiftTONProceedsPermille:   1000,
+	}
+	if err := validateStarGiftConfig(cfg); err == nil {
+		t.Fatal("negative internal TON starting grant was accepted")
+	}
+}
+
+// With no endpoint configured it must be allowed: the session list continuing to return the "Unknown"
+// placeholder text is the expected behavior when disabled and should not keep the service from starting.
+func TestValidateGeoIPConfigAllowsDisabledBackend(t *testing.T) {
+	if err := validateGeoIPConfig(Config{}); err != nil {
+		t.Fatalf("empty GeoIP config: %v", err)
+	}
+	// An all-blank list is equivalent to disabled and should not stall the service in startup validation.
+	if err := validateGeoIPConfig(Config{GeoIPEndpoints: []string{"   ", ""}}); err != nil {
+		t.Fatalf("blank GeoIP endpoints: %v", err)
+	}
+}
+
+func TestValidateGeoIPConfigRejectsUnusableSettings(t *testing.T) {
+	valid := Config{
+		GeoIPEndpoints:          []string{"https://reallyfreegeoip.org/json/{ip}", "https://api.ipapi.is/?q={ip}"},
+		GeoIPTimeout:            2 * time.Second,
+		GeoIPConcurrency:        4,
+		GeoIPCacheTTL:           24 * time.Hour,
+		GeoIPNegativeTTL:        5 * time.Minute,
+		GeoIPCacheSize:          4096,
+		GeoIPRateLimitThreshold: 3,
+		GeoIPRateLimitCooldown:  2 * time.Minute,
+		GeoIPDownThreshold:      2,
+		GeoIPDownCooldown:       30 * time.Second,
+	}
+	if err := validateGeoIPConfig(valid); err != nil {
+		t.Fatalf("valid GeoIP config: %v", err)
+	}
+	tests := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		// Any bad entry in the failover chain must be reported at startup, rather than waiting for some session
+		// list to discover that the backend behind it is never asked.
+		{name: "missing placeholder", mutate: func(c *Config) { c.GeoIPEndpoints[1] = "https://geo.example.test/json" }},
+		{name: "unsupported scheme", mutate: func(c *Config) { c.GeoIPEndpoints[0] = "ftp://geo.example.test/json/{ip}" }},
+		{name: "missing host", mutate: func(c *Config) { c.GeoIPEndpoints[0] = "https:///json/{ip}" }},
+		{name: "zero timeout", mutate: func(c *Config) { c.GeoIPTimeout = 0 }},
+		// Upstreams respond normally in 0.6~1.3s; allowing 10s or more is basically a mis-set value (e.g. parsed
+		// as a duration string), in which case every resolution batch burns the whole budget before falling back to Unknown.
+		{name: "timeout beyond budget", mutate: func(c *Config) { c.GeoIPTimeout = 30 * time.Second }},
+		{name: "unbounded concurrency", mutate: func(c *Config) { c.GeoIPConcurrency = 33 }},
+		{name: "zero concurrency", mutate: func(c *Config) { c.GeoIPConcurrency = 0 }},
+		// The negative cache must be markedly shorter than the positive cache: matching it equals locking that IP until the next day on a single rate limit.
+		{name: "negative ttl not shorter", mutate: func(c *Config) { c.GeoIPNegativeTTL = c.GeoIPCacheTTL }},
+		{name: "zero negative ttl", mutate: func(c *Config) { c.GeoIPNegativeTTL = 0 }},
+		{name: "unbounded cache", mutate: func(c *Config) { c.GeoIPCacheSize = 1_000_001 }},
+		{name: "zero rate limit threshold", mutate: func(c *Config) { c.GeoIPRateLimitThreshold = 0 }},
+		{name: "cooldown too long", mutate: func(c *Config) { c.GeoIPRateLimitCooldown = 2 * time.Hour }},
+		{name: "zero down threshold", mutate: func(c *Config) { c.GeoIPDownThreshold = 0 }},
+		// A brief flicker should not keep a backend offline longer than the quota window.
+		{name: "down cooldown longer than rate limit", mutate: func(c *Config) { c.GeoIPDownCooldown = c.GeoIPRateLimitCooldown + time.Second }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := valid
+			cfg.GeoIPEndpoints = append([]string(nil), valid.GeoIPEndpoints...)
+			tc.mutate(&cfg)
+			if err := validateGeoIPConfig(cfg); err == nil {
+				t.Fatal("unusable GeoIP config was accepted")
+			}
+		})
+	}
+}
+
+// The backend-chain order is the failover order and must be preserved as-is. Duplicates are left for the parse layer to deduplicate and should not error here.
+func TestLoadGeoIPEndpointsPreservesFailoverOrder(t *testing.T) {
+	disableDefaultConfigFile(t)
+	t.Setenv("TELESRV_GEOIP_ENDPOINTS", "https://a.example/json/{ip}, https://b.example/json/{ip},https://c.example/json/{ip}")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := []string{
+		"https://a.example/json/{ip}",
+		"https://b.example/json/{ip}",
+		"https://c.example/json/{ip}",
+	}
+	if len(cfg.GeoIPEndpoints) != len(want) {
+		t.Fatalf("GeoIPEndpoints = %v, want %v", cfg.GeoIPEndpoints, want)
+	}
+	for i := range want {
+		if cfg.GeoIPEndpoints[i] != want[i] {
+			t.Fatalf("GeoIPEndpoints[%d] = %q, want %q", i, cfg.GeoIPEndpoints[i], want[i])
+		}
+	}
+}
+
+func TestLoadAccountRatingDefaults(t *testing.T) {
+	disableDefaultConfigFile(t)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.RatingEnabled {
+		t.Fatal("RatingEnabled = false, want the feature on by default")
+	}
+	if cfg.RatingPendingDelay != 24*time.Hour || cfg.RatingRecomputeInterval != 15*time.Minute ||
+		cfg.RatingRecomputeBatch != 500 || cfg.RatingStaleAfter != 6*time.Hour {
+		t.Fatalf("rating worker defaults = %v/%v/%d/%v, want 24h/15m/500/6h",
+			cfg.RatingPendingDelay, cfg.RatingRecomputeInterval, cfg.RatingRecomputeBatch, cfg.RatingStaleAfter)
+	}
+	if got, want := cfg.AccountRatingWeights(), domain.DefaultAccountRatingWeights(); got != want {
+		t.Fatalf("rating weights = %#v, want the domain defaults %#v", got, want)
+	}
+	if cfg.CollectibleUsernameURLTemplate != "" {
+		t.Fatalf("CollectibleUsernameURLTemplate = %q, want empty (derived from the public base URL)",
+			cfg.CollectibleUsernameURLTemplate)
+	}
+}
+
+func TestLoadAccountRatingOverrides(t *testing.T) {
+	disableDefaultConfigFile(t)
+	t.Setenv("TELESRV_RATING_ENABLED", "false")
+	t.Setenv("TELESRV_RATING_PENDING_DELAY", "1h")
+	t.Setenv("TELESRV_RATING_RECOMPUTE_INTERVAL", "90s")
+	t.Setenv("TELESRV_RATING_RECOMPUTE_BATCH", "42")
+	t.Setenv("TELESRV_RATING_STALE_AFTER", "30m")
+	t.Setenv("TELESRV_RATING_WEIGHT_STARS_RECEIVED_PERMILLE", "500")
+	t.Setenv("TELESRV_RATING_WEIGHT_MESSAGE_SENT", "0")
+	t.Setenv("TELESRV_RATING_ACTIVITY_CAP", "0")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.RatingEnabled {
+		t.Fatal("RatingEnabled = true, want the explicit override")
+	}
+	weights := cfg.AccountRatingWeights()
+	if weights.StarsReceivedPermille != 500 || weights.PerMessageSent != 0 || weights.ActivityCap != 0 {
+		t.Fatalf("weights = %#v, want the overridden values", weights)
+	}
+	if weights.StarsSpentPermille != domain.DefaultAccountRatingWeights().StarsSpentPermille {
+		t.Fatalf("unset weight = %d, want the domain default", weights.StarsSpentPermille)
+	}
+	if cfg.RatingPendingDelay != time.Hour || cfg.RatingRecomputeInterval != 90*time.Second ||
+		cfg.RatingRecomputeBatch != 42 || cfg.RatingStaleAfter != 30*time.Minute {
+		t.Fatalf("rating worker overrides = %v/%v/%d/%v",
+			cfg.RatingPendingDelay, cfg.RatingRecomputeInterval, cfg.RatingRecomputeBatch, cfg.RatingStaleAfter)
+	}
+}
+
+func TestLoadRejectsInvalidAccountRatingConfig(t *testing.T) {
+	tests := []struct {
+		name  string
+		key   string
+		value string
+	}{
+		{name: "negative stars weight", key: "TELESRV_RATING_WEIGHT_STARS_RECEIVED_PERMILLE", value: "-1"},
+		{name: "negative moderation weight", key: "TELESRV_RATING_WEIGHT_MODERATION_CASE", value: "-150"},
+		{name: "negative scam penalty", key: "TELESRV_RATING_WEIGHT_SCAM_PENALTY", value: "-1"},
+		{name: "negative activity cap", key: "TELESRV_RATING_ACTIVITY_CAP", value: "-5000"},
+		{name: "negative pending delay", key: "TELESRV_RATING_PENDING_DELAY", value: "-1h"},
+		{name: "zero recompute interval", key: "TELESRV_RATING_RECOMPUTE_INTERVAL", value: "0s"},
+		{name: "zero stale horizon", key: "TELESRV_RATING_STALE_AFTER", value: "0s"},
+		{name: "zero recompute batch", key: "TELESRV_RATING_RECOMPUTE_BATCH", value: "0"},
+		{name: "oversized recompute batch", key: "TELESRV_RATING_RECOMPUTE_BATCH", value: "20000"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			disableDefaultConfigFile(t)
+			t.Setenv(test.key, test.value)
+			if _, err := Load(); err == nil {
+				t.Fatalf("Load accepted invalid %s=%s", test.key, test.value)
+			}
+		})
 	}
 }
 
@@ -1715,6 +2100,26 @@ func TestLoadRejectsInvalidAdminRBACConfig(t *testing.T) {
 	}
 }
 
+func TestLoadStatsRetentionBounds(t *testing.T) {
+	disableDefaultConfigFile(t)
+	for _, raw := range []string{"1487h", "8761h"} {
+		t.Run(raw, func(t *testing.T) {
+			t.Setenv("TELESRV_STATS_RETENTION", raw)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), "TELESRV_STATS_RETENTION") {
+				t.Fatalf("Load(%s) err = %v, want TELESRV_STATS_RETENTION rejection", raw, err)
+			}
+		})
+	}
+	t.Setenv("TELESRV_STATS_RETENTION", "2160h")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load(90d): %v", err)
+	}
+	if cfg.StatsRetention != 90*24*time.Hour {
+		t.Fatalf("StatsRetention = %v, want 90d", cfg.StatsRetention)
+	}
+}
+
 func writeConfigFile(t *testing.T, path, body string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
@@ -1725,4 +2130,67 @@ func writeConfigFile(t *testing.T, path, body string) {
 func disableDefaultConfigFile(t *testing.T) {
 	t.Helper()
 	t.Setenv("TELESRV_CONFIG", "")
+}
+
+func TestWebhookPrivateNetworksRequireExplicitOptIn(t *testing.T) {
+	disableDefaultConfigFile(t)
+	t.Setenv("TELESRV_BOT_API_WEBHOOK_ALLOW_PRIVATE_NETWORKS", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BotAPIWebhookAllowPrivateNetworks {
+		t.Fatal("private webhook networks enabled by default")
+	}
+	t.Setenv("TELESRV_BOT_API_WEBHOOK_ALLOW_PRIVATE_NETWORKS", "true")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.BotAPIWebhookAllowPrivateNetworks {
+		t.Fatal("explicit private webhook opt-in ignored")
+	}
+}
+
+// TELESRV_NEWS_FEED gates an access policy, so an unrecognised value must fail
+// startup rather than silently enabling the News surface.
+func TestNewsFeedModeStrictParse(t *testing.T) {
+	disableDefaultConfigFile(t)
+	t.Setenv("TELESRV_NEWS_FEED", "premimum") // typo
+	if _, err := Load(); err == nil {
+		t.Fatal("Load accepted an invalid TELESRV_NEWS_FEED, want an error")
+	}
+	t.Setenv("TELESRV_NEWS_FEED", "premium")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.NewsFeed != domain.NewsFeedPremium {
+		t.Fatalf("NewsFeed = %q, want premium", cfg.NewsFeed)
+	}
+	t.Setenv("TELESRV_NEWS_FEED", "")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load(unset): %v", err)
+	}
+	if cfg.NewsFeed != domain.NewsFeedEnabled {
+		t.Fatalf("NewsFeed(unset) = %q, want enabled", cfg.NewsFeed)
+	}
+}
+
+// SIM-bind requires the development provider (the bind verifies the fixed dev
+// code), so the combination is rejected rather than silently degraded.
+func TestSIMBindRequiresDevelopmentProvider(t *testing.T) {
+	disableDefaultConfigFile(t)
+	t.Setenv("TELESRV_SIM_BIND_ENABLE", "true")
+	t.Setenv("TELESRV_PHONE_CODE_DELIVERY_PROVIDER", "webhook")
+	t.Setenv("TELESRV_OTP_WEBHOOK_URL", "https://example.com/otp")
+	t.Setenv("TELESRV_OTP_WEBHOOK_SECRET", "test-secret")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "TELESRV_SIM_BIND_ENABLE") {
+		t.Fatalf("Load(sim bind, webhook) err = %v, want a SIM_BIND_ENABLE rejection", err)
+	}
+	t.Setenv("TELESRV_PHONE_CODE_DELIVERY_PROVIDER", "development")
+	if _, err := Load(); err != nil {
+		t.Fatalf("Load(sim bind, development): %v", err)
+	}
 }

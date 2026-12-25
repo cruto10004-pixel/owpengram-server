@@ -6,7 +6,16 @@ import (
 	"telesrv/internal/domain"
 )
 
+// onChannelsToggleForum applies channels.toggleForum. Layer 233 adds the
+// required sidebar layout flag, but the server models only the list and tabs
+// layouts and never emits channel.forum_sidebar. Enabling a forum with the
+// sidebar layout therefore fails closed before any write instead of silently
+// storing another layout. Historical profiles arrive with sidebar=false (the
+// td default), and disabling a forum ignores the layout flags, as it does tabs.
 func (r *Router) onChannelsToggleForum(ctx context.Context, req *tg.ChannelsToggleForumRequest) (tg.UpdatesClass, error) {
+	if req.Enabled && req.Sidebar {
+		return nil, notImplementedErr()
+	}
 	return r.applyChannelAdminStateMutation(ctx, req.Channel, func(ctx context.Context, userID, channelID int64) (domain.Channel, error) {
 		return r.deps.Channels.SetForum(ctx, userID, channelID, req.Enabled, req.Tabs)
 	})
@@ -76,26 +85,10 @@ func (r *Router) onMessagesUpdatePinnedMessage(ctx context.Context, req *tg.Mess
 	if peer.Type != domain.PeerTypeChannel || peer.ID == 0 {
 		return nil, peerIDInvalidErr()
 	}
-	res, err := r.deps.Channels.UpdatePinnedMessage(ctx, userID, domain.UpdateChannelPinnedMessageRequest{
-		UserID:    userID,
-		ChannelID: peer.ID,
-		MessageID: req.ID,
-		Pinned:    !req.Unpin,
-		Silent:    req.Silent,
-		Date:      int(r.clock.Now().Unix()),
-	})
+	_, updates, err := r.applyChannelSetPinned(ctx, userID, peer.ID, req.ID, !req.Unpin, req.Silent)
 	if err != nil {
 		return nil, channelAdminErr(err)
 	}
-	r.invalidateRPCProjectionForChannel(res.Channel.ID)
-	updates := r.channelPinnedUpdates(userID, res)
-	// pin fan-out 异步化（设计 Phase 0），与已异步的 unpinAll(channels_stubs.go) 对齐。
-	// builder 无 Users 数组（仅 pinned update + ChatMin），无需 owner 预热。pin 的真实变更由
-	// UpdatePinnedChannelMessages{pts} 承载、可经 getChannelDifference 兜底，bundled 的无 pts
-	// UpdateChannel 对 pin 冗余（pts payload 已含变更），丢弃无害——与 unpinAll 取舍一致。
-	r.enqueueChannelFanout(ctx, channelFanoutMessageBox, userID, res.Channel.ID, res.Event.Pts, res.Recipients, func(_ context.Context, viewerUserID int64) *tg.Updates {
-		return r.channelPinnedUpdates(viewerUserID, res)
-	})
 	return updates, nil
 }
 

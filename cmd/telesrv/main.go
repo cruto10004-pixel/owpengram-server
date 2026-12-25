@@ -1,8 +1,11 @@
-// Command telesrv 是基于 gotd/td 的 Telegram-like server（第一兼容目标：Telegram Desktop）。
+// Command telesrv is a Telegram-like server based on gotd/td (first compatibility target: Telegram Desktop).
 package main
 
 import (
 	"context"
+	"crypto/x509"
+	"errors"
+	"flag"
 	"fmt"
 	"net"
 	"net/http"
@@ -19,9 +22,10 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 
-	"github.com/owpengram/owpengram-td/clock"
-	"github.com/owpengram/owpengram-td/exchange"
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/clock"
+	"github.com/iamxvbaba/td/exchange"
+	"github.com/iamxvbaba/td/tg"
+	"github.com/xssnick/tonutils-go/tvm/cell"
 
 	adminapp "telesrv/internal/admin"
 	"telesrv/internal/adminapi"
@@ -49,43 +53,60 @@ import (
 	"telesrv/internal/app/maintenance"
 	messageapp "telesrv/internal/app/messages"
 	moderationapp "telesrv/internal/app/moderation"
+	nameauctionapp "telesrv/internal/app/nameauction"
+	onrampapp "telesrv/internal/app/onramp"
 	passkeyapp "telesrv/internal/app/passkey"
+	paymentproviders "telesrv/internal/app/paymentproviders"
 	phoneapp "telesrv/internal/app/phone"
 	pollsapp "telesrv/internal/app/polls"
 	premiumapp "telesrv/internal/app/premium"
 	privacyapp "telesrv/internal/app/privacy"
 	ratingapp "telesrv/internal/app/rating"
 	secretchatapp "telesrv/internal/app/secretchat"
-	stargiftsapp "telesrv/internal/app/stargifts"
-	starsapp "telesrv/internal/app/stars"
+	simbindapp "telesrv/internal/app/simbind"
+	"telesrv/internal/app/stargifts"
+	"telesrv/internal/app/stars"
 	storiesapp "telesrv/internal/app/stories"
 	telegramloginapp "telesrv/internal/app/telegramlogin"
 	themesapp "telesrv/internal/app/themes"
+	tonconnectapp "telesrv/internal/app/tonconnect"
+	transcriptionapp "telesrv/internal/app/transcription"
 	translationapp "telesrv/internal/app/translation"
 	"telesrv/internal/app/updates"
 	usernamesapp "telesrv/internal/app/usernames"
 	"telesrv/internal/app/userprojection"
 	"telesrv/internal/app/users"
 	verificationapp "telesrv/internal/app/verification"
+	walletapp "telesrv/internal/app/wallet"
 	welcomemessagesapp "telesrv/internal/app/welcomemessages"
 	"telesrv/internal/botapi"
 	"telesrv/internal/branding"
 	"telesrv/internal/config"
+	"telesrv/internal/customfragment"
 	"telesrv/internal/domain"
+	"telesrv/internal/geoip"
+	"telesrv/internal/giftclaim"
 	"telesrv/internal/identity"
 	"telesrv/internal/mtprotoedge"
 	obsmetrics "telesrv/internal/observability/metrics"
 	"telesrv/internal/otpdelivery"
 	otpsmtp "telesrv/internal/otpdelivery/smtp"
 	otpwebhook "telesrv/internal/otpdelivery/webhook"
+	"telesrv/internal/push"
 	"telesrv/internal/rpc"
 	"telesrv/internal/seed/catalog"
 	freezeseed "telesrv/internal/seed/freeze"
+	"telesrv/internal/serverinfo"
+	"telesrv/internal/serverless"
 	"telesrv/internal/sfu"
+	"telesrv/internal/startinggrant"
 	storepkg "telesrv/internal/store"
 	"telesrv/internal/store/memory"
 	"telesrv/internal/store/postgres"
 	"telesrv/internal/telegramloginhttp"
+	"telesrv/internal/ton"
+	"telesrv/internal/ton/offline"
+	"telesrv/internal/tondns"
 	"telesrv/internal/turnsrv"
 	"telesrv/internal/updatecdn"
 	"telesrv/internal/web"
@@ -93,47 +114,165 @@ import (
 )
 
 func main() {
-	logger, err := newLogger()
+	logger, level, err := newLogger()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "init logger:", err)
 		os.Exit(1)
 	}
 	defer func() { _ = logger.Sync() }()
 
-	if err := run(logger); err != nil {
+	// Subcommands (currently only the template extractor) short-circuit the
+	// server. Everything else is a normal run with optional flags.
+	if len(os.Args) > 1 && os.Args[1] == "embedded" {
+		if err := runEmbedded(os.Args[2:]); err != nil {
+			logger.Error("telesrv embedded", zap.Error(err))
+			_ = logger.Sync()
+			os.Exit(1)
+		}
+		return
+	}
+
+	opts, err := parseRunFlags(os.Args[1:])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	if err := run(logger, level, opts); err != nil {
 		logger.Error("telesrv exiting", zap.Error(err))
-		_ = logger.Sync() // os.Exit skips defer; flush buffered log writes explicitly
+		_ = logger.Sync() // os.Exit skips defers; buffered writes need an explicit flush of the error log
 		os.Exit(1)
 	}
 }
 
-// newLogger 构建运行日志器。三项关键改造（相对旧的 zap.NewDevelopment）：
-//   - 级别可配（TELESRV_LOG_LEVEL，默认 info）：旧版固定 Debug，热路径 65 处 Debug（含
-//     mtprotoedge 每帧一条）在连接洪峰会刷爆日志。生产/压测用 info 即可，需要时设 debug。
-//   - 缓冲异步写（BufferedWriteSyncer）：旧版每条日志一次 stderr 同步写 + 全局锁，高并发下
-//     在日志锁上串行累积——实测连接时 12 个并发 RPC 的 client_info 阶段被拖成 ~1s 惊群
-//     （mutex profile 91% 竞争在 zap 写）。缓冲后写入批量化，锁持有时间从「每条一次系统调用」
-//     降到「攒一批刷一次」。FlushInterval 控制日志可见延迟上界。
-//   - compactEncoder（见 log_encoder.go）取代 zap 自带的 console encoder：后者把结构化字段
-//     整体序列化成一坨 JSON 挂在行尾，人眼扫描困难；compactEncoder 直接把字段写成
-//     `key=value` 平铺在一行，短时间戳，同时不经 map/interface{} 装箱，性能开销接近原 encoder。
-func newLogger() (*zap.Logger, error) {
+// auctionEscrowSender submits name-auction escrow bodies from the custody wallet
+// that owns the configured auction contract, through the wallet chain service.
+type auctionEscrowSender struct {
+	chain *walletapp.ChainService
+	owner int64
+}
+
+func (a auctionEscrowSender) SendAuctionBody(ctx context.Context, toAddress string, amountNanoton int64, body *cell.Cell) error {
+	if a.chain == nil {
+		return walletapp.ErrChainDisabled
+	}
+	_, err := a.chain.TransferBody(ctx, walletapp.ChainBodyTransferRequest{
+		FromUserID: a.owner, ToAddress: toAddress, AmountNanoton: amountNanoton, Body: body, Bounce: true,
+	})
+	return err
+}
+
+// runOptions carries process-level flags that override loaded config values.
+type runOptions struct {
+	customPath string
+}
+
+func parseRunFlags(args []string) (runOptions, error) {
+	var opts runOptions
+	fs := flag.NewFlagSet("telesrv", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	fs.StringVar(&opts.customPath, "custom-path", "", "directory whose templates/ subdirectory overrides the embedded public web pages")
+	if err := fs.Parse(args); err != nil {
+		return opts, err
+	}
+	if fs.NArg() > 0 {
+		return opts, fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+	return opts, nil
+}
+
+// runEmbedded implements `telesrv embedded`, the counterpart of Forgejo's
+// `forgejo embedded`: dump (extract) or list the templates embedded in the
+// binary so an operator can start from the shipped pages.
+func runEmbedded(args []string) error {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return errors.New("usage: telesrv embedded {extract|list} [--out DIR]")
+	}
+	// The subcommand comes first; Go's flag package stops at the first
+	// positional, so peel it off before parsing the flags that follow.
+	sub := args[0]
+	fs := flag.NewFlagSet("telesrv embedded", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	out := fs.String("out", ".", "directory to write the default templates into")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+	switch sub {
+	case "extract":
+		if err := web.WriteEmbeddedTemplates(*out); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "extracted embedded templates to %s\n", *out)
+		return nil
+	case "list":
+		names, err := web.EmbeddedTemplateNames()
+		if err != nil {
+			return err
+		}
+		for _, name := range names {
+			fmt.Fprintln(os.Stdout, name)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown embedded subcommand %q", fs.Arg(0))
+	}
+}
+
+// newLogger builds the runtime logger. Two key changes (versus the old zap.NewDevelopment):
+//   - Configurable level (TELESRV_LOG_LEVEL, default info): the old version was fixed at
+//     Debug, and 65 Debug calls on hot paths (including one per frame in mtprotoedge) would
+//     flood the log during connection bursts. info is enough for production/load testing;
+//     set debug when needed.
+//   - Buffered async writes (BufferedWriteSyncer): the old version did one synchronous
+//     stderr write + global lock per log line, which under high concurrency accumulated
+//     serially on the log lock -- measured during connection, the client_info phase of 12
+//     concurrent RPCs was dragged into a ~1s thundering herd (91% of mutex profile
+//     contention in zap writes). Buffering batches writes, cutting lock hold time from
+//     "one system call per line" to "flush once per batch". FlushInterval controls the upper
+//     bound on log visibility latency.
+func newLogger() (*zap.Logger, zap.AtomicLevel, error) {
 	level := zapcore.InfoLevel
 	if v := strings.TrimSpace(os.Getenv("TELESRV_LOG_LEVEL")); v != "" {
 		if err := level.UnmarshalText([]byte(strings.ToLower(v))); err != nil {
-			return nil, fmt.Errorf("parse TELESRV_LOG_LEVEL %q: %w", v, err)
+			return nil, zap.AtomicLevel{}, fmt.Errorf("parse TELESRV_LOG_LEVEL %q: %w", v, err)
 		}
 	}
 	ws := &zapcore.BufferedWriteSyncer{
 		WS:            zapcore.AddSync(os.Stderr),
 		FlushInterval: 500 * time.Millisecond,
 	}
-	core := zapcore.NewCore(newCompactEncoder(zap.NewDevelopmentEncoderConfig()), ws, level)
+	// An atomic level lets a Hot configuration change (TELESRV_LOG_LEVEL) take
+	// effect without a restart (see configreload.go).
+	atomic := zap.NewAtomicLevelAt(level)
+	core := zapcore.NewCore(zapcore.NewConsoleEncoder(zap.NewDevelopmentEncoderConfig()), ws, atomic)
 	return zap.New(core,
 		zap.AddCaller(),
 		zap.AddStacktrace(zapcore.ErrorLevel),
 		zap.ErrorOutput(zapcore.AddSync(os.Stderr)),
-	), nil
+	), atomic, nil
+}
+
+func localStarGiftWithdrawalOption(publicBaseURL, publicLinkWebAddr string, logger *zap.Logger) (stargifts.Option, error) {
+	if strings.TrimSpace(publicLinkWebAddr) == "" {
+		return nil, nil
+	}
+	provider, err := stargifts.NewLocalWithdrawalProvider(publicBaseURL)
+	if errors.Is(err, stargifts.ErrLocalWithdrawalInsecureBaseURL) {
+		// The Docker LAN quick start uses http://<LAN IP>:2401 (gramsrv#135).
+		// Withdrawal is an optional feature there, so it must not stop the
+		// server; the bearer links simply stay unavailable until HTTPS is set.
+		if logger != nil {
+			logger.Warn("local star gift withdrawal disabled: public base URL is plain HTTP outside loopback",
+				zap.String("public_base_url", publicBaseURL))
+		}
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return stargifts.WithWithdrawalProvider(provider), nil
 }
 
 func newBusinessAutomationOptions(cfg config.Config, online messageapp.BusinessAutomationOnlineChecker, generator messageapp.BusinessAITextGenerator, logger *zap.Logger) []messageapp.BusinessAutomationOption {
@@ -155,7 +294,7 @@ func newBusinessAutomationOptions(cfg config.Config, online messageapp.BusinessA
 		opts = append(opts, messageapp.WithBusinessAutomationReplyProvider(messageapp.NewAIBusinessAutomationProvider(generator)))
 		logger.Info("Business automation reply provider", zap.String("provider", "ai"))
 	default:
-		logger.Warn("unknown Business automation AI provider, falling back to quick reply template", zap.String("provider", cfg.BusinessAIProvider))
+		logger.Warn("unknown Business automation AI provider, falling back to the quick reply template", zap.String("provider", cfg.BusinessAIProvider))
 	}
 	return opts
 }
@@ -196,6 +335,27 @@ func newAIComposeOptions(cfg config.Config, limiter aiapp.RateLimiter, premium a
 	return opts
 }
 
+func newCrossCraftGenerator(cfg config.Config, blobs stargifts.BlobBackend, logger *zap.Logger) postgres.StarGiftCrossCraftGenerator {
+	if !cfg.AIEnabled {
+		return nil
+	}
+	for _, pc := range cfg.AIProviders {
+		if aiapp.ProviderKind(pc.Kind) != aiapp.ProviderKindOpenAIChat || pc.APIKey == "" {
+			continue
+		}
+		generator := stargifts.NewCrossCraftGenerator(aiapp.ProviderConfig{
+			Name: pc.Name, Kind: aiapp.ProviderKind(pc.Kind), BaseURL: pc.BaseURL, APIKey: pc.APIKey,
+			Model: pc.Model, Timeout: max(cfg.AITimeout, 45*time.Second),
+		}, blobs, cfg.DC)
+		if generator != nil {
+			logger.Info("cross collection craft AI configured", zap.String("provider", pc.Name))
+			return generator
+		}
+	}
+	logger.Warn("cross collection craft AI unavailable")
+	return nil
+}
+
 func newTranslationOptions(cfg config.Config, limiter translationapp.RateLimiter, logger *zap.Logger) []translationapp.Option {
 	opts := []translationapp.Option{
 		translationapp.WithEnabled(cfg.TranslationEnabled),
@@ -232,30 +392,31 @@ func newTranslationOptions(cfg config.Config, limiter translationapp.RateLimiter
 	if len(providers) > 0 {
 		opts = append(opts, translationapp.WithProviders(providers...))
 	} else if cfg.TranslationEnabled {
-		logger.Warn("translation is enabled but has no remote provider; messages.translateText will return TRANSLATIONS_DISABLED")
+		logger.Warn("translation enabled but no remote provider; messages.translateText will return TRANSLATIONS_DISABLED")
 	}
 	return opts
 }
 
-// startDebugServer 在 addr 上挂起 net/http/pprof 调试端点（addr 为空则关闭）。
-// 用独立 mux（不污染 http.DefaultServeMux），仅注册 pprof 路由：
-//   - /debug/pprof/profile  CPU 剖析（?seconds=30）
-//   - /debug/pprof/heap     堆内存快照
-//   - /debug/pprof/goroutine goroutine 栈（排查泄漏/阻塞）
-//   - /debug/pprof/mutex    锁竞争（需 SetMutexProfileFraction）
-//   - /debug/pprof/block    阻塞剖析（需 SetBlockProfileRate）
-//   - /debug/pprof/allocs   累计分配（带宽/序列化热点常与之相关）
+// startDebugServer mounts the net/http/pprof debug endpoints on addr (disabled when addr is empty).
+// It uses its own mux (so it does not pollute http.DefaultServeMux) and registers only pprof routes:
+//   - /debug/pprof/profile  CPU profile (?seconds=30)
+//   - /debug/pprof/heap     heap memory snapshot
+//   - /debug/pprof/goroutine goroutine stacks (tracking leaks/blocks)
+//   - /debug/pprof/mutex    lock contention (requires SetMutexProfileFraction)
+//   - /debug/pprof/block    block profile (requires SetBlockProfileRate)
+//   - /debug/pprof/allocs   cumulative allocations (bandwidth/serialization hotspots often correlate)
 //
-// mutex/block 采样在低流量测试环境开销可忽略；高流量生产如担心扰动，置空 DebugAddr 关闭整端点。
+// mutex/block sampling overhead is negligible in a low-traffic test environment; in
+// high-traffic production, if worried about perturbation, set DebugAddr empty to close the whole endpoint.
 func startDebugServer(ctx context.Context, addr string, metricsHandler http.Handler, logger *zap.Logger) {
 	if addr == "" {
 		return
 	}
-	runtime.SetMutexProfileFraction(5) // 采样 1/5 的锁竞争事件
-	runtime.SetBlockProfileRate(10000) // 每阻塞约 10µs 采一次样
+	runtime.SetMutexProfileFraction(5) // sample 1/5 of lock contention events
+	runtime.SetBlockProfileRate(10000) // sample once per ~10µs of blocking
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/debug/pprof/", pprof.Index) // 含 heap/goroutine/mutex/block/allocs 等命名 profile
+	mux.HandleFunc("/debug/pprof/", pprof.Index) // includes named profiles such as heap/goroutine/mutex/block/allocs
 	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
 	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
 	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
@@ -269,7 +430,7 @@ func startDebugServer(ctx context.Context, addr string, metricsHandler http.Hand
 		logger.Info("pprof debug endpoint enabled", zap.String("addr", addr),
 			zap.String("hint", "go tool pprof http://"+addr+"/debug/pprof/profile?seconds=30"))
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			logger.Warn("pprof endpoint exited", zap.Error(err))
+			logger.Warn("pprof endpoint exiting", zap.Error(err))
 		}
 	}()
 	go func() {
@@ -382,9 +543,11 @@ func mtprotoRuntimeGaugeSamples(snapshot mtprotoedge.RuntimeSnapshot) []obsmetri
 	}
 }
 
-// externalMediaOption 按配置启用外链媒体抓取；禁用时返回 nil（NewService 跳过 nil option）。
-// liveStreamDep 把可能为 nil 的 *livestream.Service 转成 rpc.LiveStreamsService，
-// 避免 typed-nil interface（nil 具体指针装进接口后 != nil 的坑）。
+// externalMediaOption enables external media fetching per config; when disabled it
+// returns nil (NewService skips a nil option).
+// liveStreamDep converts a possibly-nil *livestream.Service into an
+// rpc.LiveStreamsService, avoiding the typed-nil interface trap (a nil concrete
+// pointer stored in an interface compares != nil).
 func liveStreamDep(s *livestream.Service) rpc.LiveStreamsService {
 	if s == nil {
 		return nil
@@ -570,7 +733,7 @@ func externalMediaOption(cfg config.Config) filesapp.Option {
 	return filesapp.WithExternalMedia(cfg.ExternalMediaMaxBytes, cfg.ExternalMediaRatePerMin)
 }
 
-// webPagePreviewOption 按配置启用链接预览抓取；禁用时返回 nil（NewService 跳过 nil option）。
+// webPagePreviewOption enables link-preview fetching per config; when disabled it returns nil (NewService skips a nil option).
 func webPagePreviewOption(cfg config.Config) filesapp.Option {
 	if !cfg.WebPagePreviewEnable {
 		return nil
@@ -578,29 +741,104 @@ func webPagePreviewOption(cfg config.Config) filesapp.Option {
 	return filesapp.WithWebPagePreview(cfg.WebPagePreviewMaxBytes, cfg.WebPagePreviewRatePerMin)
 }
 
-// fastestPositiveDuration returns the smaller of a and b, treating a
-// non-positive value as "not configured" rather than as the smallest
-// possible duration -- 0 only when both are non-positive (nothing
-// configured). Used to derive the storage retention sweep's ticker cadence
-// from whichever of the shared default age and its per-category overrides
-// asks to run soonest.
-func fastestPositiveDuration(a, b time.Duration) time.Duration {
-	if a <= 0 {
-		return b
+// logConfigDrift compares .env against .env.example at startup, reporting only,
+// never rewriting:
+//
+//   - INFO "declared in the template but not set on this machine" -- usually a
+//     deliberate default, but omissions like "a new version added config while
+//     .env is still old" also show up here, so it gives a checklist to verify;
+//   - WARN "present in .env but not listed in the template" -- almost certainly a
+//     key-name typo or a lagging template: readEnvFile accepts any TELESRV_* key
+//     name, while Load only queries keys it knows, so a typo's value is silently
+//     ignored.
+//
+// When the template is missing (production images do not ship .env.example),
+// DetectEnvDrift returns a zero value and this silently skips.
+// It deliberately does not auto-write .env: the container is a read-only rootfs,
+// and silently editing the operator's config file is worse than under-reporting.
+func logConfigDrift(logger *zap.Logger) {
+	drift, err := config.DetectEnvDrift()
+	if err != nil {
+		logger.Warn("config drift comparison failed (does not affect startup)", zap.Error(err))
+		return
 	}
-	if b <= 0 {
-		return a
+	if len(drift.Missing) == 0 && len(drift.Unknown) == 0 {
+		return
 	}
-	if a < b {
-		return a
+	if len(drift.Missing) > 0 {
+		logger.Info("declared in .env.example but not set on this machine; using code defaults",
+			zap.Int("count", len(drift.Missing)),
+			zap.Strings("keys", drift.Missing))
 	}
-	return b
+	if len(drift.Unknown) > 0 {
+		logger.Warn("keys in .env are not listed in .env.example: possibly a key-name typo or a lagging template; a typo's value is silently ignored",
+			zap.Int("count", len(drift.Unknown)),
+			zap.Strings("keys", drift.Unknown))
+	}
 }
 
-func run(logger *zap.Logger) error {
+func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 	cfg, err := config.Load()
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
+	}
+	if err := validateDevelopmentAuth(cfg); err != nil {
+		return err
+	}
+	if cfg.PhoneCodeDeliveryProvider == "development" {
+		logger.Warn("development fixed OTP login is enabled on a loopback listener; do not expose this instance publicly",
+			zap.String("listen", cfg.ListenAddr))
+	}
+	if opts.customPath != "" {
+		cfg.CustomDir = opts.customPath
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	// Apply the persisted non-secret overrides (Configuration Center L1) so a
+	// Restart-class change saved in the UI takes effect on this start. The read
+	// is best-effort: on a fresh database the table may not exist yet, in which
+	// case there is nothing to apply.
+	if overrides := loadPersistedOverrides(ctx, cfg.PostgresDSN); len(overrides) > 0 {
+		merged, mergeErr := config.LoadWithOverrides(overrides)
+		if mergeErr != nil {
+			return fmt.Errorf("apply persisted configuration overrides: %w", mergeErr)
+		}
+		cfg = merged
+		logger.Info("applied persisted configuration overrides", zap.Int("count", len(overrides)))
+	}
+	logConfigDrift(logger)
+	if err := branding.Configure(cfg.Branding); err != nil {
+		return fmt.Errorf("configure branding: %w", err)
+	}
+	if !domain.ConfigurePremiumBotUserID(cfg.PremiumBotUserID) {
+		return fmt.Errorf("configure Premium bot user id %d", cfg.PremiumBotUserID)
+	}
+	if !domain.ConfigurePremiumBotUsername(cfg.PremiumBotUsername) {
+		return fmt.Errorf("configure Premium bot username %q", cfg.PremiumBotUsername)
+	}
+	// The phone format policy must be installed before store / RPC services are
+	// constructed: a login identity's normalized result lands in users.phone, and
+	// switching the policy must not leave half-normalized data behind.
+	domain.ConfigurePhoneFormatCheck(cfg.CheckNumberFormat)
+	logger.Info("phone format policy",
+		zap.Bool("check_number_format", cfg.CheckNumberFormat),
+		zap.Bool("strict", domain.PhoneFormatCheckEnabled()))
+	// SCAM/FAKE warning text (blank -> domain's built-in English default): written
+	// once at startup and read by getFullUser / channels.getFullChannel / the About
+	// projection of invite previews.
+	domain.SetModerationProfileWarning(cfg.ScamProfileWarning, cfg.FakeProfileWarning)
+	// The server identity is maintained by the admin panel (Server Settings ->
+	// Server identity) under cfg.IdentityDir; here it reads the custom server name
+	// once at startup, used as the display name of the official 777000 system
+	// account and the login-notification {{server_name}} placeholder (see
+	// domain.SetOfficialSystemUserDisplayName). The login notification template is
+	// read live on every send inside internal/app/auth; the name and icon then keep
+	// following panel changes at runtime via systemidentity.Watcher, with no restart.
+	identityStore := identity.NewStore(cfg.IdentityDir)
+	if info, err := identityStore.Get(); err != nil {
+		logger.Warn("failed to read server identity, falling back to the branding default name", zap.Error(err))
+	} else {
+		domain.SetOfficialSystemUserDisplayName(info.Name)
 	}
 	buildMeta := currentBuildMetadata()
 
@@ -608,6 +846,10 @@ func run(logger *zap.Logger) error {
 	if err != nil {
 		return fmt.Errorf("server rsa key: %w", err)
 	}
+	// Derive a stable per-deployment Bot API file_id HMAC key from the server
+	// identity key, so file IDs stay valid across restarts and cannot be forged
+	// without server-side secrets.
+	botapi.SetFileIDSecret(x509.MarshalPKCS1PrivateKey(rsaKey))
 	fingerprint := exchange.PrivateKey{RSA: rsaKey}.Fingerprint()
 
 	_, portStr, err := net.SplitHostPort(cfg.ListenAddr)
@@ -619,8 +861,8 @@ func run(logger *zap.Logger) error {
 		return fmt.Errorf("parse listen port %q: %w", portStr, err)
 	}
 
-	// tg.Layer 由当前导入的 canonical schema 生成；纳入未来 Layer 后无需
-	// 在 telesrv 另维护一份常量。
+	// tg.Layer is generated from the currently imported canonical schema; after
+	// adopting a future Layer there is no need to maintain a separate constant in telesrv.
 	logger.Info("telesrv starting",
 		zap.String("listen", cfg.ListenAddr),
 		zap.Int("dc", cfg.DC),
@@ -636,19 +878,20 @@ func run(logger *zap.Logger) error {
 		zap.Int64("rsa_fingerprint", fingerprint),
 	)
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	metricRegistry := obsmetrics.New()
 	metricRegistry.AddGaugeProvider(goRuntimeGaugeSamples)
 
-	// pprof 调试端点：telesrv 是宿主进程（不在 docker 内，docker stats 看不到它），CPU/内存/
-	// goroutine/锁竞争的定位全靠此端点。早于重负载初始化启动，连 seed/预热阶段也可剖析。
+	// pprof debug endpoint: telesrv is a host process (not inside docker, so
+	// docker stats cannot see it), and diagnosing CPU/memory/goroutine/lock
+	// contention all relies on this endpoint. It is started before heavy
+	// initialization, so even the seed/warm-up phases can be profiled.
 	startDebugServer(ctx, cfg.DebugAddr, metricRegistry, logger)
 
-	// 持久化依赖：先迁移 schema，再建立连接。auth key 与业务事实落 PostgreSQL，
-	// Redis 只承载可重建的短 TTL 状态、缓存、计数器和限流。
-	// The PostgreSQL (embedded or external) must already be up: owpengram-ctl starts
-	// the embedded one before this process, and an external one is the operator's.
+	// Persistence dependencies: migrate the schema first, then establish
+	// connections. Auth keys and business facts land in PostgreSQL, while Redis
+	// carries only rebuildable short-TTL state, caches, counters and rate limits.
+	// Dependencies are started by deploy/docker-compose.yml; failing to connect
+	// fails startup (during development you must docker compose up first).
 	migrationStatus, err := postgres.MigrateAndStatus(cfg.PostgresDSN)
 	if err != nil {
 		return fmt.Errorf("postgres migrate: %w", err)
@@ -675,6 +918,11 @@ func run(logger *zap.Logger) error {
 		return fmt.Errorf("connect postgres: %w", err)
 	}
 	defer pool.Close()
+	// Configuration Center hot reload (docs/configuration-center.md): build the
+	// snapshot manager, register the log-level subscriber, and poll Postgres for
+	// new revisions so a Hot change takes effect without a restart. Non-secret
+	// overrides live in server_config; secrets go through Vault.
+	startConfigReloader(ctx, logger, cfg, level, postgres.NewServerConfigStore(pool, config.FeatureFor))
 	metricRegistry.AddGaugeProvider(func() []obsmetrics.GaugeSample {
 		stat := pool.Stat()
 		return []obsmetrics.GaugeSample{
@@ -724,9 +972,25 @@ func run(logger *zap.Logger) error {
 		}
 	}
 
-	rateLimiter := memory.NewRateLimiter()
-	sweeper := memory.NewSweeper()
-	logger.Info("persistence dependencies ready", zap.String("store", "in-process"))
+	rdb, err := redisstore.Open(ctx, cfg.RedisAddr, cfg.RedisPassword, cfg.RedisDB)
+	if err != nil {
+		return fmt.Errorf("connect redis: %w", err)
+	}
+	defer func() { _ = rdb.Close() }()
+	metricRegistry.AddGaugeProvider(func() []obsmetrics.GaugeSample {
+		stat := rdb.PoolStats()
+		return []obsmetrics.GaugeSample{
+			{Name: "telesrv_redis_pool_connections", Labels: []obsmetrics.Label{{Name: "state", Value: "total"}}, Value: float64(stat.TotalConns)},
+			{Name: "telesrv_redis_pool_connections", Labels: []obsmetrics.Label{{Name: "state", Value: "idle"}}, Value: float64(stat.IdleConns)},
+			{Name: "telesrv_redis_pool_pending_requests", Value: float64(stat.PendingRequests)},
+			{Name: "telesrv_redis_pool_hits", Value: float64(stat.Hits)},
+			{Name: "telesrv_redis_pool_misses", Value: float64(stat.Misses)},
+			{Name: "telesrv_redis_pool_timeouts", Value: float64(stat.Timeouts)},
+			{Name: "telesrv_redis_pool_wait_count", Value: float64(stat.WaitCount)},
+			{Name: "telesrv_redis_pool_wait_seconds", Value: time.Duration(stat.WaitDurationNs).Seconds()},
+		}
+	})
+	logger.Info("persistence dependencies ready", zap.String("redis", cfg.RedisAddr))
 	if cfg.TelegramLoginEnabled {
 		telegramLoginHTTPHandler, err = telegramloginhttp.NewHandler(telegramloginhttp.Config{
 			Service: telegramLoginService, Tokens: telegramLoginIDTokens,
@@ -810,12 +1074,14 @@ func run(logger *zap.Logger) error {
 	sweeper.Register(botCallbackStore)
 	ephemeralReportStore := postgres.NewEphemeralReportStore(pool)
 	welcomeMessageStore := postgres.NewWelcomeMessageStore(pool)
+	messageTranscriptionStore := postgres.NewMessageTranscriptionStore(pool)
 	moderationReportStore := postgres.NewModerationReportStore(pool)
 	authDeliveryReportStore := postgres.NewAuthDeliveryReportStore(pool)
 	clientTelemetryStore := postgres.NewClientTelemetryStore(pool)
-	boxIDAllocator := memory.NewBoxIDAllocator(postgres.NewMessageBoxCounterSource(pool))
-	channelIDAllocator := memory.NewChannelIDAllocator(postgres.NewChannelIDCounterSource(pool))
-	channelMessageIDAllocator := memory.NewChannelMessageIDAllocator(postgres.NewChannelMessageIDCounterSource(pool))
+	statsGraphCacheStore := postgres.NewStatsGraphCacheStore(pool)
+	boxIDAllocator := redisstore.NewBoxIDAllocator(rdb, postgres.NewMessageBoxCounterSource(pool))
+	channelIDAllocator := redisstore.NewChannelIDAllocator(rdb, postgres.NewChannelIDCounterSource(pool))
+	channelMessageIDAllocator := postgres.NewChannelMessageIDAllocator(pool)
 	reverseContactStore, err := storepkg.NewBatchedReverseContactStore(
 		postgres.NewContactStore(pool),
 		storepkg.ReverseContactBatchConfig{
@@ -838,11 +1104,10 @@ func run(logger *zap.Logger) error {
 		postgres.WithMessageAllocators(boxIDAllocator),
 		postgres.WithMessageLogger(logger.Named("store").Named("messages")))
 	broadcastStore := postgres.NewBroadcastStore(pool)
-	broadcastService := broadcastapp.NewService(broadcastStore,
-		broadcastapp.WithMessageSender(messageStore),
-		broadcastapp.WithLogger(logger.Named("broadcast")))
-	// 共享频道行/成员缓存 + 统一 read-model LISTEN/NOTIFY 实时失效：消除高频「逐 RPC
-	// 解析频道/成员」在客户端重连同步突发里重复读同一行的放大。
+	broadcastService := broadcastapp.NewService(broadcastStore, messageStore, logger.Named("app").Named("broadcast"))
+	// Shared channel row/member caches + unified read-model LISTEN/NOTIFY realtime
+	// invalidation: eliminate the amplification of high-frequency "resolve
+	// channel/member per RPC" re-reading the same row during a client reconnect sync burst.
 	channelRowCache := postgres.NewChannelRowCache(cfg.ChannelRowCacheMaxEntries)
 	channelTopMessageCache := postgres.NewChannelTopMessageCache(cfg.ChannelTopMessageCacheMaxEntries)
 	channelMemberCache := postgres.NewChannelMemberCache(cfg.ChannelMemberCacheMaxEntries)
@@ -853,8 +1118,22 @@ func run(logger *zap.Logger) error {
 		cfg.ChannelDifferenceCacheTTL,
 	)
 	channelBoostCache := postgres.NewChannelBoostCache(cfg.ChannelBoostCacheMaxEntries, cfg.ChannelBoostCacheTTL)
+	// Server-side pepper for the one-time starting-grant lock. Generated on
+	// first boot when missing; it is not a mounted secret, so a backup that
+	// restores data/ keeps the existing claims valid.
+	startingGrantPepper, err := startinggrant.LoadOrGeneratePepper(cfg.StartingGrantPepperFile)
+	if err != nil {
+		return fmt.Errorf("load starting grant pepper: %w", err)
+	}
+	startingGrantLock := &startinggrant.Lock{
+		Pepper:        startingGrantPepper,
+		MaxPerAddress: cfg.StartingGrantMaxPerAddress,
+		Window:        cfg.StartingGrantWindow,
+	}
 	channelStore := postgres.NewChannelStore(pool,
 		postgres.WithChannelAllocators(channelIDAllocator, channelMessageIDAllocator),
+		postgres.WithChannelStarsStartingGrant(cfg.StarsStartingGrant),
+		postgres.WithChannelStartingGrantLock(startingGrantLock),
 		postgres.WithChannelLogger(logger.Named("store").Named("channels")),
 		postgres.WithChannelRowCache(channelRowCache),
 		postgres.WithChannelTopMessageCache(channelTopMessageCache),
@@ -890,8 +1169,11 @@ func run(logger *zap.Logger) error {
 		postgres.WithCommunityCatalogCache(communityCatalogCache))
 	pollStore := postgres.NewPollStore(pool)
 	mediaStore := postgres.NewMediaStore(pool)
-	// 头像投影缓存：所有 projector 共用 owner→头像正/负 LRU。profile_photo NOTIFY
-	// 精确失效负责正常新鲜度，长 TTL 只覆盖漏通知，避免登录 ramp 周期性重查稳定负值。
+	gifCatalogStore := postgres.NewGifCatalogStore(pool)
+	// Avatar projection cache: all projectors share an owner->avatar positive/negative
+	// LRU. profile_photo NOTIFY precise invalidation handles normal freshness, while
+	// the long TTL only covers missed notifications, avoiding a login ramp periodically
+	// re-querying stable negative values.
 	cachedPhotos := userprojection.NewCachedPhotoProviderWithMaxEntries(
 		mediaStore,
 		cfg.ProfilePhotoCacheTTL,
@@ -925,37 +1207,28 @@ func run(logger *zap.Logger) error {
 			s3Backend = b
 		}
 	}
-	var blobBackend filesapp.BlobBackend = localBlobFS
-	var additionalBlobBackend filesapp.BlobBackend
-	var spaceGuard filesapp.SpaceGuard = filesapp.NoopSpaceGuard{}
-	if cfg.BlobBackendKind == "s3" {
-		if s3Backend == nil {
-			return fmt.Errorf("s3 blob backend not initialized (check TELESRV_S3_* config)")
-		}
-		blobBackend = s3Backend
-		additionalBlobBackend = localBlobFS
-		logger.Info("blob backend ready", zap.String("backend", "s3"), zap.String("bucket", cfg.S3Bucket), zap.String("endpoint", cfg.S3Endpoint))
-		if cfg.StorageLowSpaceGuardEnable && cfg.StorageMaxTotalBytes > 0 {
-			s3Guard := filesapp.NewS3BudgetSpaceGuard(cfg.StorageMaxTotalBytes)
-			spaceGuard = s3Guard
-			go filesapp.NewS3DiskUsageWorker(s3Guard, mediaStore, cfg.StorageUsageRefreshInterval, logger.Named("files").Named("diskusage")).Run(ctx)
-		}
+	for _, guard := range capacity.workers {
+		go filesapp.NewDiskUsageWorker(guard, cfg.StorageUsageRefreshInterval, logger.Named("files").Named("capacity")).Run(ctx)
+	}
+	blobBackend := filesapp.BlobBackend(filesapp.NewGuardedBlobBackend(blobStorage.permanent, capacity.permanentWrite))
+	uploadPartBackend := filesapp.UploadPartBackend(filesapp.NewGuardedUploadPartBackend(blobStorage.uploadPart, capacity.stagingWrite))
+	if cfg.BlobBackendKind == string(domain.MediaBackendS3) {
+		logger.Info("blob backend ready",
+			zap.String("backend", blobBackend.Name()),
+			zap.String("endpoint", cfg.S3Endpoint),
+			zap.String("bucket", cfg.S3Bucket),
+			zap.String("upload_staging_dir", cfg.BlobStagingDir),
+		)
 	} else {
-		logger.Info("blob backend ready", zap.String("backend", "localfs"), zap.String("dir", cfg.BlobDir))
-		if s3Backend != nil {
-			additionalBlobBackend = s3Backend
-			logger.Info("s3 blob backend also configured; kept reachable for files written while it was the active backend",
-				zap.String("bucket", cfg.S3Bucket))
-		}
-		if cfg.StorageLowSpaceGuardEnable && cfg.StorageMinFreeBytes > 0 {
-			localGuard := filesapp.NewLocalDiskSpaceGuard(cfg.StorageMinFreeBytes)
-			spaceGuard = localGuard
-			go filesapp.NewLocalDiskUsageWorker(localGuard, cfg.BlobDir, cfg.StorageUsageRefreshInterval, logger.Named("files").Named("diskusage")).Run(ctx)
-		}
+		logger.Info("blob backend ready",
+			zap.String("backend", blobBackend.Name()),
+			zap.String("dir", cfg.BlobDir),
+		)
 	}
 	gifCatalogStore := postgres.NewGifCatalogStore(pool)
 	filesService := filesapp.NewService(mediaStore, blobBackend, cfg.DC,
 		filesapp.WithLogger(logger),
+		filesapp.WithContentInspection(cfg.StorageOpaqueUploadPolicy, cfg.StorageEncryptedContainerPolicy),
 		filesapp.WithGifCatalog(gifCatalogStore),
 		filesapp.WithGifSeedDir(cfg.GifSeedDir),
 		filesapp.WithUploadPartQuota(domain.UploadPartQuota{
@@ -975,10 +1248,10 @@ func run(logger *zap.Logger) error {
 		webPagePreviewOption(cfg),
 	)
 	if cfg.MapboxToken != "" {
-		logger.Info("map tile thumbnail proxy enabled", zap.String("provider", "mapbox"), zap.String("cache_dir", cfg.MapTileCacheDir))
+		logger.Info("map thumbnail proxy enabled", zap.String("provider", "mapbox"), zap.String("cache_dir", cfg.MapTileCacheDir))
 	}
 	if cfg.ExternalMediaEnable {
-		logger.Info("external link media fetching enabled", zap.Int64("max_bytes", cfg.ExternalMediaMaxBytes), zap.Int("rate_per_min", cfg.ExternalMediaRatePerMin))
+		logger.Info("external media fetching enabled", zap.Int64("max_bytes", cfg.ExternalMediaMaxBytes), zap.Int("rate_per_min", cfg.ExternalMediaRatePerMin))
 	}
 	if cfg.WebPagePreviewEnable {
 		logger.Info("link preview fetching enabled", zap.Int64("max_bytes", cfg.WebPagePreviewMaxBytes), zap.Int("rate_per_min", cfg.WebPagePreviewRatePerMin))
@@ -1008,7 +1281,7 @@ func run(logger *zap.Logger) error {
 	if stats, err := filesService.SeedPremiumPromo(ctx, cfg.PremiumPromoSeedDir); err != nil {
 		return fmt.Errorf("seed premium promo: %w", err)
 	} else if !stats.Skipped {
-		logger.Info("Premium promo 视频种子导入完成",
+		logger.Info("Premium promo video seed import complete",
 			zap.String("dir", cfg.PremiumPromoSeedDir),
 			zap.Int("videos", stats.Videos),
 			zap.Int("blobs", stats.Blobs),
@@ -1105,37 +1378,115 @@ func run(logger *zap.Logger) error {
 			zap.Int64("set_id", freezeseed.SetID),
 		)
 	}
-	if stats, err := filesService.WarmCaches(ctx); err != nil {
-		logger.Warn("media resource cache warmup failed", zap.Error(err))
-	} else if stats.StickerSets > 0 || stats.Documents > 0 || stats.Blobs > 0 {
-		logger.Info("media resource cache warmup complete",
-			zap.Int("sticker_sets", stats.StickerSets),
-			zap.Int("documents", stats.Documents),
-			zap.Int("blobs", stats.Blobs),
-		)
-	}
-	// Default emoji status system set: curated from animated_emoji (idempotent —
-	// an already-seeded install picks this back up automatically after restart);
-	// without it, premium users' status picker would be empty.
+	// Default emoji status system set: synthesized from curated animated_emoji
+	// (idempotent, automatically filled in after a restart of an already-seeded
+	// database); when missing, Premium users' status picker would be empty.
 	if count, created, err := filesService.EnsureDefaultEmojiStatusSet(ctx); err != nil {
-		logger.Warn("default emoji status system set assembly failed", zap.Error(err))
+		logger.Warn("failed to synthesize the default emoji status system set", zap.Error(err))
 	} else if created {
-		logger.Info("default emoji status system set assembled", zap.Int("documents", count))
+		logger.Info("default emoji status system set synthesized", zap.Int("documents", count))
 	}
 	langPackStore := postgres.NewLangPackStore(pool)
 	passwordStore := postgres.NewPasswordStore(pool)
 	helpStore := postgres.NewHelpStore(pool)
 	aiComposeStore := postgres.NewAIComposeStore(pool)
 	tempAuthKeyStore := postgres.NewTempAuthKeyBindingStore(pool)
-	inlineRegistryStore := memory.NewInlineRegistryStore()
-	codeStore := memory.NewCodeStore()
-	sweeper.Register(inlineRegistryStore)
+	inlineRegistryStore := redisstore.NewInlineRegistryStore(rdb)
+	widgetStore := postgres.NewWidgetStore(pool)
+	widgetQueryStore := redisstore.NewWidgetQueryStore(rdb)
+	feedStore := postgres.NewFeedStore(pool)
+	simBindStore := postgres.NewSIMBindStore(pool)
+	// Device push tokens are stored only when push is enabled, so a deployment
+	// that never opts in keeps the registerDevice no-op behaviour.
+	var pushTokenStore storepkg.PushTokenStore
+	var offlinePushBridge *rpc.OfflinePushBridge
+	if cfg.PushEnabled {
+		pushTokenStore = postgres.NewPushTokenStore(pool)
+		var fcmSender push.Sender
+		if cfg.PushFCMServiceAccountFile != "" {
+			saData, readErr := os.ReadFile(cfg.PushFCMServiceAccountFile)
+			if readErr != nil {
+				return fmt.Errorf("read FCM service account: %w", readErr)
+			}
+			sa, parseErr := push.ParseServiceAccount(saData)
+			if parseErr != nil {
+				return fmt.Errorf("parse FCM service account: %w", parseErr)
+			}
+			if cfg.PushFCMTokenURL != "" {
+				sa.TokenURI = cfg.PushFCMTokenURL
+			}
+			sender, senderErr := push.NewFCMSender(sa, cfg.PushFCMProjectID, "", cfg.PushFCMScope, cfg.PushSendTimeout)
+			if senderErr != nil {
+				return fmt.Errorf("initialize FCM sender: %w", senderErr)
+			}
+			fcmSender = sender
+		}
+		var webPushSender *push.WebPushSender
+		if cfg.PushWebPushVAPIDPrivateKey != "" && cfg.PushWebPushVAPIDPublicKey != "" {
+			sender, senderErr := push.NewWebPushSender(
+				cfg.PushWebPushVAPIDPrivateKey, cfg.PushWebPushVAPIDPublicKey,
+				cfg.PushWebPushSubject, cfg.PushWebPushTTL, cfg.PushSendTimeout,
+			)
+			if senderErr != nil {
+				return fmt.Errorf("initialize web push sender: %w", senderErr)
+			}
+			webPushSender = sender
+		}
+		var barkSender *push.BarkSender
+		if strings.TrimSpace(cfg.PushBarkServer) != "" {
+			sender, senderErr := push.NewBarkSender(cfg.PushBarkServer, cfg.PushBarkSound, cfg.PushBarkGroup, cfg.PushSendTimeout)
+			if senderErr != nil {
+				return fmt.Errorf("initialize bark sender: %w", senderErr)
+			}
+			barkSender = sender
+		}
+		var ntfySender *push.NtfySender
+		if strings.TrimSpace(cfg.PushNtfyServer) != "" {
+			sender, senderErr := push.NewNtfySender(cfg.PushNtfyServer, cfg.PushNtfyToken, cfg.PushSendTimeout)
+			if senderErr != nil {
+				return fmt.Errorf("initialize ntfy sender: %w", senderErr)
+			}
+			ntfySender = sender
+		}
+		var apnsSender *push.APNsSender
+		if strings.TrimSpace(cfg.PushAPNsKeyFile) != "" {
+			keyData, readErr := os.ReadFile(cfg.PushAPNsKeyFile)
+			if readErr != nil {
+				return fmt.Errorf("read APNs key: %w", readErr)
+			}
+			sender, senderErr := push.NewAPNsSender(keyData, cfg.PushAPNsKeyID, cfg.PushAPNsTeamID, cfg.PushAPNsTopic, cfg.PushAPNsBaseURL, cfg.PushSendTimeout)
+			if senderErr != nil {
+				return fmt.Errorf("initialize APNs sender: %w", senderErr)
+			}
+			apnsSender = sender
+		}
+		if fcmSender != nil || apnsSender != nil || webPushSender != nil || barkSender != nil || ntfySender != nil {
+			pushService := push.NewService(fcmSender, webPushSender, logger.Named("push")).
+				WithBark(barkSender).
+				WithNtfy(ntfySender).
+				WithHideText(cfg.PushHideText)
+			if apnsSender != nil {
+				pushService.WithAPNs(apnsSender)
+			}
+			offlinePushBridge = rpc.NewOfflinePushBridge(
+				pushTokenStore,
+				pushService,
+				cfg.PushDebounce,
+				clock.System,
+				logger.Named("push").Named("offline"),
+			).WithNotifyStore(passwordStore)
+		}
+	}
+	codeStore := redisstore.NewCodeStore(rdb)
 	authDeliveryReportService := authdiagnosticsapp.NewService(codeStore, authDeliveryReportStore)
 	clientTelemetryService := clienttelemetryapp.NewService(clientTelemetryStore)
 	activeSessions := mtprotoedge.NewSessionManager(logger.Named("mtprotoedge").Named("sessions"))
+	botStore := postgres.NewBotStore(pool)
 	adminService := adminapp.NewService(adminapp.Dependencies{
-		Commands:     adminStore,
-		Restrictions: adminStore,
+		Commands:      adminStore,
+		Restrictions:  adminStore,
+		OfficialGifts: officialgifts.New(cfg.OfficialGiftsDir),
+		BotsOwned:     botStore,
 	})
 	userProjectionFacts := userprojection.NewDurableUserProjectionFacts(
 		adminService,
@@ -1153,41 +1504,24 @@ func run(logger *zap.Logger) error {
 		WithClientTelemetryRetention(clientTelemetryStore, 30*24*time.Hour).
 		WithAuthDeliveryReportRetention(authDeliveryReportStore, 30*24*time.Hour).
 		WithModerationRetention(moderationReportStore).
+		WithStatsGraphCacheRetention(statsGraphCacheStore).
+		WithStatsRetention(channelStore, pollStore, cfg.StatsRetention).
+		WithStatsEventLedgerRetention(channelStore, passwordStore).
 		WithUserUpdateRetention(updateEventStore).
 		WithChannelUpdateRetention(channelStore).
-		WithOrphanAuthKeyRetention(authKeyStore, activeSessions, cfg.OrphanAuthKeyRetention)
-	// TELESRV_STORAGE_RETENTION_MODE is a single 3-way switch: at most one of
-	// the orphan-only (safe) and hard (age-based, ignores live references)
-	// media sweeps is ever wired in, matching "off"/"orphan"/"hard".
-	// The worker's own maxAge parameter only drives how often the sweep
-	// ticks (internal/app/maintenance.RetentionWorker.mediaRetentionInterval)
-	// -- the real per-category cutoff math lives entirely in
-	// files.Service (WithStorageRetentionAges above). Passing the raw shared
-	// default here would tick as slowly as a 30-day default even when a
-	// TELESRV_STORAGE_RETENTION_MAX_AGE_<CATEGORY> override asks for a much
-	// shorter age (or, if the shared default is 0 -- "disabled by default,
-	// only specific categories opt in" -- would disable the sweep outright,
-	// since a 0 maxAge here used to gate the whole sweep off). Use the
-	// fastest positive age across the shared default and every override
-	// instead, so the ticker -- and the sweep-enabled gate -- reflect
-	// whatever is actually configured to run soonest.
-	fastestRetentionAge := fastestPositiveDuration(cfg.StorageRetentionMaxAge, cfg.StorageRetentionMaxAgeAvatar)
-	for _, age := range cfg.StorageRetentionMaxAgeByCategory {
-		fastestRetentionAge = fastestPositiveDuration(fastestRetentionAge, age)
-	}
-	switch cfg.StorageRetentionMode {
-	case config.StorageRetentionModeOrphan:
-		retentionWorker = retentionWorker.WithOrphanedMediaRetention(filesService, fastestRetentionAge)
-	case config.StorageRetentionModeHard:
-		retentionWorker = retentionWorker.WithHardMediaRetention(filesService, fastestRetentionAge)
-	}
-	// Active eviction is independent of TELESRV_STORAGE_RETENTION_MODE (can
-	// run even when that's "off") and reuses the same media sweep ticker.
-	retentionWorker = retentionWorker.WithStorageEviction(filesService, cfg.StorageEvictionEnable)
-	// retentionWorker.Run itself isn't started here -- see the
-	// filesService.SetRetentionPurgeNotifier call below, which must happen
-	// first so the worker's very first (synchronous) sweep tick can't purge
-	// blobs before there's anywhere to send the purge notice.
+		WithOrphanAuthKeyRetention(authKeyStore, activeSessions, cfg.OrphanAuthKeyRetention).
+		Run(ctx)
+	rollupHost, _ := os.Hostname()
+	rollupOwner := fmt.Sprintf("stats-rollup:%s:%d:%d", rollupHost, os.Getpid(), time.Now().UnixNano())
+	go maintenance.NewStatsRollupWorker(
+		channelStore,
+		rollupOwner,
+		logger.Named("maintenance").Named("stats-rollups"),
+		5*time.Minute,
+		14,
+		100,
+		900,
+	).WithStatsRollupMetrics(metricRegistry).Run(ctx)
 	go filesapp.NewUploadPartGCWorker(filesService, logger.Named("files").Named("upload_gc"),
 		cfg.UploadPartTTL,
 		cfg.UploadPartGCInterval,
@@ -1205,14 +1539,14 @@ func run(logger *zap.Logger) error {
 	if seeded, err := langPackService.SeedDirectory(ctx, cfg.LangPackSeedDir); err != nil {
 		return fmt.Errorf("seed langpack: %w", err)
 	} else if seeded > 0 {
-		logger.Info("langpack seed import complete", zap.String("dir", cfg.LangPackSeedDir), zap.Int("strings", seeded))
+		logger.Info("language pack seed import complete", zap.String("dir", cfg.LangPackSeedDir), zap.Int("strings", seeded))
 	}
 	// Country dialing code catalog: idempotently upsert the full official set
-	// (~235 countries) baked into the catalog into PG, overriding the migration's
-	// 2-country (US/CN) seed default. Otherwise the countries table is non-empty,
-	// ListCountries returns just those 2 rows and bypasses the catalog, so the
-	// login page/number formatting would only ever show 2 countries. An upsert
-	// failure only warns and doesn't block startup (falls back to the old 2 rows).
+	// (~235 countries) fixed in the catalog into PG, overwriting the migration's
+	// 2-country (US/CN) default seed. Otherwise the non-empty countries table makes
+	// ListCountries return those 2 rows and bypass the catalog, so the login page /
+	// number format shows only 2 countries. An upsert failure only warns and does not
+	// block startup (falling back to the old 2 rows).
 	if cs := catalog.Countries().Countries; len(cs) > 0 {
 		if err := helpStore.UpsertCountries(ctx, cs); err != nil {
 			logger.Warn("country dialing code seed import failed", zap.Error(err))
@@ -1221,11 +1555,10 @@ func run(logger *zap.Logger) error {
 		}
 	}
 
-	botStore := postgres.NewBotStore(pool)
-	// userCache 与 users 服务共享同一实例：bot 元数据写入（version bump）后必须
-	// 失效缓存，否则 TTL 内 getUsers 回旧 first_name/旧 bot_info_version。
-	userCache := memory.NewUserCache(memory.DefaultUserCacheTTL)
-	sweeper.Register(userCache)
+	// userCache is shared with the users service: after a bot metadata write
+	// (version bump) the cache must be invalidated, or getUsers returns a stale
+	// first_name/bot_info_version within the TTL.
+	userCache := redisstore.NewUserCache(rdb, redisstore.DefaultUserCacheTTL)
 	accountLifecycleStore := postgres.NewAccountLifecycleStore(pool)
 	accountOptions := []account.ServiceOption{
 		account.WithReactionSettings(passwordStore),
@@ -1234,6 +1567,7 @@ func run(logger *zap.Logger) error {
 		account.WithStickerCollections(passwordStore),
 		account.WithUserStickerSets(passwordStore),
 		account.WithSavedMusic(passwordStore),
+		account.WithAccountAppearance(passwordStore),
 		account.WithBusinessAutomation(passwordStore),
 		account.WithUsers(userStore),
 		account.WithPhoneChange(phoneChangeStore, authzStore, codeStore, userCache, cfg.DevAuthCode, cfg.AuthCodeTTL, cfg.AuthCodeMaxAttempts),
@@ -1262,7 +1596,7 @@ func run(logger *zap.Logger) error {
 			return fmt.Errorf("configure OTP webhook: %w", err)
 		}
 		webhookSender = configured
-		logger.Info("OTP webhook delivery enabled",
+		logger.Info("OTP Webhook delivery enabled",
 			zap.Bool("phone", cfg.PhoneCodeDeliveryProvider == "webhook"),
 			zap.Bool("email", (cfg.LoginEmailEnable || cfg.EmailSignupEnable) && cfg.EmailCodeDeliveryProvider == "webhook"))
 	}
@@ -1293,7 +1627,17 @@ func run(logger *zap.Logger) error {
 			account.WithLoginEmailVerification(codeStore, loginEmailSender, cfg.AuthCodeTTL, cfg.AuthCodeMaxAttempts, cfg.LoginEmailCodeLength))
 	}
 	accountService := account.NewService(passwordStore, accountOptions...)
-	botsService := botsapp.NewService(userStore, botStore, messageStore,
+	// The optional Telegram Serverless store is created here so BotFather can mint
+	// CLI access tokens; the management API reuses it later.
+	var serverlessStore serverless.Store
+	if cfg.ServerlessEnabled {
+		if cfg.ServerlessStore == "postgres" {
+			serverlessStore = serverless.NewPostgresStore(pool)
+		} else {
+			serverlessStore = serverless.NewMemoryStore()
+		}
+	}
+	botsOptions := []botsapp.Option{
 		botsapp.WithLogger(logger.Named("bots")),
 		botsapp.WithBlockChecker(contactStore),
 		botsapp.WithPublicChannelUsernameResolver(channelStore),
@@ -1302,16 +1646,19 @@ func run(logger *zap.Logger) error {
 		botsapp.WithGifCatalogSource(filesService),
 		botsapp.WithUserStickerSets(accountService),
 		botsapp.WithTelegramLogin(telegramLoginService),
+		botsapp.WithGramsrvOperatorBot(cfg.GramsrvBotChatIDs, adminService),
 		botsapp.WithDialogRateLimiter(rateLimiter, cfg.VerificationBotRateLimit, cfg.VerificationBotRateWindow),
 		botsapp.WithPublicBaseURL(cfg.PublicBaseURL),
-		botsapp.WithHideThirdPartyVerification(cfg.HideThirdPartyVerification),
-		botsapp.WithStarsMonthlyClaim(cfg.StarsMonthlyClaimAmount, cfg.StarsMonthlyClaimInterval))
-	// The built-in ChatBot, StickersBot and PremiumBot are seeded with the
-	// default product name (and, for PremiumBot, "Telegram Stars" --
-	// literally unbranded even in the original seed) in their bio
-	// (users.about) and description (bots.description). Align them with
-	// the active branding on startup so the seeded text is replaced.
-	// SetBotInfo writes both fields; the sync is a no-op when the text
+		botsapp.WithBotAPIURL(cfg.BotAPIPublicURL),
+	}
+	if serverlessStore != nil {
+		botsOptions = append(botsOptions, botsapp.WithServerlessProvisioner(serverless.NewProvisioner(serverlessStore.RegisterApp)))
+	}
+	botsService := botsapp.NewService(userStore, botStore, messageStore, botsOptions...)
+	// The built-in ChatBot and StickersBot are seeded with the default product
+	// name in their bio (users.about) and description (bots.description). Align
+	// them with the active branding on startup so the seeded "telesrv" text is
+	// replaced. SetBotInfo writes both fields; the sync is a no-op when the text
 	// already matches.
 	for _, botID := range []int64{domain.ChatBotUserID, domain.StickersBotUserID, domain.PremiumBotUserID} {
 		var wantAbout, wantDesc string
@@ -1340,8 +1687,10 @@ func run(logger *zap.Logger) error {
 	}
 	groupCallStore := postgres.NewGroupCallStore(pool)
 	groupCallsService := groupcallsapp.NewService(groupCallStore, groupcallsapp.WithPublicBaseURL(cfg.PublicBaseURL))
-	// 群通话媒体面：内嵌 pion SFU（M1+）。SFU 的 liveness reporter 把媒体面存活
-	// 回报给信令侧保活水位（sweeper 双过期判据的实现）；未启用则退化为纯信令（M0）。
+	// Group call media plane: embedded pion SFU (M1+). The SFU's liveness reporter
+	// reports media-plane liveness to the signaling-side keepalive watermark (the
+	// implementation of the sweeper's dual expiry criteria); when disabled it
+	// degrades to signaling only (M0).
 	sfuService := sfu.Service(sfu.Disabled())
 	if cfg.SFUEnable {
 		sfuAdvertise := cfg.SFUAdvertiseIP
@@ -1363,8 +1712,9 @@ func run(logger *zap.Logger) error {
 		}
 		sfuService = pionSFU
 	}
-	// 频道 RTMP 直播媒体面（Live Stream）：内嵌 RTMP ingest（OBS 推流）+ ffmpeg
-	// 切段。未启用时信令仍可用，观众停留在"等待推流"占位。
+	// Channel RTMP live media plane (Live Stream): embedded RTMP ingest (OBS
+	// streaming) + ffmpeg segmentation. When disabled, signaling still works and
+	// viewers stay on the "waiting for stream" placeholder.
 	var liveStreamService *livestream.Service
 	if cfg.LiveStreamEnable {
 		liveStreamService = livestream.NewService(livestream.Config{
@@ -1378,8 +1728,9 @@ func run(logger *zap.Logger) error {
 		}
 		defer liveStreamService.Close()
 	}
-	// 私聊通话中继（P3）：内嵌 TURN/STUN，phoneCall.connections 经 phoneConnectionWebrtc
-	// 下发。未启用时退回 P1 的纯信令 LAN 直连。
+	// Private call relay (P3): embedded TURN/STUN, with phoneCall.connections
+	// delivered via phoneConnectionWebrtc. When disabled it falls back to P1's
+	// signaling-only LAN direct connection.
 	turnService := turnsrv.Service(turnsrv.Disabled())
 	if cfg.TURNEnable {
 		turnAdvertise := cfg.TURNAdvertiseIP
@@ -1404,13 +1755,13 @@ func run(logger *zap.Logger) error {
 		defer t.Close()
 		turnService = t
 	}
-	// Restart recovery: SFU state is entirely lost, so mark every active call's
-	// participants left in bulk (version++); clients notice their own ssrc is
-	// gone via checkGroupCall and rejoin automatically.
+	// Server restart recovery: all SFU state is lost, so batch-set every active
+	// call's participants to left (version++); clients notice their ssrc disappeared
+	// via checkGroupCall and rejoin automatically.
 	if calls, err := groupCallsService.ResetAllParticipants(ctx, int(time.Now().Unix())); err != nil {
-		logger.Warn("clearing group call participants on restart failed", zap.Error(err))
+		logger.Warn("failed to clean up group call participants on restart", zap.Error(err))
 	} else if len(calls) > 0 {
-		logger.Info("cleared group call participants on restart", zap.Int("calls", len(calls)))
+		logger.Info("cleaned up group call participants on restart", zap.Int("calls", len(calls)))
 	}
 	phoneService := phoneapp.NewService(phoneapp.Config{
 		RingTimeout:            cfg.CallRingTimeout,
@@ -1419,61 +1770,317 @@ func run(logger *zap.Logger) error {
 		MaxRegistryEntries:     cfg.CallRegistryMaxEntries,
 		SignalingRatePerSecond: cfg.CallSignalingRate,
 	})
-	// 私聊端对端加密（Secret Chat）握手状态机 + qts 投递队列（盲中继）。
+	// Private end-to-end encryption (Secret Chat) handshake state machine + qts delivery queue (blind relay).
 	secretChatStore := postgres.NewSecretChatStore(pool)
 	encryptedQueueStore := postgres.NewEncryptedQueueStore(pool)
 	secretChatService := secretchatapp.NewService(secretChatStore, encryptedQueueStore)
-	starsStore := postgres.NewStarsStore(pool)
-	starsService := starsapp.NewService(starsStore, starsapp.WithStartingGrant(cfg.StarsStartingGrant),
-		starsapp.WithAuthorizations(authzStore), starsapp.WithAntiFarmGuard(cfg.StarsAntiFarmGuardEnabled),
-		starsapp.WithAntiFarmThreshold(cfg.StarsAntiFarmGuardThreshold))
-	premiumStore := postgres.NewPremiumStore(pool)
-	premiumService := premiumapp.NewService(premiumStore, starsService)
-	botsService.SetPremiumSource(premiumService)
-	botsService.SetStarsSource(starsService)
-	starsService.SetAntiAbuseNotifier(botsService)
-	// Crypto donations (deposit -> Stars): works out of the box, no manual
-	// setup step. The encryption key is a local file, generated the first
-	// time the server ever runs (same pattern as the RSA key below) unless
-	// TELESRV_DONATION_WALLET_KEY overrides it with a literal key; the
-	// wallet mnemonic itself is generated and stored, encrypted, the first
-	// time the server finds none in the database. See docs/donations.md.
+	starsStore := postgres.NewStarsStore(pool, postgres.WithStarsStartingGrantLock(startingGrantLock))
+	starsPurchaseStore := postgres.NewStarsPurchaseStore(pool, messageStore, channelStore)
+	starsService := stars.NewService(starsStore,
+		stars.WithStartingGrant(cfg.StarsStartingGrant),
+		stars.WithPurchaseStore(starsPurchaseStore))
+	premiumStore := postgres.NewPremiumStore(pool, messageStore, cfg.PremiumBotUserID)
+	if err := premiumStore.EnsurePremiumBotIdentity(ctx, cfg.PremiumBotUsername); err != nil {
+		return fmt.Errorf("configure Premium bot: %w", err)
+	}
+	// Assign embedded avatars to the built-in bots (idempotent). Runs after
+	// EnsurePremiumBotIdentity so the configured Premium bot ID exists before
+	// the avatar is attached to it. The official system account (777000) is
+	// seeded separately below because its avatar follows Server identity.
+	if err := botavatars.Seed(ctx, filesService, time.Now().Unix()); err != nil {
+		return fmt.Errorf("seed bot avatars: %w", err)
+	}
+	// The official system account mirrors Server Settings → Server identity:
+	// its display name was already set from identityStore above, and here its
+	// avatar is seeded from the operator's icon (falling back to the bundled
+	// default when none is configured). The watcher then keeps both in sync
+	// with later admin-panel edits without a restart, since the panel is a
+	// separate process that only writes identity.json.
+	seedOfficialAvatar := func(ctx context.Context, icon []byte, now int64) (bool, error) {
+		return botavatars.SeedOfficialSystemAvatar(ctx, filesService, icon, now)
+	}
+	if _, err := systemidentity.Apply(ctx, identityStore, seedOfficialAvatar, time.Now().Unix()); err != nil {
+		// Identity is a best-effort deployment branding layer: a malformed or
+		// unreadable identity.json must not stop the server from booting.
+		logger.Warn("apply server identity failed", zap.Error(err))
+	}
+	go (&systemidentity.Watcher{
+		Store:      identityStore,
+		SeedAvatar: seedOfficialAvatar,
+		Logger:     logger.Named("server-identity"),
+	}).Run(ctx)
+	premiumService := premiumapp.NewService(premiumStore, premiumapp.Config{
+		BotUserID: cfg.PremiumBotUserID,
+		Username:  cfg.PremiumBotUsername,
+		Stars:     starsService,
+	})
+	if err := premiumService.SyncPlans(ctx, cfg.PremiumPlans); err != nil {
+		return fmt.Errorf("sync Premium plans: %w", err)
+	}
+	botsService.SetPremium(premiumService)
+	// External payment providers for Stars/Premium fiat checkouts. Only the
+	// providers whose credentials are present are constructed; the registry
+	// orders them by the operator's declared preference.
+	var paymentProviders []paymentproviders.Provider
+	var paymentProvidersSkipped []string
+	for _, providerCfg := range cfg.PaymentProviderConfigs {
+		provider, ok := paymentproviders.Build(providerCfg.Name, providerCfg.Settings)
+		if !ok {
+			if paymentproviders.HasFactory(providerCfg.Name) {
+				paymentProvidersSkipped = append(paymentProvidersSkipped, providerCfg.Name)
+			}
+			continue
+		}
+		paymentProviders = append(paymentProviders, provider)
+	}
+	if len(paymentProvidersSkipped) > 0 {
+		logger.Info("payment providers listed without complete credentials",
+			zap.Strings("providers", paymentProvidersSkipped))
+	}
+	// A non-USD gateway must convert the USD catalog, so its rate is required
+	// rather than silently defaulting to a made-up number.
+	for _, provider := range paymentProviders {
+		// convertMinorUnits understands USD, RUB and EUR; reject anything else at
+		// startup rather than serving an empty catalog and failing checkout.
+		switch strings.ToUpper(provider.Currency()) {
+		case "USD":
+		case "RUB":
+			if cfg.PaymentUSDToRUB <= 0 {
+				return fmt.Errorf("TELESRV_PAYMENT_USD_RUB_RATE is required to price the %s gateway (invoices in RUB)", provider.ID())
+			}
+		case "EUR":
+			if cfg.PaymentUSDToEUR <= 0 {
+				return fmt.Errorf("TELESRV_PAYMENT_USD_EUR_RATE is required to price the %s gateway (invoices in EUR)", provider.ID())
+			}
+		case "CNY":
+			if cfg.PaymentUSDToCNY <= 0 {
+				return fmt.Errorf("TELESRV_PAYMENT_USD_CNY_RATE is required to price the %s gateway (invoices in CNY)", provider.ID())
+			}
+		default:
+			return fmt.Errorf("payment provider %s invoices in unsupported currency %s (only USD, RUB, EUR and CNY are supported)", provider.ID(), provider.Currency())
+		}
+	}
+	paymentProviderService := paymentproviders.NewService(paymentproviders.Config{
+		IntentStore:       postgres.NewPaymentIntentStore(pool),
+		Registry:          paymentproviders.NewRegistry(cfg.PaymentProviderOrder, paymentProviders...),
+		PublicBaseURL:     cfg.PublicBaseURL,
+		TopupTiers:        cfg.StarsTopupTiers,
+		USDToRUB:          cfg.PaymentUSDToRUB,
+		USDToEUR:          cfg.PaymentUSDToEUR,
+		USDToCNY:          cfg.PaymentUSDToCNY,
+		IntentTTL:         cfg.PaymentIntentTTL,
+		SettleMaxAttempts: cfg.PaymentReconcileAttempts,
+		Retention:         cfg.PaymentIntentRetention,
+		Logger:            logger.Named("payment-providers"),
+	})
+	intentSettler := &paymentIntentSettler{stars: starsService, premium: premiumService, now: time.Now}
+	paymentProviderService.SetSettler(intentSettler)
+	starGiftStore := postgres.NewStarGiftStore(pool)
+	starGiftUpgradeStore := postgres.NewStarGiftUpgradeStore(pool, messageStore, postgres.WithStarGiftLifecyclePolicy(domain.StarGiftLifecyclePolicy{
+		TransferStars: cfg.StarGiftTransferStars, DropOriginalDetailsStars: cfg.StarGiftDropOriginalDetailsStars,
+		OfferMinStars:      cfg.StarGiftOfferMinStars,
+		ExportDelaySeconds: int(cfg.StarGiftExportDelay / time.Second), TransferDelaySeconds: int(cfg.StarGiftTransferDelay / time.Second),
+		ResellDelaySeconds: int(cfg.StarGiftResellDelay / time.Second), CraftDelaySeconds: int(cfg.StarGiftCraftDelay / time.Second),
+		CraftChancePermille: cfg.StarGiftCraftChancePermille,
+	}))
+	starGiftLifecycleStore := postgres.NewStarGiftLifecycleStore(pool, messageStore, cfg.StarGiftTONStartingGrant,
+		postgres.WithStarGiftStartingGrantLock(startingGrantLock),
+		postgres.WithStarGiftMarketPolicy(domain.StarGiftMarketPolicy{
+			StarsProceedsPermille: cfg.StarGiftStarsProceedsPermille,
+			TONProceedsPermille:   cfg.StarGiftTONProceedsPermille,
+		}), postgres.WithStarGiftCrossCraftGenerator(newCrossCraftGenerator(cfg, blobBackend, logger)),
+		postgres.WithStarGiftCrossCraftChance(cfg.StarGiftCraftChancePermille),
+		postgres.WithStarGiftCrossCraftUsers(cfg.StarGiftCrossCraftUserIDs),
+		postgres.WithStarGiftCrossCraftBlobReader(blobBackend))
+	var starGiftWithdrawalOption stargifts.Option
+	if cfg.CustomFragmentEnabled {
+		starGiftWithdrawalProvider, providerErr := stargifts.NewCustomFragmentWithdrawalProvider(cfg.CustomFragmentPublicBaseURL)
+		if providerErr != nil {
+			return fmt.Errorf("init CustomFragment star gift withdrawal provider: %w", providerErr)
+		}
+		starGiftWithdrawalOption = stargifts.WithWithdrawalProvider(starGiftWithdrawalProvider)
+	} else {
+		starGiftWithdrawalOption, err = localStarGiftWithdrawalOption(cfg.PublicBaseURL, cfg.PublicLinkWebAddr, logger)
+	}
+	if err != nil {
+		return fmt.Errorf("init local star gift withdrawal provider: %w", err)
+	}
+	starGiftOptions := []stargifts.Option{
+		stargifts.WithUpgradeStore(starGiftUpgradeStore),
+		stargifts.WithLifecycleStore(starGiftLifecycleStore),
+	}
+	if starGiftWithdrawalOption != nil {
+		starGiftOptions = append(starGiftOptions, starGiftWithdrawalOption)
+	}
+	giftsService := stargifts.NewService(starGiftStore, blobBackend, cfg.DC, starGiftOptions...)
+	// The wallet-topup settler credits the internal TON wallet; the gifts service
+	// is built after the payment service, so bind it here — before the reconciler
+	// goroutine starts, which reads this field.
+	intentSettler.wallet = giftsService
+	go paymentProviderService.RunReconciler(ctx, cfg.PaymentReconcileInterval)
+	var customFragmentService *customfragment.Service
+	if cfg.CustomFragmentEnabled {
+		customFragmentService, err = customfragment.New(customfragment.Config{
+			PublicBaseURL: cfg.CustomFragmentPublicBaseURL, AppName: cfg.PublicAppName,
+			SigningKeyFile:      cfg.CustomFragmentSigningKeyFile,
+			GiftCollection:      cfg.CustomFragmentGiftCollection,
+			CollectionName:      cfg.CustomFragmentCollectionName,
+			MintAmountNanoton:   cfg.CustomFragmentMintAmountNanoton,
+			SubwalletID:         uint32(cfg.CustomFragmentSubwalletID),
+			AuthorizationTTL:    cfg.CustomFragmentAuthorizationTTL,
+			LiteserverConfigURL: cfg.CustomFragmentLiteserverConfigURL,
+			ABI:                 cfg.CustomFragmentABI,
+			Limiter:             rateLimiter,
+			APIRateLimit:        cfg.ClaimAPIRateLimit,
+			APIRateWindow:       cfg.ClaimAPIRateWindow,
+			TrustedProxyCIDRs:   cfg.TrustedProxyCIDRs,
+		}, giftsService, nil, logger.Named("custom-fragment"))
+		if err != nil {
+			return fmt.Errorf("init CustomFragment: %w", err)
+		}
+		defer customFragmentService.Close()
+		logger.Info("CustomFragment TON mainnet gift withdrawal enabled",
+			zap.String("collection", cfg.CustomFragmentGiftCollection),
+			zap.String("signing_public_key", customFragmentService.PublicKeyHex()))
+	}
+	starGiftClaimStore := postgres.NewStarGiftClaimStore(pool)
+	var giftClaimService *giftclaim.Service
+	var giftClaimTestService *giftclaim.Service
+	claimAPIRateLimit, claimAPIRateWindow := cfg.ClaimAPIRateLimit, cfg.ClaimAPIRateWindow
+	claimWithdrawRateLimit, claimWithdrawRateWindow := cfg.ClaimWithdrawRateLimit, cfg.ClaimWithdrawRateWindow
+	trustedProxyCIDRs := cfg.TrustedProxyCIDRs
+	wireGiftClaim := func(cfg giftClaimInstanceConfig) (*giftclaim.Service, error) {
+		if !cfg.Enabled {
+			return nil, nil
+		}
+		_, botSecret, _ := domain.ParseBotToken(cfg.BotToken)
+		if err := postgres.EnsureSystemUser(ctx, pool, cfg.SystemUser); err != nil {
+			return nil, fmt.Errorf("materialize %s identity: %w", cfg.BotHandle, err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO bots (bot_user_id, owner_user_id, token_secret) VALUES ($1, $1, $2) ON CONFLICT (bot_user_id) DO UPDATE SET token_secret=EXCLUDED.token_secret, updated_at=now()`, cfg.BotUserID, botSecret); err != nil {
+			return nil, fmt.Errorf("configure %s token: %w", cfg.BotHandle, err)
+		}
+		if _, err := botsService.SetBotMenuButton(ctx, cfg.BotUserID, domain.BotMenuButton{
+			Type: domain.BotMenuButtonWebView, Text: "Claim NFT", URL: strings.TrimRight(cfg.PublicBaseURL, "/") + cfg.BasePath,
+		}); err != nil {
+			menuErr := fmt.Errorf("configure %s Mini App: %w", cfg.BotHandle, err)
+			if !cfg.MenuButtonRequired {
+				logger.Warn("claim test instance skips menu button setup", zap.Error(menuErr))
+			} else {
+				return nil, menuErr
+			}
+		}
+		claimVerifier := customfragment.NewMainnetVerifier(cfg.LiteserverConfigURL)
+		svc, err := giftclaim.New(giftclaim.Config{
+			PublicBaseURL: cfg.PublicBaseURL, BotToken: cfg.BotToken, BotUserID: cfg.BotUserID, BasePath: cfg.BasePath,
+			Collection: cfg.Collection, AppName: cfg.AppName,
+			ChallengeTTL: cfg.ChallengeTTL, ProofTTL: cfg.ProofTTL, InitDataTTL: cfg.InitDataTTL,
+			Minter:       cfg.Minter,
+			Withdrawer:   cfg.Withdrawer,
+			Password:     cfg.Password,
+			Limiter:      rateLimiter,
+			APIRateLimit: claimAPIRateLimit, APIRateWindow: claimAPIRateWindow,
+			WithdrawRateLimit: claimWithdrawRateLimit, WithdrawRateWindow: claimWithdrawRateWindow,
+			TrustedProxyCIDRs: trustedProxyCIDRs,
+		}, starGiftClaimStore, claimVerifier, logger.Named("gift-claim"))
+		if err != nil {
+			claimVerifier.Close()
+			return nil, fmt.Errorf("init %s gift claim Mini App: %w", cfg.BotHandle, err)
+		}
+		go svc.RunOwnershipSync(ctx)
+		return svc, nil
+	}
+	if cfg.StarGiftClaimEnabled || cfg.StarGiftClaimTestEnabled {
+		giftClaimService, err = wireGiftClaim(giftClaimInstanceConfig{
+			Enabled: cfg.StarGiftClaimEnabled, BotUserID: domain.GiftClaimBotUserID,
+			SystemUser: domain.GiftClaimBotUser(), BotHandle: "@claim", BotToken: cfg.StarGiftClaimBotToken,
+			PublicBaseURL: cfg.StarGiftClaimPublicBaseURL, BasePath: "/claim",
+			Collection: cfg.CustomFragmentGiftCollection, AppName: cfg.CustomFragmentCollectionName,
+			LiteserverConfigURL: cfg.CustomFragmentLiteserverConfigURL,
+			ChallengeTTL:        cfg.StarGiftClaimChallengeTTL, ProofTTL: cfg.StarGiftClaimProofTTL, InitDataTTL: cfg.StarGiftClaimInitDataTTL,
+			Minter:             newGiftClaimMinter(customFragmentService),
+			Withdrawer:         giftsService,
+			Password:           accountService,
+			MenuButtonRequired: true,
+		})
+		if err != nil {
+			logger.Error("wire @claim gift claim failed", zap.Error(err))
+			return err
+		}
+		if giftClaimService != nil {
+			defer giftClaimService.Close()
+			logger.Info("TON Proof gift claim enabled", zap.String("url", cfg.StarGiftClaimPublicBaseURL), zap.String("bot", "@claim"))
+		}
+		giftClaimTestService, err = wireGiftClaim(giftClaimInstanceConfig{
+			Enabled: cfg.StarGiftClaimTestEnabled, BotUserID: domain.GiftClaimTestBotUserID,
+			SystemUser: domain.GiftClaimTestBotUser(), BotHandle: "@claimtest", BotToken: cfg.StarGiftClaimTestBotToken,
+			PublicBaseURL: cfg.StarGiftClaimTestPublicBaseURL, BasePath: "/claimtest",
+			Collection: cfg.CustomFragmentGiftCollection, AppName: cfg.CustomFragmentCollectionName,
+			LiteserverConfigURL: cfg.CustomFragmentLiteserverConfigURL,
+			ChallengeTTL:        cfg.StarGiftClaimChallengeTTL, ProofTTL: cfg.StarGiftClaimProofTTL, InitDataTTL: cfg.StarGiftClaimInitDataTTL,
+			Minter:             newGiftClaimMinter(customFragmentService),
+			Withdrawer:         giftsService,
+			Password:           accountService,
+			MenuButtonRequired: false,
+		})
+		if err != nil {
+			logger.Error("wire @claimtest gift claim failed", zap.Error(err))
+			return err
+		}
+		if giftClaimTestService != nil {
+			defer giftClaimTestService.Close()
+			logger.Info("TON Proof gift claim (test) enabled", zap.String("url", cfg.StarGiftClaimTestPublicBaseURL), zap.String("bot", "@claimtest"))
+		}
+	}
+	// Crypto donations (deposit -> Stars): OFF unless TELESRV_DONATIONS_ENABLED
+	// says otherwise.
 	//
-	// TELESRV_DONATIONS_ENABLED=false skips all of this: no wallet
-	// provisioning, no watchers, and botsService.donations stays nil, so
-	// /deposit just answers that it's unavailable (every method on a nil
-	// *donationsapp.Service is itself nil-safe, so leaving donationsService
-	// as a nil pointer below is enough -- nothing later needs its own guard).
-	var donationsService *donationsapp.Service
+	// It used to be on by default, which was wrong twice over. The wallet was
+	// provisioned on first boot of every deployment -- a real custodial BIP39
+	// mnemonic, a data/donation_wallet.key, and a warning about backing it up,
+	// created for a feature the operator had not asked for and could not use.
+	// And the seeded registry enabled the local Ganache chain, so every boot
+	// then dialled 127.0.0.1:7545, failed, and logged an ERROR for a chain
+	// that does not exist outside a developer's laptop.
+	//
+	// The service object is still constructed and still handed to the bot and
+	// the admin service, because both already treat it as optional: the bot's
+	// /deposit answers from a nil source, and the admin Donations page renders
+	// "not provisioned" against an empty chain list rather than erroring. That
+	// is deliberate -- an operator who has not enabled the feature can still
+	// read what it would take, without the server having quietly taken custody
+	// of anything.
+	donationStore := postgres.NewDonationStore(pool)
+	donationsService, donationsDeps := (*donationsapp.Service)(nil), adminapp.DonationsService(nil)
 	if cfg.DonationsEnabled {
 		donationWalletKey, err := donationsWalletKey(cfg)
 		if err != nil {
 			return fmt.Errorf("init donations wallet key: %w", err)
 		}
-		donationStore := postgres.NewDonationStore(pool)
 		donationsService, err = donationsapp.NewService(ctx, donationStore, donationWalletKey)
 		if err != nil {
 			return fmt.Errorf("init donations service: %w", err)
 		}
 		if !donationsService.Ready() {
-			mnemonic, err := donationsService.EnsureWallet(ctx)
-			if err != nil {
+			if _, err := donationsService.EnsureWallet(ctx); err != nil {
 				return fmt.Errorf("provision donations wallet: %w", err)
 			}
-			logger.Warn("generated a new crypto donations wallet -- back up this recovery phrase now, it will not be shown again",
-				zap.String("mnemonic", mnemonic))
+			logger.Warn("generated a new crypto donations wallet -- recovery phrase stored encrypted, back up data/donation_wallet.key")
 		}
-		donationsService.SetStarPrice(cfg.StarsUSDPriceMicros)
 		botsService.SetDonationsSource(donationsService)
 		donationsService.SetNotifier(botsService)
+		donationsDeps = donationsService
+	} else {
+		logger.Info("crypto donations disabled; set TELESRV_DONATIONS_ENABLED=true and enable a chain to turn it on")
 	}
-	// Passkey:凭据持久化走 postgres;一次性挑战走进程内内存(短 TTL,与 QR 登录 token
-	// 同属进程内一次性凭据,不跨实例)。
+	// Passkey: credentials are persisted in postgres; one-time challenges live in
+	// in-process memory (short TTL, the same kind of in-process one-time credential
+	// as the QR login token, not shared across instances).
 	passkeyStore := postgres.NewPasskeyStore(pool)
 	passkeyChallengeStore := memory.NewPasskeyChallengeStore()
 	passkeyService := passkeyapp.NewService(passkeyStore, passkeyChallengeStore, cfg.PasskeyRPID, cfg.DC,
 		passkeyapp.WithAllowedOrigins(cfg.PasskeyAllowedOrigins))
-	// 自定义云主题(Create a New Theme):主题目录与每用户已安装列表均持久化到 postgres。
+	// Custom cloud themes (Create a New Theme): both the theme catalog and each user's installed list are persisted in postgres.
 	themeService := themesapp.NewService(postgres.NewThemeStore(pool))
 	usersService := users.NewService(userStore, users.WithBaseUserCache(userCache), users.WithContactStore(contactStore), users.WithPhotoProvider(cachedPhotos), users.WithPrivacyEvaluator(privacyService), users.WithAccountFreezeProvider(userProjectionFacts), users.WithHideThirdPartyVerification(cfg.HideThirdPartyVerification), users.WithReservedUsernames(cfg.ReservedUsernames))
 	privacyService.ConfigureReadModels(usersService, channelStore)
@@ -1499,8 +2106,10 @@ func run(logger *zap.Logger) error {
 		),
 		dialogs.WithSharedDialogListSnapshotCache(dialogListSnapshotCache),
 	)
-	// 编译期保证 *users.Service 满足 channel fan-out 跨 viewer 投影预热的可选能力；签名漂移会在
-	// 这里立刻断编译，而非在运行时静默退化回 O(viewer) 逐 viewer 投影。
+	// Compile-time guarantee that *users.Service satisfies the optional capability
+	// for channel fan-out cross-viewer projection warm-up; a signature drift breaks
+	// the build right here rather than silently degrading at runtime to O(viewer)
+	// per-viewer projection.
 	var _ rpc.BatchViewerUsersResolver = usersService
 	channelsService := channelapp.NewService(channelStore,
 		channelapp.WithBotProfileResolver(botsService),
@@ -1518,6 +2127,13 @@ func run(logger *zap.Logger) error {
 	communitiesService := communitiesapp.NewService(communityStore)
 	ephemeralService := ephemeralapp.NewService(ephemeralStore, channelsService, usersService, botsService)
 	welcomeMessageService := welcomemessagesapp.NewService(welcomeMessageStore, channelsService)
+	transcriptionService := transcriptionapp.NewService(
+		messageTranscriptionStore,
+		filesService,
+		cfg.ASRURL,
+		cfg.ASRTimeout,
+		logger.Named("transcription"),
+	)
 	storiesService := storiesapp.NewService(storyStore, storiesapp.WithChannelStoryAccess(channelsService))
 	chatlistsService := chatlistsapp.NewService(
 		chatlistStore,
@@ -1593,7 +2209,7 @@ func run(logger *zap.Logger) error {
 		return fmt.Errorf("migrate legacy ephemeral reports: %w", err)
 	}
 	if legacyReportsMigrated > 0 {
-		logger.Info("旧 ephemeral 举报已迁移到统一审核管线",
+		logger.Info("legacy ephemeral reports migrated to the unified moderation pipeline",
 			zap.Int("reports", legacyReportsMigrated))
 	}
 	translationService := translationapp.NewService(
@@ -1609,18 +2225,22 @@ func run(logger *zap.Logger) error {
 		auth.WithLoginCodeDelivery(messageStore),
 		auth.WithPasswords(passwordStore),
 		auth.WithBotLogin(botStore),
+		auth.WithFrozenLoginGate(adminService, cfg.FrozenAccountPolicy == "ban"),
 		auth.WithPremiumGrant(cfg.PremiumGrantMonths),
-		auth.WithStarsGrantGuard(starsService),
-		auth.WithDefaultStickerSet(passwordStore, cfg.DefaultStickerSetID),
+		auth.WithAutoSubscribe(channelsService, cfg.AutoSubscribeChannels),
 		auth.WithCodeTTL(cfg.AuthCodeTTL),
 		auth.WithCodeMaxAttempts(cfg.AuthCodeMaxAttempts),
 		auth.WithPhoneCodeDelivery(phoneCodeSender, cfg.PhoneCodeLength),
 		auth.WithOTPDeliveryFailureObserver(func(_ context.Context, request otpdelivery.Request, err error) {
-			logger.Named("otp").Warn("supplementary OTP provider delivery failed, 777000 app-code login remains valid",
+			logger.Named("otp").Warn("additional OTP provider delivery failed; the 777000 App-code remains valid",
 				zap.String("delivery_id", request.DeliveryID),
 				zap.String("purpose", string(request.Purpose)),
 				zap.String("channel", string(request.Channel)),
 				zap.Error(err))
+		}),
+		auth.WithSignupIPFailureObserver(func(_ context.Context, userID int64, err error) {
+			logger.Named("auth").Warn("failed to record signup address for the starting-grant lock",
+				zap.Int64("user_id", userID), zap.Error(err))
 		}),
 		auth.WithLoginEmail(auth.LoginEmailOptions{
 			Enabled:      cfg.LoginEmailEnable,
@@ -1707,6 +2327,214 @@ func run(logger *zap.Logger) error {
 		}
 		appUpdateResolver = client
 	}
+	// Session geolocation (country/region for account.getAuthorizations). The
+	// protocol layer has no peer implementation of help.requestIpAddress, so when no
+	// endpoint is configured the resolver is nil and the list keeps returning the
+	// "Unknown" placeholder -- that is the expected path when disabled and must not
+	// prevent the service from starting.
+	geoIPResolver, err := geoip.New(geoip.Config{
+		Endpoints:          cfg.GeoIPEndpoints,
+		Timeout:            cfg.GeoIPTimeout,
+		Concurrency:        cfg.GeoIPConcurrency,
+		CacheTTL:           cfg.GeoIPCacheTTL,
+		NegativeTTL:        cfg.GeoIPNegativeTTL,
+		CacheSize:          cfg.GeoIPCacheSize,
+		RateLimitThreshold: cfg.GeoIPRateLimitThreshold,
+		RateLimitCooldown:  cfg.GeoIPRateLimitCooldown,
+		DownThreshold:      cfg.GeoIPDownThreshold,
+		DownCooldown:       cfg.GeoIPDownCooldown,
+	}, logger.Named("geoip"))
+	if err != nil {
+		return fmt.Errorf("init geoip resolver: %w", err)
+	}
+	if geoIPResolver != nil {
+		defer func() { _ = geoIPResolver.Close() }()
+		// The failover chain is ordered and printed at startup, so when diagnosing
+		// "why does this session show Unknown" you can see directly which backend was
+		// primary at the time.
+		logger.Info("session geolocation enabled",
+			zap.Strings("backends", geoip.EndpointNames(cfg.GeoIPEndpoints)))
+	} else {
+		logger.Info("session geolocation disabled: account.getAuthorizations keeps returning the Unknown placeholder")
+	}
+	// Layer 230 in-app TON wallet. Enabled only by explicit config: challenge/binding
+	// state lives only in local data/wallet, and the balance comes from telesrv's own
+	// TON ledger. The provider (toncenter) is unconfigured by default, so neither
+	// toncenter.* nor balance queries contact any external TON node.
+	var (
+		walletService       rpc.WalletService
+		localWalletCards    rpc.LocalWalletCardStore
+		tonConnectService   rpc.TonConnectService
+		tonConnectBridge    http.Handler
+		walletStreamHandler http.Handler
+		chainTransactions   storepkg.WalletChainTransactionStore
+		giftMarket          ton.GiftMarketChain
+		onrampService       rpc.OnrampService
+		// Hoisted so the name-auction escrow (built later, near the admin wiring)
+		// can reuse the live chain, the custody send path and the wallet bindings.
+		tonChain           ton.Chain
+		tonChainService    *walletapp.ChainService
+		walletAddrResolver func(context.Context, string) (int64, bool, error)
+	)
+	// Wallet on-ramp: the RPC surface is served from the configured gateways.
+	// createOnrampSession opens a wallet_topup payment intent through the
+	// paymentproviders stack, and the payment reconciler credits the internal
+	// ledger, so the credited amount is always derived from the charge. The
+	// credit is a ledger write, so it is only meaningful while the wallet reads
+	// its balance from that ledger; in TON chain-balance mode the credit would be
+	// invisible, so the surface is gated off there.
+	if len(cfg.OnrampProviders) > 0 {
+		if cfg.TONEnabled {
+			logger.Warn("wallet onramp disabled: TON_ENABLED serves the wallet balance from the chain, so an internal ledger top-up would be invisible")
+		} else {
+			onrampService = onrampapp.New(onrampProvidersFromConfig(cfg.OnrampProviders))
+			logger.Info("wallet onramp enabled", zap.Int("providers", len(cfg.OnrampProviders)))
+		}
+	}
+	chainTransactions = postgres.NewWalletChainTransactionStore(pool)
+	if cfg.WalletStateDir != "" {
+		walletStore, err := walletapp.NewFileStore(cfg.WalletStateDir)
+		if err != nil {
+			return fmt.Errorf("open wallet state directory: %w", err)
+		}
+		defer func() { _ = walletStore.Close() }()
+		var walletProvider walletapp.Provider
+		if cfg.WalletToncenterAPIKey != "" {
+			walletProvider = walletapp.NewToncenter(cfg.WalletToncenterAPIKey)
+		}
+		// When the master key is missing, a 0600 file is generated automatically;
+		// without it telesrv cannot custody wallets it generates itself, and
+		// inputWalletNew is explicitly rejected rather than writing a plaintext key.
+		walletKeys, err := walletapp.LoadOrCreateKeyCipher(cfg.WalletKeyFile)
+		if err != nil {
+			return fmt.Errorf("load wallet master key: %w", err)
+		}
+		if err := walletStore.ValidateKeyCipher(walletKeys); err != nil {
+			return fmt.Errorf("validate wallet custody keys: %w", err)
+		}
+		// Wallet bindings are available whenever the wallet store is, so the
+		// name-auction assigner can resolve a winner address even with the chain
+		// read-only. The escrow itself is wired only under cfg.TONEnabled.
+		walletAddrResolver = walletStore.WalletUserByAddress
+		// The balance source is the real chain when TON is enabled, and the
+		// local ledger otherwise. Either way the rest of the wallet is unchanged.
+		walletBalance := walletapp.TONLedgerBalanceSource(starGiftLifecycleStore.TonBalance)
+		walletOpts := []walletapp.ServiceOption{
+			walletapp.WithTransactionSource(walletapp.TONLedgerTransactionSource(starGiftLifecycleStore.TonTransactions)),
+			walletapp.WithKeyCipher(walletKeys),
+			walletapp.WithBackupDC(cfg.DC),
+			walletapp.WithInternalTransfers(cfg.WalletInternalTransfers, postgres.NewWalletTransferStore(pool, messageStore, cfg.StarGiftTONStartingGrant)),
+			walletapp.WithStakingLedger(chainTransactions),
+		}
+		if cfg.TONEnabled {
+			var (
+				chain        ton.Chain
+				chainHistory ton.HistoryChain
+			)
+			if cfg.TONOffline {
+				offlineChain := offline.New(cfg.TON.Network)
+				if configurer, ok := interface{}(offlineChain).(interface{ SetGiftMarketABI(ton.ABIVersion) }); ok {
+					configurer.SetGiftMarketABI(cfg.TON.GiftMarketABI)
+				}
+				chain = offlineChain
+				chainHistory = chain.(ton.HistoryChain)
+				logger.Info("ton network offline", zap.String("network", string(cfg.TON.Network)))
+			} else {
+				tonClient, err := ton.NewClient(cfg.TON)
+				if err != nil {
+					return fmt.Errorf("configure ton network: %w", err)
+				}
+				defer tonClient.Close()
+				probeCtx, cancelProbe := context.WithTimeout(context.Background(), 10*time.Second)
+				if err := tonClient.Probe(probeCtx); err != nil {
+					logger.Warn("ton network probe failed; wallet chain calls will fail until it recovers",
+						zap.String("network", string(cfg.TON.Network)), zap.Error(err))
+				} else {
+					logger.Info("ton network online", zap.String("network", string(cfg.TON.Network)))
+				}
+				cancelProbe()
+				chain = tonClient
+				chainHistory = tonClient
+			}
+			// Serve the wallet's toncenter surface (balance/state/seqno) from the
+			// chain, so enabling the network does not leave the provider the client
+			// polls on the Money screen answering WALLET_PROVIDER_UNAVAILABLE. An
+			// unsupported endpoint still falls through to the HTTP provider above.
+			walletProvider = walletapp.NewChainProvider(chain, walletProvider)
+			chainService, err := walletapp.NewChainService(chain, walletKeys, walletStore, cfg.TON.Gas, cfg.TON.Network)
+			if err != nil {
+				return fmt.Errorf("configure ton chain service: %w", err)
+			}
+			tonChain = chain
+			tonChainService = chainService
+			// The Layer 234 on-chain gift marketplace is enabled only when its
+			// contract is configured; otherwise the methods fail closed.
+			if market, ok := chain.(ton.GiftMarketConfigurer); ok && cfg.TON.GiftMarketAddress != "" {
+				market.SetGiftMarketAddress(cfg.TON.GiftMarketAddress)
+				logger.Info("ton gift marketplace enabled", zap.String("address", cfg.TON.GiftMarketAddress))
+			}
+			if gm, ok := chain.(ton.GiftMarketChain); ok {
+				giftMarket = gm
+			}
+			// The Layer 236 staking family is enabled only when its pool contract
+			// is configured; otherwise the methods fail closed with
+			// STAKING_UNAVAILABLE.
+			if staking, ok := chain.(ton.StakingConfigurer); ok && cfg.TON.StakingPoolAddress != "" {
+				staking.SetStakingPoolAddress(cfg.TON.StakingPoolAddress)
+				logger.Info("ton staking pool enabled", zap.String("address", cfg.TON.StakingPoolAddress))
+			}
+			if staking, ok := chain.(ton.StakingBackend); ok && staking.StakingPoolAddress() != "" {
+				walletOpts = append(walletOpts, walletapp.WithStaking(staking))
+			}
+			// The name-auction escrow contract is enabled only when its address is
+			// configured; otherwise auctions stay server-side bookkeeping.
+			if auction, ok := chain.(ton.AuctionV2Configurer); ok && cfg.TON.AuctionAddress != "" {
+				auction.SetAuctionAddress(cfg.TON.AuctionAddress)
+				logger.Info("ton name-auction contract configured", zap.String("address", cfg.TON.AuctionAddress))
+			}
+			walletBalance = walletapp.TONChainBalanceSource(chain, walletStore.WalletLinks)
+			chainAccountBalance := func(ctx context.Context, address string) (int64, error) {
+				account, err := chain.Account(ctx, address)
+				if err != nil {
+					return 0, err
+				}
+				return account.BalanceNanoton, nil
+			}
+			walletOpts = append(walletOpts,
+				walletapp.WithChain(chainService),
+				walletapp.WithNFTChain(chain.(ton.NFTChain)),
+				walletapp.WithTransactionSource(walletapp.TONChainTransactionSource(chainHistory, walletStore.WalletLinks, chainAccountBalance)))
+		}
+		walletOpts = append([]walletapp.ServiceOption{walletapp.WithBalanceSource(walletBalance)}, walletOpts...)
+		if !cfg.TONEnabled {
+			walletOpts = append(walletOpts, walletapp.WithLinkCommit(userStore.CommitLocalWalletLink))
+		}
+		walletSvc := walletapp.NewService(walletStore, walletProvider, cfg.AdvertiseIP, walletOpts...)
+		walletService = walletSvc
+		if !cfg.TONEnabled {
+			localWalletCards = walletStore
+			userStore.SetLocalWalletLinks(walletStore.WalletLinks)
+			starGiftClaimStore.SetLocalWalletLinks(walletStore.WalletLinks)
+		}
+		if cfg.TONEnabled && strings.TrimSpace(cfg.PublicBaseURL) != "" {
+			walletStreamHandler = walletapp.NewStreamHandler(walletSvc, "/wallet/stream")
+		}
+		tonConnectSvc := tonconnectapp.NewService(
+			tonconnectapp.WithStore(postgres.NewTonConnectStore(pool)),
+			tonconnectapp.WithManifestFetcher(tonconnectapp.NewHTTPManifestFetcher()),
+			tonconnectapp.WithLogger(logger.Named("tonconnect")),
+		)
+		tonConnectService = tonConnectSvc
+		tonConnectBridge = tonconnectapp.NewBridge(tonConnectSvc, logger.Named("tonconnect"))
+		logger.Info("in-app TON wallet enabled",
+			zap.String("state_dir", cfg.WalletStateDir),
+			zap.Bool("ton_provider", walletProvider != nil),
+			zap.Bool("ton_chain", cfg.TONEnabled),
+			zap.Bool("ton_offline", cfg.TONOffline),
+			zap.Bool("ton_connect", true))
+	} else {
+		logger.Info("in-app TON wallet disabled: wallet.* returns WALLET_UNAVAILABLE")
+	}
 	router := rpc.New(rpc.Config{
 		DC:                       cfg.DC,
 		DefaultCountryCode:       cfg.DefaultCountryCode,
@@ -1720,17 +2548,31 @@ func run(logger *zap.Logger) error {
 		AuthCodeRateWindow:       cfg.AuthCodeRateWindow,
 		CatchupRateLimit:         cfg.CatchupRateLimit,
 		CatchupRateWindow:        cfg.CatchupRateWindow,
+		SRPRateLimit:             cfg.SRPRateLimit,
+		SRPRateWindow:            cfg.SRPRateWindow,
+		WithdrawalRateLimit:      cfg.WithdrawalRateLimit,
+		WithdrawalRateWindow:     cfg.WithdrawalRateWindow,
+		PaymentRateLimit:         cfg.PaymentRateLimit,
+		PaymentRateWindow:        cfg.PaymentRateWindow,
 		ChannelNudgeMaxTargets:   cfg.ChannelNudgeMaxTargets,
 		CallSignalingMaxBytes:    cfg.CallSignalingMaxBytes,
 		CallForceRelay:           cfg.CallForceRelay,
 		GroupCallMaxParticipants: cfg.GroupCallMaxParticipants,
 		RtmpIngestURL:            cfg.LiveStreamRtmpURL,
 		PublicBaseURL:            cfg.PublicBaseURL,
+		StatsTokenSecret:         cfg.StatsTokenSecret,
+		ContactTokenSecret:       cfg.ContactTokenSecret,
 		UpdatePublicURL:          cfg.UpdatePublicURL,
 		PublicAppScheme:          cfg.PublicAppScheme,
 		PublicAppLinkBase:        cfg.PublicAppLinkBase,
-		// PFS temp→perm 解析缓存：显式撤销会清缓存并断开连接，re-bind 即时失效；
-		// 配置 TTL 只承担跨进程/异常失效兜底，避免大连接数周期性打满 PG。
+		FrozenAccountPolicy:      cfg.FrozenAccountPolicy,
+		ChatTextPolicy:           cfg.ChatTextPolicy,
+		ContentPolicyAutoReport:  cfg.ContentPolicyAutoReport,
+		AllowDevPayments:         cfg.AllowDevPayments,
+		// PFS temp→perm resolution cache: an explicit revocation clears the cache and
+		// drops the connection, so a re-bind invalidates immediately; the configured
+		// TTL only serves as a fallback for cross-process/abnormal invalidation,
+		// avoiding a large connection count periodically saturating PG.
 		TempKeyResolveCacheTTL:         cfg.TempKeyResolveCacheTTL,
 		TempKeyResolveCacheMaxEntries:  cfg.TempKeyResolveCacheMaxEntries,
 		PeerIdentityCacheMaxEntries:    cfg.PeerIdentityCacheMaxEntries,
@@ -1752,12 +2594,16 @@ func run(logger *zap.Logger) error {
 		Account:              accountService,
 		Privacy:              privacyService,
 		Help: help.NewService(helpStore, helpStore,
+			help.WithLogger(logger.Named("help")),
 			help.WithMapboxToken(cfg.MapboxToken),
-			help.WithEmailSignupEnable(cfg.EmailSignupEnable),
-			help.WithEmailSignupPhonePrefixes(cfg.EmailSignupPhonePrefixes),
-			help.WithMaxUploadFileBytes(cfg.StorageMaxUploadFileBytes),
-			help.WithAccountFreezeProvider(adminService),
-		),
+			help.WithPremiumBotUsername(cfg.PremiumBotUsername),
+			// The wallet requires an explicit state directory; an empty directory is how an
+			// operator turns it off, and that is exactly when a client must be told
+			// the wallet is unavailable rather than shown an entry that cannot work.
+			help.WithWalletAvailable(walletService != nil),
+			help.WithInternalWalletTransfers(cfg.WalletInternalTransfers),
+			help.WithNewsFeed(cfg.NewsFeed),
+			help.WithAccountFreezeProvider(adminService)),
 		AppUpdates:                   appUpdateResolver,
 		AccountFreeze:                userProjectionFacts,
 		AccountFreezeNotifications:   adminService,
@@ -1780,6 +2626,7 @@ func run(logger *zap.Logger) error {
 		Chatlists:                    chatlistsService,
 		Messages:                     messagesService,
 		Translation:                  translationService,
+		Transcriptions:               transcriptionService,
 		Channels:                     channelsService,
 		Communities:                  communitiesService,
 		Files:                        filesService,
@@ -1793,8 +2640,16 @@ func run(logger *zap.Logger) error {
 		SecretChats:                  secretChatService,
 		Stars:                        starsService,
 		Premium:                      premiumService,
-		Gifts:                        starGiftsService,
-		AccountRatings:               ratingService,
+		Gifts:                        giftsService,
+		PaymentProviders:             paymentProviderService,
+		Wallet:                       walletService,
+		LocalWalletCardGifts:         postgres.NewStarGiftClaimStore(pool),
+		LocalWalletCards:             localWalletCards,
+		TonConnect:                   tonConnectService,
+		ChainTransactions:            chainTransactions,
+		GiftMarket:                   giftMarket,
+		Onramp:                       onrampService,
+		MainTabs:                     postgres.NewPeerMainTabStore(pool),
 		Passkey:                      passkeyService,
 		Themes:                       themeService,
 		GroupCalls:                   groupCallsService,
@@ -1805,7 +2660,38 @@ func run(logger *zap.Logger) error {
 		Sessions:                     activeSessions,
 		Metrics:                      metricRegistry,
 		Inline:                       inlineRegistryStore,
-		Limiter:                      rateLimiter,
+		Widgets:                      widgetStore,
+		WidgetQueries:                widgetQueryStore,
+		Feed:                         feedStore,
+		FeaturedStickers:             postgres.NewFeaturedStickerReadStore(pool),
+		NewsFeed:                     cfg.NewsFeed,
+		PeerSpam:                     postgres.NewPeerSpamStore(pool),
+		StatsGraphCache:              statsGraphCacheStore,
+		SIMBind: func() rpc.SIMBindService {
+			// Off unless an operator explicitly opts in (TELESRV_SIM_BIND_ENABLE):
+			// the bind verifies the deployment's fixed development code, which is
+			// only actually delivered in development mode, so in any other mode (or
+			// without the opt-in) the family fails closed with
+			// SIM_BIND_UNAVAILABLE rather than returning an undelivered code.
+			if !cfg.SIMBind || cfg.PhoneCodeDeliveryProvider != "development" {
+				return nil
+			}
+			svc := simbindapp.New(simbindapp.Config{
+				Store: simBindStore,
+				Code:  cfg.DevAuthCode,
+				Clock: time.Now,
+				// authorization.sim_bind_primary is only projected with an explicit
+				// opt-in; the development code is not a real verification channel.
+				ProjectPrimary: cfg.SIMBindProjectPrimary,
+				Logger:         logger.Named("simbind"),
+			})
+			if svc == nil {
+				return nil
+			}
+			return svc
+		}(),
+		PushTokens: pushTokenStore,
+		Limiter:    rateLimiter,
 	}, logger.Named("rpc"), clock.System)
 	readModelListener := postgres.NewReadModelChangeListener(cfg.PostgresDSN, postgres.ReadModelCacheSet{
 		ReadModelVersions:   readModelVersionStore,
@@ -1836,34 +2722,91 @@ func run(logger *zap.Logger) error {
 	go ratingapp.NewRecomputeWorker(ratingService, logger.Named("rating").Named("recompute"),
 		cfg.RatingRecomputeInterval, cfg.RatingRecomputeBatch).Run(ctx)
 	activeSessions.SetLifecycleObserver(router)
+	// Collectible name auctions. The on-chain escrow is wired only when the
+	// contract and the custody wallet that owns it are both configured; otherwise
+	// the auction stays server-side bookkeeping (the Assigner still hands a
+	// settled name to the winner when a wallet binding resolves it).
+	var auctionEscrow *nameauctionapp.Escrow
+	if tonChain != nil && tonChainService != nil && cfg.TON.AuctionAddress != "" && cfg.TONAuctionOwnerUserID > 0 {
+		if backend, ok := tonChain.(ton.AuctionV2Backend); ok {
+			ownerAddr, bound, aerr := tonChainService.CustodyAddress(ctx, cfg.TONAuctionOwnerUserID)
+			switch {
+			case aerr != nil:
+				logger.Warn("name-auction escrow not enabled: cannot derive the owner wallet address", zap.Error(aerr))
+			case !bound:
+				logger.Warn("name-auction escrow not enabled: TELESRV_TON_AUCTION_OWNER_USER_ID has no custodial wallet",
+					zap.Int64("owner_user_id", cfg.TONAuctionOwnerUserID))
+			default:
+				auctionEscrow = nameauctionapp.NewEscrow(backend,
+					auctionEscrowSender{chain: tonChainService, owner: cfg.TONAuctionOwnerUserID},
+					ownerAddr, cfg.TON.AuctionOpenValueNanoton)
+				logger.Info("name-auction on-chain escrow enabled",
+					zap.String("address", cfg.TON.AuctionAddress), zap.Int64("owner_user_id", cfg.TONAuctionOwnerUserID))
+			}
+		}
+	}
+	// Build the assigner from whatever registries are wired; a phone-only or
+	// username-only deployment still gets one.
+	var (
+		usernameRegistry nameauctionapp.UsernameRegistry
+		phoneRegistry    nameauctionapp.PhoneRegistry
+	)
+	if usernamesService != nil {
+		usernameRegistry = usernamesService
+	}
+	if collectiblePhoneStore != nil {
+		phoneRegistry = collectiblePhoneStore
+	}
+	var nameAuctionAssigner nameauctionapp.Assigner
+	if walletAddrResolver != nil && (usernameRegistry != nil || phoneRegistry != nil) {
+		nameAuctionAssigner = nameauctionapp.NewRegistryAssigner(walletAddrResolver, usernameRegistry, phoneRegistry, "name-auction")
+	}
+	nameAuctionService := nameauctionapp.NewService(
+		nameauctionapp.WithStore(postgres.NewNameAuctionStore(pool)),
+		nameauctionapp.WithAssigner(nameAuctionAssigner),
+		nameauctionapp.WithEscrow(auctionEscrow),
+	)
+	if auctionEscrow != nil && auctionEscrow.Configured() {
+		go nameauctionapp.NewReconciler(nameAuctionService, 0, 0, logger.Named("nameauction").Named("reconcile")).Run(ctx)
+	}
 	adminService.Configure(adminapp.Dependencies{
-		Auth:                   authService,
-		Revoker:                router,
-		Users:                  usersService,
-		Premium:                premiumService,
-		Donations:              donationsService,
-		Stars:                  starsService,
-		UserNotifier:           router,
-		UserModerationNotifier: router,
-		FreezeNotifier:         router,
-		Channels:               channelsService,
-		ChannelNotifier:        router,
-		Messages:               messagesService,
-		Photos:                 filesService,
-		StickerSets:            filesService,
-		GifCatalog:             filesService,
-		Storage:                filesService,
-		Bots:                   botsService,
-		Emoji:                  filesService,
-		Moderation:             moderationService,
-		Usernames:              usernamesService,
-		Verification:           verificationService,
-		BotVerification:        botVerificationService,
-		Account:                accountService,
-		Broadcast:              broadcastService,
-		Rating:                 ratingService,
-		StarGifts:              starGiftsService,
-		GiftPacks:              giftPackLibrary,
+		Auth:                    authService,
+		Revoker:                 router,
+		Users:                   usersService,
+		UserLookup:              userStore,
+		Account:                 accountService,
+		Photos:                  filesService,
+		StorageMaintenance:      filesService,
+		Donations:               donationsDeps,
+		Stars:                   starsService,
+		Premium:                 premiumService,
+		StarsNotifier:           router,
+		UserNotifier:            router,
+		UserModerationNotifier:  router,
+		FreezeNotifier:          router,
+		AccountDeletion:         accountLifecycleStore,
+		AccountDeletionNotifier: router,
+		Channels:                channelsService,
+		ChannelNotifier:         router,
+		Messages:                messagesService,
+		Gifts:                   giftsService,
+		GiftGranter:             router,
+		Bots:                    botsService,
+		Broadcast:               broadcastService,
+		Emoji:                   filesService,
+		StickerSets:             filesService,
+		GifCatalog:              filesService,
+		Moderation:              moderationService,
+		Usernames:               usernamesService,
+		NameAuctions:            nameAuctionService,
+		CollectiblePhones:       collectiblePhoneStore,
+		Rating:                  ratingService,
+		Verification:            verificationService,
+		BotVerification:         botVerificationService,
+		ItemPrices:              postgres.NewItemPriceStore(pool),
+		UniqueGifts:             starGiftClaimStore,
+		TonDNS:                  tondns.New(cfg.CustomFragmentLiteserverConfigURL),
+		UsernameWallets:         postgres.NewStarGiftClaimStore(pool),
 	})
 	// The RPC edge owns the tg.* projection cache and the standard non-PTS
 	// updateUser/updateChannel refresh, so committed registry mutations are
@@ -1950,17 +2893,30 @@ func run(logger *zap.Logger) error {
 		moderationActionExecutor,
 		logger.Named("moderation").Named("actions"),
 	).Run(ctx)
-	// bot session 撤销、在线通知与 @ChatBot 流式草稿推送经 router 实现（需 tg.* 边界），
-	// router 创建后注入。
+	// Bot session revocation, online notifications and @ChatBot streaming draft
+	// pushes are implemented via the router (they need the tg.* boundary), injected
+	// after the router is created.
 	botsService.SetRouterHooks(router)
 	botsService.SetTextDraftPusher(router)
-	go rpc.NewOutboxDispatcher(updateEventStore, dispatchOutboxStore, activeSessions, logger.Named("rpc").Named("outbox"),
+	transcriptionService.SetCompletionHandler(router.PushTranscribedAudioUpdate)
+	transcriptionService.SetFileCompletionHandler(router.PushTranscribedAudioFileUpdate)
+	outboxOptions := []rpc.OutboxOption{
 		rpc.WithOutboxWorkers(cfg.OutboxWorkers),
 		rpc.WithOutboxBatch(cfg.OutboxBatch),
 		rpc.WithOutboxInterval(cfg.OutboxInterval),
 		rpc.WithOutboxPushTimeout(cfg.OutboundPushTimeout),
 		rpc.WithOutboxMetrics(metricRegistry),
 		rpc.WithOutboxUpdateBuilder(router.BuildOutboxUpdates),
+	}
+	if offlinePushBridge != nil {
+		outboxOptions = append(outboxOptions,
+			rpc.WithOfflinePusher(offlinePushBridge),
+			rpc.WithOutboxPushAlways(cfg.PushAlways),
+		)
+		go offlinePushBridge.Run(ctx)
+	}
+	go rpc.NewOutboxDispatcher(updateEventStore, dispatchOutboxStore, activeSessions, logger.Named("rpc").Named("outbox"),
+		outboxOptions...,
 	).Run(ctx)
 	go rpc.NewBootstrapUpdateDispatcher(router, logger.Named("rpc").Named("bootstrap")).Run(ctx)
 	go rpc.NewWelcomeDeliveryDispatcher(router, welcomeMessageStore, logger.Named("rpc").Named("welcome-delivery")).Run(ctx)
@@ -1973,6 +2929,7 @@ func run(logger *zap.Logger) error {
 	go router.RunBotAPIEnqueue(ctx)
 	go router.RunPresenceLastSeenBatch(ctx)
 	go router.RunPresenceSweeper(ctx, time.Minute)
+	go router.RunAuthorizationExpirySweeper(ctx, time.Minute)
 	go activeSessions.RunPendingSweeper(ctx, time.Minute)
 	go router.RunPremiumSweeper(ctx, cfg.PremiumSweepInterval, cfg.PremiumSweepBatch)
 	go router.RunAccountLifecycle(ctx, time.Minute, 500)
@@ -1981,22 +2938,79 @@ func run(logger *zap.Logger) error {
 	if telegramLoginService != nil {
 		go runTelegramLoginRetention(ctx, telegramLoginService, cfg.TelegramLoginRetention, cfg.TelegramLoginSweepInterval, cfg.TelegramLoginSweepBatch, logger.Named("telegram-login-retention"))
 	}
+	go runStartingGrantClaimRetention(ctx, starsStore, cfg.StartingGrantWindow, logger.Named("starting-grant-retention"))
+	go func() {
+		interval := cfg.StarGiftSweepInterval
+		if interval <= 0 {
+			interval = 15 * time.Second
+		}
+		batch := cfg.StarGiftSweepBatch
+		if batch <= 0 {
+			batch = 1000
+		}
+		run := func() {
+			if err := giftsService.SweepLifecycle(ctx, int(time.Now().Unix()), batch); err != nil && ctx.Err() == nil {
+				logger.Warn("star_gift_lifecycle_sweep_failed", zap.Error(err))
+			}
+		}
+		run()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				run()
+			}
+		}
+	}()
 	go router.RunInlineBotPushSubscriber(ctx)
 	go router.RunBotCallbackAnswerSubscriber(ctx)
+	go router.RunBotWidgetQueryAnswerSubscriber(ctx)
 	go router.RunEphemeralPushSubscriber(ctx)
-	if donationsService.Ready() {
-		// Also remembers ctx/cfg.DonationPollInterval/logger so a chain added
-		// or (re-)enabled later through the admin panel starts its own
-		// watcher immediately, without needing a restart to be picked up --
-		// see StartWatchers' doc comment.
-		if err := donationsService.StartWatchers(ctx, cfg.DonationPollInterval, logger.Named("donations")); err != nil {
+	// Watchers only exist when the feature is switched on AND the wallet is
+	// provisioned. EnabledChains can still return a chain whose rpc_url an
+	// operator has since cleared, so each one is checked rather than dialed
+	// blind -- that was the source of a connection-refused ERROR on every boot
+	// of every server (see the seed migration's ganache row).
+	if donationsService != nil && donationsService.Ready() {
+		donationChains, err := donationsService.EnabledChains(ctx)
+		if err != nil {
 			logger.Warn("list enabled donation chains failed; no donation watchers started", zap.Error(err))
 		}
-		// Chains configured with an automatic price source keep their USD
-		// rate fresh here; manually priced ones are never touched.
-		go donationsService.StartPriceRefresher(ctx, cfg.DonationPriceRefreshInterval, logger.Named("donations").Named("prices"))
+		for _, chain := range donationChains {
+			if !chain.Watchable() {
+				// Enabled but not yet configured (empty rpc_url, or no price
+				// feed). Say so once, at Warn: this is a row an operator will
+				// finish filling in, not a fault in the server.
+				logger.Named("donations").Named(chain.Key).Warn(
+					"chain is enabled but has no RPC endpoint; no watcher started", zap.String("rpc_url", chain.RPCURL))
+				continue
+			}
+			chainLog := logger.Named("donations").Named(chain.Key)
+			go func(chainKey string, log *zap.Logger) {
+				err := donationsService.WatchChain(ctx, chainKey, cfg.DonationPollInterval, log)
+				if err == nil || errors.Is(err, context.Canceled) {
+					return
+				}
+				// A watcher that stops is either the chain being unreachable
+				// or the operator misconfiguring it, and in both cases the
+				// operator has to look at it. It is a configuration problem
+				// with the deployment, not an internal failure, so it is a
+				// Warn with the chain named -- previously every boot logged
+				// an unparameterised ERROR for the seeded local chain.
+				log.Warn("donation watcher stopped", zap.Error(err))
+			}(chain.Key, chainLog)
+		}
 	}
-	if _, err := botapi.Start(ctx, cfg.BotAPIAddr, botsService, usersService, router, router, logger.Named("botapi")); err != nil {
+	botAPIOptions := []botapi.Option{
+		botapi.WithPrivateWebhookNetworks(cfg.BotAPIWebhookAllowPrivateNetworks),
+		botapi.WithFreezeChecker(adminService),
+		botapi.WithFrozenAccountPolicy(cfg.FrozenAccountPolicy),
+	}
+	botAPIServer, err := botapi.Start(ctx, cfg.BotAPIAddr, botsService, usersService, router, router, router, logger.Named("botapi"), botAPIOptions...)
+	if err != nil {
 		return fmt.Errorf("start bot api: %w", err)
 	}
 	// Scoped tokens carry a bounded permission set; the master token stays
@@ -2013,67 +3027,170 @@ func run(logger *zap.Logger) error {
 		Addr:         cfg.AdminAPIAddr,
 		Token:        cfg.AdminAPIToken,
 		ScopedTokens: adminScopedTokens,
+		Payments:     paymentProviderService,
 	}, adminService, logger.Named("adminapi")); err != nil {
 		return fmt.Errorf("start admin api: %w", err)
 	}
+
+	var serverlessHandler http.Handler
+	var serverlessStatic http.Handler
+	if cfg.ServerlessEnabled {
+		if token := strings.TrimSpace(cfg.ServerlessToken); token != "" {
+			appID, secret, ok := serverless.ParseToken(token)
+			if !ok {
+				return fmt.Errorf("serverless bootstrap token: invalid format")
+			}
+			if err := serverlessStore.RegisterApp(ctx, appID, secret, cfg.ServerlessBotID); err != nil {
+				return fmt.Errorf("serverless bootstrap token: %w", err)
+			}
+		}
+		var engine serverless.Engine = serverless.NewStubEngine()
+		serverlessDB := serverless.NewDatabase(cfg.ServerlessDataDir)
+		defer func() { _ = serverlessDB.Close() }()
+		if cfg.ServerlessEngine == "node" {
+			host := &serverless.RuntimeHost{
+				DB:     serverlessDB,
+				Client: serverless.NewEgressClient(),
+			}
+			if botAPIServer != nil && botAPIServer.Handler != nil {
+				host.API = &serverless.BotAPIProxy{
+					Handler: botAPIServer.Handler,
+					Token: func(callCtx context.Context, botID int64) (string, error) {
+						return botsService.AdminExportBotToken(callCtx, botID)
+					},
+				}
+			}
+			nodeEngine, err := serverless.NewNodeEngine(serverless.NodeEngineConfig{
+				NodePath:    cfg.ServerlessNodePath,
+				RuntimeRoot: cfg.ServerlessRuntimeRoot,
+				Host:        host,
+				Logger:      logger.Named("serverless-runtime"),
+			})
+			if err != nil {
+				return fmt.Errorf("start serverless runtime: %w", err)
+			}
+			defer func() { _ = nodeEngine.Close() }()
+			engine = nodeEngine
+		}
+		handler, err := serverless.NewServer(serverless.Config{
+			Store:         serverlessStore,
+			Engine:        engine,
+			Database:      serverlessDB,
+			Logger:        logger.Named("serverless"),
+			PublicBaseURL: cfg.ServerlessPublicBaseURL,
+			SiteBasePath:  cfg.ServerlessSiteBasePath,
+		})
+		if err != nil {
+			return fmt.Errorf("start serverless: %w", err)
+		}
+		serverlessHandler = handler
+		serverlessStatic = serverless.NewStaticServer(serverlessStore, logger.Named("serverless-static"))
+		// Dispatch only with a real runtime: the stub engine executes nothing, so
+		// letting it consume the queue would silently drop a bot's updates.
+		if strings.TrimSpace(cfg.BotAPIAddr) != "" && cfg.ServerlessEngine == "node" {
+			dispatcher, err := serverless.NewDispatcher(serverless.DispatcherConfig{
+				Store:   serverlessStore,
+				Engine:  engine,
+				Fetcher: router,
+				Project: botapi.APIUpdate,
+				Logger:  logger.Named("serverless-dispatch"),
+			})
+			if err != nil {
+				return fmt.Errorf("start serverless dispatcher: %w", err)
+			}
+			go dispatcher.Run(ctx)
+			logger.Info("Telegram Serverless update dispatch enabled")
+		}
+		logger.Info("Telegram Serverless management API enabled",
+			zap.String("base_path", cfg.ServerlessBasePath),
+			zap.String("engine", cfg.ServerlessEngine),
+			zap.Bool("bootstrap_token", strings.TrimSpace(cfg.ServerlessToken) != ""))
+	}
+
 	if _, err := web.Start(ctx, web.Config{
-		Addr:              cfg.PublicLinkWebAddr,
-		PublicBaseURL:     cfg.PublicBaseURL,
-		AppScheme:         cfg.PublicAppScheme,
-		AppLinkBase:       cfg.PublicAppLinkBase,
-		WebBaseURL:        cfg.PublicWebBaseURL,
-		AppName:           cfg.PublicAppName,
-		DownloadURL:       cfg.PublicDownloadURL,
-		StickerSets:       filesService,
-		Users:             userStore,
-		Channels:          channelStore,
-		Privacy:           privacyService,
-		Photos:            filesService,
-		ModerationAppeals: moderationService,
-		TelegramLogin:     telegramLoginHTTPHandler,
-		Identity:          identityStore,
-		AdvertiseHost:     cfg.AdvertiseIP,
-		ServerPort:        port,
+		Addr:               cfg.PublicLinkWebAddr,
+		PublicBaseURL:      cfg.PublicBaseURL,
+		AppScheme:          cfg.PublicAppScheme,
+		AppLinkBase:        cfg.PublicAppLinkBase,
+		WebBaseURL:         cfg.PublicWebBaseURL,
+		AppName:            cfg.PublicAppName,
+		DefaultLanguage:    cfg.PublicWebLanguage,
+		CustomTemplatesDir: cfg.CustomDir,
+		AllowDevPayments:   cfg.AllowDevPayments,
+		Payments:           paymentProviderService,
+		StickerSets:        filesService,
+		Users:              userStore,
+		Channels:           channelStore,
+		Privacy:            privacyService,
+		Photos:             filesService,
+		UniqueGifts:        giftsService,
+		GiftWithdrawals:    giftsService,
+		RevenueWithdrawals: giftsService,
+		ContactTokens:      router,
+		CustomFragment:     customFragmentService,
+		GiftClaim:          giftClaimService,
+		GiftClaimTest:      giftClaimTestService,
+		MiniApps: web.NewConfiguredMiniAppsHandler(web.MiniAppsConfig{
+			AppName:  cfg.PublicAppName,
+			Bots:     botsService,
+			Stickers: filesService,
+			Tokens:   botStore,
+			// Telegram signs Mini App initData with the launching bot token.
+			// Keep these secrets server-side; the HTML/JS never receives them.
+			BotFatherToken: os.Getenv("TELESRV_MINIAPP_BOTFATHER_TOKEN"),
+			StickersToken:  os.Getenv("TELESRV_MINIAPP_STICKERS_TOKEN"),
+			// The mini app pages share the public web template overrides.
+			CustomTemplatesDir: cfg.CustomDir,
+			Logger:             logger.Named("miniapps"),
+		}),
+		ModerationAppeals:  moderationService,
+		TelegramLogin:      telegramLoginHTTPHandler,
+		TonConnectBridge:   tonConnectBridge,
+		WalletStream:       walletStreamHandler,
+		Serverless:         serverlessHandler,
+		ServerlessBasePath: cfg.ServerlessBasePath,
+		ServerlessStatic:   serverlessStatic,
+		ServerlessSitePath: cfg.ServerlessSiteBasePath,
 	}, logger.Named("public-web")); err != nil {
 		return fmt.Errorf("start public Web: %w", err)
 	}
 
 	srv := mtprotoedge.New(mtprotoedge.Options{
-		Logger:                        logger.Named("mtprotoedge"),
-		DC:                            cfg.DC,
-		StrictDC:                      cfg.StrictDCCheck,
-		RSAKey:                        rsaKey,
-		IdentityDir:                   cfg.IdentityDir,
-		LayerRPC:                      router,
-		AuthKeys:                      authKeyGetBatchStore,
-		ActiveSessions:                activeSessions,
-		Metrics:                       metricRegistry,
-		ObfuscatedTCP:                 true,
-		WebSocket:                     cfg.WebSocketEnable,
-		WebSocketAllowedOrigins:       cfg.WebSocketAllowedOrigins,
-		WebClient:                     embeddedWebClient(cfg, logger),
-		MaxConnections:                cfg.MTProtoMaxConnections,
-		MaxConnectionsPerIP:           cfg.MTProtoMaxConnectionsPerIP,
-		MaxConcurrentHandshakes:       cfg.MTProtoMaxConcurrentHandshakes,
-		RPCMaxInflight:                cfg.MTProtoRPCMaxInflight,
-		RPCQueueSize:                  cfg.MTProtoRPCQueueSize,
-		RPCTimeout:                    cfg.MTProtoRPCTimeout,
-		RPCGlobalWorkers:              cfg.MTProtoRPCGlobalWorkers,
-		RPCGlobalMaxTasks:             cfg.MTProtoRPCGlobalMaxTasks,
-		RPCGlobalMaxBytes:             cfg.MTProtoRPCGlobalMaxBytes,
-		RPCDeliveryHookWorkers:        cfg.MTProtoRPCDeliveryHookWorkers,
-		RPCDeliveryHookMaxPending:     cfg.MTProtoRPCDeliveryHookMaxPending,
-		RPCExecutionMaxEntries:        cfg.MTProtoRPCExecutionMaxEntries,
-		RPCExecutionAuthMaxEntries:    cfg.MTProtoRPCExecutionAuthMaxEntries,
-		RPCExecutionSessionMaxEntries: cfg.MTProtoRPCExecutionSessionMaxEntries,
-		RPCExecutionPendingPerAuth:    cfg.MTProtoRPCExecutionPendingPerAuth,
-		InboundFrameGlobalMaxBytes:    cfg.MTProtoInboundFrameGlobalMaxBytes,
-		OutboundQueueSize:             cfg.MTProtoOutboundQueueSize,
-		OutboundControlQueueSize:      cfg.MTProtoOutboundControlQueueSize,
-		OutboundTrackedGlobalMaxBytes: cfg.MTProtoOutboundTrackedGlobalMaxBytes,
-		OutboundWriteGlobalMaxBytes:   cfg.MTProtoOutboundWriteGlobalMaxBytes,
+		Logger:                         logger.Named("mtprotoedge"),
+		DC:                             cfg.DC,
+		StrictDC:                       cfg.StrictDCCheck,
+		RSAKey:                         rsaKey,
+		LayerRPC:                       router,
+		AuthKeys:                       authKeyGetBatchStore,
+		ActiveSessions:                 activeSessions,
+		Metrics:                        metricRegistry,
+		ObfuscatedTCP:                  true,
+		WebSocket:                      cfg.WebSocketEnable,
+		WebSocketAllowedOrigins:        cfg.WebSocketAllowedOrigins,
+		SamePortHTTP:                   serverinfo.Handler(cfg.DC, rsaKey, identityStore),
+		MaxConnections:                 cfg.MTProtoMaxConnections,
+		MaxConnectionsPerIP:            cfg.MTProtoMaxConnectionsPerIP,
+		MaxConcurrentHandshakes:        cfg.MTProtoMaxConcurrentHandshakes,
+		RPCMaxInflight:                 cfg.MTProtoRPCMaxInflight,
+		RPCQueueSize:                   cfg.MTProtoRPCQueueSize,
+		RPCTimeout:                     cfg.MTProtoRPCTimeout,
+		RPCGlobalWorkers:               cfg.MTProtoRPCGlobalWorkers,
+		RPCGlobalMaxTasks:              cfg.MTProtoRPCGlobalMaxTasks,
+		RPCGlobalMaxBytes:              cfg.MTProtoRPCGlobalMaxBytes,
+		RPCDeliveryHookWorkers:         cfg.MTProtoRPCDeliveryHookWorkers,
+		RPCDeliveryHookMaxPending:      cfg.MTProtoRPCDeliveryHookMaxPending,
+		RPCExecutionMaxEntries:         cfg.MTProtoRPCExecutionMaxEntries,
+		RPCExecutionAuthMaxEntries:     cfg.MTProtoRPCExecutionAuthMaxEntries,
+		RPCExecutionSessionMaxEntries:  cfg.MTProtoRPCExecutionSessionMaxEntries,
+		RPCExecutionPendingPerAuth:     cfg.MTProtoRPCExecutionPendingPerAuth,
+		InboundFrameGlobalMaxBytes:     cfg.MTProtoInboundFrameGlobalMaxBytes,
+		OutboundQueueSize:              cfg.MTProtoOutboundQueueSize,
+		OutboundControlQueueSize:       cfg.MTProtoOutboundControlQueueSize,
+		OutboundTrackedGlobalMaxBytes:  cfg.MTProtoOutboundTrackedGlobalMaxBytes,
+		OutboundCriticalGlobalMaxBytes: cfg.MTProtoOutboundCriticalGlobalMaxBytes,
+		OutboundWriteGlobalMaxBytes:    cfg.MTProtoOutboundWriteGlobalMaxBytes,
 		OnServing: func(_ net.Addr) {
-			logger.Info("telesrv service ready",
+			logger.Info("telesrv server ready",
 				zap.String("listen", cfg.ListenAddr),
 				zap.String("advertise", net.JoinHostPort(cfg.AdvertiseIP, portStr)),
 				zap.Int("pid", os.Getpid()),
@@ -2081,13 +3198,30 @@ func run(logger *zap.Logger) error {
 				zap.Uint("schema_version", migrationStatus.Version),
 				zap.String("blob_backend", "localfs"),
 			)
+			// Cache warm-up is a pure optimization and reads thousands of blobs. It
+			// runs after the listener is ready to avoid competing for I/O with the
+			// seed/langpack disk reads and slowing startup; epoch validation ensures a
+			// stale warm-up snapshot cannot overwrite concurrent RPC mutations.
+			go func() {
+				stats, err := filesService.WarmCaches(ctx)
+				if err != nil {
+					logger.Warn("media resource cache warm-up failed", zap.Error(err))
+				} else if stats.StickerSets > 0 || stats.Documents > 0 || stats.Blobs > 0 {
+					logger.Info("media resource cache warm-up complete",
+						zap.Int("sticker_sets", stats.StickerSets),
+						zap.Int("documents", stats.Documents),
+						zap.Int("blobs", stats.Blobs),
+					)
+				}
+			}()
 		},
 	})
 	metricRegistry.AddGaugeProvider(func() []obsmetrics.GaugeSample {
 		return mtprotoRuntimeGaugeSamples(srv.RuntimeSnapshot())
 	})
 	// This is intentionally the final startup operation. ListenAndServe owns the
-	// public listener so no seed/prewarm work can run after port 2398 is exposed.
+	// public listener; seeding finishes before port 2398 is exposed, and the
+	// epoch-guarded cache warm-up starts asynchronously in OnServing.
 	return srv.ListenAndServe(ctx, cfg.ListenAddr)
 }
 
@@ -2111,6 +3245,39 @@ func donationsWalletKey(cfg config.Config) (donationsapp.EncryptionKey, error) {
 		return donationsapp.ParseEncryptionKey(key)
 	}
 	return donationsapp.LoadOrGenerateEncryptionKey(cfg.DonationWalletKeyPath)
+}
+
+// runStartingGrantClaimRetention prunes starting-grant claims once they fall
+// out of the rolling window, so the per-address budget is not retained longer
+// than it is enforced and cannot become a permanent cross-account identifier.
+// It runs once at startup, then daily.
+func runStartingGrantClaimRetention(ctx context.Context, store *postgres.StarsStore, window time.Duration, logger *zap.Logger) {
+	if window <= 0 {
+		return
+	}
+	run := func() {
+		deleted, err := store.PruneStartingGrantClaims(ctx, time.Now().UTC().Add(-window))
+		if err != nil {
+			if ctx.Err() == nil {
+				logger.Warn("starting_grant_claim_retention_failed", zap.Error(err))
+			}
+			return
+		}
+		if deleted > 0 {
+			logger.Info("starting_grant_claim_retention_completed", zap.Int64("deleted", deleted))
+		}
+	}
+	run()
+	ticker := time.NewTicker(24 * time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			run()
+		}
+	}
 }
 
 func runTelegramLoginRetention(ctx context.Context, service *telegramloginapp.Service, retention, interval time.Duration, batch int, logger *zap.Logger) {
@@ -2146,4 +3313,24 @@ func runTelegramLoginRetention(ctx context.Context, service *telegramloginapp.Se
 			run()
 		}
 	}
+}
+
+type giftClaimInstanceConfig struct {
+	Enabled             bool
+	BotUserID           int64
+	SystemUser          domain.User
+	BotHandle           string
+	BotToken            string
+	PublicBaseURL       string
+	BasePath            string
+	Collection          string
+	AppName             string
+	LiteserverConfigURL string
+	ChallengeTTL        time.Duration
+	ProofTTL            time.Duration
+	InitDataTTL         time.Duration
+	Minter              giftclaim.Minter
+	Withdrawer          giftclaim.Withdrawer
+	Password            giftclaim.AccountPassword
+	MenuButtonRequired  bool
 }

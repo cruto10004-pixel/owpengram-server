@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -14,6 +15,7 @@ import (
 	"image/png"
 	"io"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,13 +23,14 @@ import (
 
 	"go.uber.org/zap"
 	xdraw "golang.org/x/image/draw"
-	_ "golang.org/x/image/webp" // 注册 webp Decode，用于 custom emoji / sticker 静态缩略图合成
+	_ "golang.org/x/image/webp" // registers the webp Decode, used for composing custom emoji / sticker static thumbnails
 )
 
-// 头像使用真实的 's'(≤150)/'a'(≤160)/'c'(原图) rendition；图片消息使用
-// 'm' 缩略与 'x' 大图。每个头像 location_key 的元数据尺寸必须与实际 blob 一致。
+// Avatars use the real 's'(<=150)/'a'(<=160)/'c'(original) renditions; photo messages use
+// the 'm' thumbnail and the 'x' large image. The metadata size of every avatar location_key must
+// match the actual blob.
 
-// UploadProfilePhoto 把已上传文件组装成头像 Photo，落 blob/photos/profile_photos，并设为当前头像。
+// UploadProfilePhoto assembles the uploaded file into an avatar Photo, writes it to blob/photos/profile_photos, and makes it the current avatar.
 func (s *Service) UploadProfilePhoto(ctx context.Context, ownerType domain.PeerType, ownerID int64, file domain.UploadedFileRef, date int) (domain.Photo, error) {
 	return s.UploadProfilePhotoKind(ctx, ownerType, ownerID, domain.ProfilePhotoKindProfile, file, date)
 }
@@ -47,7 +50,7 @@ func (s *Service) UploadProfilePhotoKind(ctx context.Context, ownerType domain.P
 	return photo, nil
 }
 
-// CreatePhotoFromUpload 把已上传文件组装成 Photo（不绑定 profile_photos），用于频道头像 / 图片消息。
+// CreatePhotoFromUpload assembles the uploaded file into a Photo (without binding to profile_photos), used for channel avatars / photo messages.
 func (s *Service) CreatePhotoFromUpload(ctx context.Context, file domain.UploadedFileRef) (domain.Photo, error) {
 	intentHash, err := uploadedMediaIntentHash(domain.UploadedMediaPhoto, file, nil)
 	if err != nil {
@@ -56,8 +59,11 @@ func (s *Service) CreatePhotoFromUpload(ctx context.Context, file domain.Uploade
 	if photo, found, err := s.replayUploadedPhoto(ctx, file, intentHash); err != nil || found {
 		return photo, err
 	}
-	data, err := s.readUploadBytes(ctx, file.OwnerUserID, file.FileID, file.Parts)
+	data, err := s.readUploadBytesLimit(ctx, file.OwnerUserID, file.FileID, file.Parts, photoMessageMaxBytes)
 	if err != nil {
+		if errors.Is(err, errUploadTooLarge) {
+			return domain.Photo{}, domain.ErrPhotoInvalid
+		}
 		return domain.Photo{}, err
 	}
 	if len(data) == 0 {
@@ -95,7 +101,7 @@ func (s *Service) CreatePhotoFromBytes(ctx context.Context, data []byte) (domain
 	return s.createPhoto(ctx, data, photoSizeSpecsForMessage(data), 0)
 }
 
-// GetPhoto 按 id 返回已存储照片。
+// GetPhoto returns the stored photo by id.
 func (s *Service) GetPhoto(ctx context.Context, id int64) (domain.Photo, bool, error) {
 	return s.media.GetPhoto(ctx, id)
 }
@@ -135,7 +141,233 @@ func (s *Service) GetPhotos(ctx context.Context, ids []int64) ([]domain.Photo, e
 	return out, nil
 }
 
-// GetDocument 按 id 返回已存储文档（贴纸 / 文件）。
+type documentHashKey struct {
+	digest   [sha256.Size]byte
+	size     int64
+	mimeType string
+}
+
+func makeDocumentHashKey(digest []byte, size int64, mimeType string) (documentHashKey, bool) {
+	if len(digest) != sha256.Size || size <= 0 || strings.TrimSpace(mimeType) == "" {
+		return documentHashKey{}, false
+	}
+	var key documentHashKey
+	copy(key.digest[:], digest)
+	key.size = size
+	key.mimeType = mimeType
+	return key, true
+}
+
+const maxDocumentHashFallbackCandidates = 64
+
+func (s *Service) rememberDocumentHash(digest []byte, size int64, mimeType string, docID int64) {
+	key, ok := makeDocumentHashKey(digest, size, mimeType)
+	if !ok || docID == 0 {
+		return
+	}
+	s.documentHashMu.Lock()
+	if s.documentHashIndex == nil {
+		s.documentHashIndex = make(map[documentHashKey][]int64)
+	}
+	ids := s.documentHashIndex[key]
+	for _, existing := range ids {
+		if existing == docID {
+			s.documentHashMu.Unlock()
+			return
+		}
+	}
+	ids = append(ids, docID)
+	if len(ids) > maxDocumentHashFallbackCandidates {
+		ids = append([]int64(nil), ids[len(ids)-maxDocumentHashFallbackCandidates:]...)
+	}
+	s.documentHashIndex[key] = ids
+	s.documentHashMu.Unlock()
+}
+
+func (s *Service) forgetDocumentHashDocument(docID int64) {
+	if s == nil || docID == 0 {
+		return
+	}
+	s.documentHashMu.Lock()
+	defer s.documentHashMu.Unlock()
+	for key, ids := range s.documentHashIndex {
+		kept := ids[:0]
+		for _, id := range ids {
+			if id != docID {
+				kept = append(kept, id)
+			}
+		}
+		if len(kept) == 0 {
+			delete(s.documentHashIndex, key)
+		} else {
+			s.documentHashIndex[key] = kept
+		}
+	}
+}
+
+func (s *Service) pruneDocumentHashCandidate(key documentHashKey, docID int64) {
+	if s == nil {
+		return
+	}
+	s.documentHashMu.Lock()
+	defer s.documentHashMu.Unlock()
+	ids := s.documentHashIndex[key]
+	kept := ids[:0]
+	for _, id := range ids {
+		if id != docID {
+			kept = append(kept, id)
+		}
+	}
+	if len(kept) == 0 {
+		delete(s.documentHashIndex, key)
+	} else {
+		s.documentHashIndex[key] = kept
+	}
+}
+
+// documentByHashVisibleForStickerLookup limits messages.getDocumentByHash to
+// documents publicly exposed through an existing sticker/custom-emoji set.
+// Private uploaded media must not become downloadable just because its content
+// hash, size and MIME type were guessed.
+func (s *Service) documentByHashVisibleForStickerLookup(ctx context.Context, doc domain.Document) (bool, error) {
+	if !doc.IsStickerLike() {
+		return false, nil
+	}
+	setID, _, ok := doc.StickerSetRef()
+	if !ok || setID == 0 {
+		return false, nil
+	}
+	set, found, err := s.media.GetStickerSetByID(ctx, setID)
+	if err != nil || !found || set.Deleted {
+		return false, err
+	}
+	for _, id := range set.DocumentIDs {
+		if id == doc.ID {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// GetDocumentByHash resolves a previously stored document by its content
+// SHA-256, size and MIME type (messages.getDocumentByHash). Production
+// PostgreSQL answers from its indexed blob table; backends without that
+// capability fall back to the documents materialized by this service. Only
+// documents belonging to a non-deleted sticker/custom-emoji set are returned.
+func (s *Service) GetDocumentByHash(ctx context.Context, digest []byte, size int64, mimeType string) (domain.Document, bool, error) {
+	if s == nil || s.media == nil {
+		return domain.Document{}, false, nil
+	}
+	key, valid := makeDocumentHashKey(digest, size, mimeType)
+	if !valid {
+		return domain.Document{}, false, nil
+	}
+	if lookup, ok := s.media.(interface {
+		GetDocumentByHash(context.Context, []byte, int64, string) (domain.Document, bool, error)
+	}); ok {
+		doc, found, err := lookup.GetDocumentByHash(ctx, digest, size, mimeType)
+		if err != nil || !found {
+			return doc, found, err
+		}
+		visible, err := s.documentByHashVisibleForStickerLookup(ctx, doc)
+		if err != nil {
+			return domain.Document{}, false, err
+		}
+		if !visible {
+			return domain.Document{}, false, nil
+		}
+		return doc, true, nil
+	}
+	s.documentHashMu.RLock()
+	candidates := append([]int64(nil), s.documentHashIndex[key]...)
+	s.documentHashMu.RUnlock()
+	for _, docID := range candidates {
+		doc, found, err := s.media.GetDocument(ctx, docID)
+		if err != nil {
+			return domain.Document{}, false, err
+		}
+		if !found {
+			s.pruneDocumentHashCandidate(key, docID)
+			continue
+		}
+		visible, err := s.documentByHashVisibleForStickerLookup(ctx, doc)
+		if err != nil {
+			return domain.Document{}, false, err
+		}
+		if !visible {
+			continue
+		}
+		return doc, true, nil
+	}
+	return domain.Document{}, false, nil
+}
+
+// mediaDocumentDiscarder is the optional MediaStore capability used to remove a
+// document whose owning RPC failed after materialization (for example a custom
+// wallpaper rejected by a concurrent cap/slug race).
+type mediaDocumentDiscarder interface {
+	DeleteUploadedDocument(ctx context.Context, ownerUserID, fileID, docID int64) ([]domain.FileBlob, error)
+}
+
+// DiscardUploadedDocument best-effort removes a freshly materialized uploaded
+// document, its blob index rows, upload receipt, and unreferenced blob objects.
+// Backends without the discard capability keep the old behavior (the periodic
+// storage orphan report/purge reclaims the leftovers).
+func (s *Service) DiscardUploadedDocument(ctx context.Context, file domain.UploadedFileRef, docID int64) error {
+	if s == nil || s.media == nil || docID <= 0 {
+		return nil
+	}
+	discarder, ok := s.media.(mediaDocumentDiscarder)
+	if !ok {
+		return nil
+	}
+	blobs, err := discarder.DeleteUploadedDocument(ctx, file.OwnerUserID, file.FileID, docID)
+	if err != nil {
+		return err
+	}
+	s.forgetDocumentHashDocument(docID)
+	maintenance, ok := s.blobs.(BlobMaintenanceBackend)
+	if !ok || len(blobs) == 0 {
+		return nil
+	}
+	checker, ok := s.media.(blobReferenceChecker)
+	if !ok {
+		return nil
+	}
+	currentBackend := domain.MediaBackend(s.blobs.Name())
+	seen := make(map[string]struct{}, len(blobs))
+	for _, blob := range blobs {
+		if blob.ObjectKey == "" || !validBlobObjectKey(blob.ObjectKey) || blob.Backend != currentBackend {
+			continue
+		}
+		key := string(blob.Backend) + ":" + blob.ObjectKey
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		refs, err := checker.CountFileBlobReferences(ctx, blob.Backend, blob.ObjectKey)
+		if err != nil || refs > 0 {
+			continue
+		}
+		// Match the orphan purge freshness floor: blobs.Put writes bytes before
+		// PutFileBlob inserts the reference, so an in-flight identical upload can
+		// share this content-addressed object and must not have it deleted.
+		_, modTime, statErr := maintenance.StatObject(ctx, blob.ObjectKey)
+		if statErr != nil {
+			continue
+		}
+		if blobObjectFresh(s.blobs, blob.ObjectKey, modTime) {
+			continue
+		}
+		if err := maintenance.DeleteObject(ctx, blob.ObjectKey); err != nil && s.log != nil {
+			s.log.Debug("discard uploaded document blob failed",
+				zap.String("object_key", blob.ObjectKey), zap.Error(err))
+		}
+	}
+	return nil
+}
+
+// GetDocument returns the stored document by id (sticker / file).
 func (s *Service) GetDocument(ctx context.Context, id int64) (domain.Document, bool, error) {
 	return s.media.GetDocument(ctx, id)
 }
@@ -144,11 +376,7 @@ func (s *Service) GetDocument(ctx context.Context, id int64) (domain.Document, b
 // dry-run preview can validate bytes before SetAccountAvatar/CreateAvatarFromBytes
 // actually renders and stores the avatar's s/a/c size set.
 func (s *Service) ValidateAvatarUpload(data []byte) bool {
-	if len(data) == 0 {
-		return false
-	}
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
-	return err == nil && cfg.Width > 0 && cfg.Height > 0
+	return avatarSourceDecodable(data)
 }
 
 // CreateAvatarFromBytes stores already-in-hand image bytes as an avatar Photo
@@ -162,11 +390,15 @@ func (s *Service) CreateAvatarFromBytes(ctx context.Context, data []byte, ownerU
 	return s.createAvatarPhoto(ctx, data, ownerUserID)
 }
 
-// CreateAvatarFromUpload 把已上传文件组装成头像 Photo（'s'/'a'/'c' 尺寸，'a'/'c' 匹配
-// InputPeerPhotoFileLocation big/small 与 channelFull 下载路径），不绑定 profile_photos。用于频道 editPhoto。
+// CreateAvatarFromUpload assembles the uploaded file into an avatar Photo ('s'/'a'/'c' sizes, with
+// 'a'/'c' matching the InputPeerPhotoFileLocation big/small and channelFull download paths), without
+// binding to profile_photos. Used for channel editPhoto.
 func (s *Service) CreateAvatarFromUpload(ctx context.Context, file domain.UploadedFileRef) (domain.Photo, error) {
-	data, err := s.assembleUpload(ctx, file.OwnerUserID, file.FileID, file.Parts)
+	data, err := s.assembleUploadLimit(ctx, file.OwnerUserID, file.FileID, file.Parts, avatarSourceMaxBytes)
 	if err != nil {
+		if errors.Is(err, errUploadTooLarge) {
+			return domain.Photo{}, domain.ErrPhotoInvalid
+		}
 		return domain.Photo{}, err
 	}
 	if len(data) == 0 {
@@ -209,6 +441,9 @@ func (s *Service) CreateAvatarVideoFromBytes(ctx context.Context, data []byte, o
 }
 
 func (s *Service) createAvatarVideoFromUpload(ctx context.Context, file domain.UploadedFileRef, videoStartTs float64, extraSizes []domain.PhotoSize) (domain.Photo, error) {
+	if err := s.enforceUploadPartsPolicy(ctx, file.OwnerUserID, file.FileID, file.Parts, "video/mp4"); err != nil {
+		return domain.Photo{}, err
+	}
 	body, err := s.assembleUploadBlob(ctx, file.OwnerUserID, file.FileID, file.Parts)
 	if err != nil {
 		return domain.Photo{}, err
@@ -320,29 +555,42 @@ func validateAvatarMarkupSize(size domain.PhotoSize) error {
 	return nil
 }
 
-// CreateDocumentFromUpload 把已上传文件组装成 Document（文件/视频/音频/gif/贴纸消息），落 blob + documents。
+// CreateDocumentFromUpload assembles the uploaded file into a Document (file/video/audio/gif/sticker message), writing blob + documents.
 func (s *Service) CreateDocumentFromUpload(ctx context.Context, file domain.UploadedFileRef, spec domain.DocumentSpec) (domain.Document, error) {
+	doc, _, err := s.CreateDocumentFromUploadFresh(ctx, file, spec)
+	return doc, err
+}
+
+// CreateDocumentFromUploadFresh is CreateDocumentFromUpload with a freshness
+// signal: fresh is true only when this call materialized the returned document.
+// A replayed upload receipt or a concurrent receipt winner returns the existing
+// document with fresh=false so callers never roll back a shared document.
+func (s *Service) CreateDocumentFromUploadFresh(ctx context.Context, file domain.UploadedFileRef, spec domain.DocumentSpec) (domain.Document, bool, error) {
 	intentHash, err := uploadedMediaIntentHash(domain.UploadedMediaDocument, file, &spec)
 	if err != nil {
-		return domain.Document{}, err
+		return domain.Document{}, false, err
 	}
 	if doc, found, err := s.replayUploadedDocument(ctx, file, intentHash); err != nil || found {
-		return doc, err
+		return doc, false, err
+	}
+	if err := s.enforceUploadPartsPolicy(ctx, file.OwnerUserID, file.FileID, file.Parts, spec.MimeType); err != nil {
+		return domain.Document{}, false, err
 	}
 	body, err := s.assembleUploadBlob(ctx, file.OwnerUserID, file.FileID, file.Parts)
 	if err != nil {
-		return domain.Document{}, err
+		return domain.Document{}, false, err
 	}
 	if body.Size == 0 {
-		return domain.Document{}, domain.ErrDocumentInvalid
+		return domain.Document{}, false, domain.ErrDocumentInvalid
 	}
 	body, spec, err = s.normalizeUploadedGIF(ctx, body, spec)
 	if err != nil {
-		return domain.Document{}, err
+		return domain.Document{}, false, err
 	}
-	// faststart：MP4 视频若 moov 在末尾，搬到文件头以支持流式播放。普通 Telegram 客户端
-	// 上传前会做这步；DrKLO 发 story 视频不转码导致 moov 在末尾，TDesktop 流式播放路径
-	// 无法解复用（av_read_frame Invalid data）。不转码、保留原编码（含 HEVC）。
+	// faststart: if an MP4 video has moov at the end, move it to the file head to support streaming
+	// playback. Ordinary Telegram clients do this before upload; DrKLO sends story videos without
+	// transcoding, leaving moov at the end, and TDesktop's streaming path cannot demux them
+	// (av_read_frame Invalid data). No transcoding; the original encoding (including HEVC) is preserved.
 	body = s.maybeFaststartVideoBlob(ctx, spec.MimeType, body)
 	spec = s.markSilentMP4Animated(ctx, body, spec)
 	spec = s.normalizeUploadedTGS(ctx, body, spec)
@@ -355,7 +603,7 @@ func (s *Service) CreateDocumentFromUpload(ctx context.Context, file domain.Uplo
 		SHA256:      body.SHA256,
 		MimeType:    spec.MimeType,
 	}); err != nil {
-		return domain.Document{}, err
+		return domain.Document{}, false, err
 	}
 	doc := domain.Document{
 		ID:            docID,
@@ -370,7 +618,7 @@ func (s *Service) CreateDocumentFromUpload(ctx context.Context, file domain.Uplo
 	}
 	thumbMaterialized := false
 	if spec.Thumb != nil {
-		thumbData, err := s.readUploadBytes(ctx, spec.Thumb.OwnerUserID, spec.Thumb.FileID, spec.Thumb.Parts)
+		thumbData, err := s.readUploadBytesLimit(ctx, spec.Thumb.OwnerUserID, spec.Thumb.FileID, spec.Thumb.Parts, photoMessageMaxBytes)
 		if err == nil && len(thumbData) > 0 {
 			if thumb, err := s.putDocumentThumb(ctx, docID, thumbData); err == nil {
 				doc.Thumbs = []domain.PhotoSize{thumb}
@@ -384,27 +632,34 @@ func (s *Service) CreateDocumentFromUpload(ctx context.Context, file domain.Uplo
 		}
 	}
 	if err := s.media.PutDocument(ctx, doc); err != nil {
-		return domain.Document{}, err
+		return domain.Document{}, false, err
 	}
 	receipt, err := s.commitUploadedMediaReceipt(ctx, file, domain.UploadedMediaDocument, intentHash, doc.ID)
 	if err != nil {
-		return domain.Document{}, err
+		return domain.Document{}, false, err
 	}
+	fresh := true
 	if receipt.MediaID != doc.ID {
 		winner, found, err := s.media.GetDocument(ctx, receipt.MediaID)
 		if err != nil {
-			return domain.Document{}, err
+			return domain.Document{}, false, err
 		}
 		if !found {
-			return domain.Document{}, fmt.Errorf("concurrent upload receipt references missing document %d", receipt.MediaID)
+			return domain.Document{}, false, fmt.Errorf("concurrent upload receipt references missing document %d", receipt.MediaID)
 		}
 		doc = winner
+		fresh = false
+	}
+	if _, nativeLookup := s.media.(interface {
+		GetDocumentByHash(context.Context, []byte, int64, string) (domain.Document, bool, error)
+	}); !nativeLookup {
+		s.rememberDocumentHash(body.SHA256, body.Size, spec.MimeType, doc.ID)
 	}
 	s.cleanupMaterializedUpload(ctx, file, "document materialized")
 	if spec.Thumb != nil && thumbMaterialized {
 		s.cleanupMaterializedUpload(ctx, *spec.Thumb, "document thumbnail materialized")
 	}
-	return doc, nil
+	return doc, fresh, nil
 }
 
 func (s *Service) normalizeUploadedGIF(ctx context.Context, body assembledUploadBlob, spec domain.DocumentSpec) (assembledUploadBlob, domain.DocumentSpec, error) {
@@ -456,14 +711,16 @@ func canonicalGIFVideoAttributes(attrs []domain.DocumentAttribute, video GIFVide
 	return out
 }
 
-// maxSilenceProbeMoovBytes 限制为判断音轨而读入内存的 moov 大小；更大的 moov 按客户端分类落库。
+// maxSilenceProbeMoovBytes caps the moov size read into memory to determine the audio track; a larger moov is stored according to the client's classification.
 const maxSilenceProbeMoovBytes = 8 << 20
 
-// markSilentMP4Animated 让未声明 nosound_video 的无声 MP4 视频按 GIF（animated）落库，与官方
-// server 一致：TDesktop 只在要把无声视频保留为普通视频时设置 nosound_video（api_media.cpp
-// PrepareUploadedDocument: silent = !animated && (groupId || isSilentVideo())），反推出未设该标志
-// 的无声 MP4 会被 server 当作 GIF；TDLib 发送 MP4 动画只带 video 属性、不带 animated
-// （AnimationsManager::get_input_media），依赖这条规则才能被对端识别为动画。
+// markSilentMP4Animated stores a silent MP4 video that does not declare nosound_video as a GIF
+// (animated), consistent with the official server: TDesktop sets nosound_video only when it wants to
+// keep a silent video as an ordinary video (api_media.cpp PrepareUploadedDocument:
+// silent = !animated && (groupId || isSilentVideo())), so a silent MP4 without that flag is inferred
+// to be treated as a GIF by the server; TDLib sends an MP4 animation with only the video attribute
+// and no animated (AnimationsManager::get_input_media), and relies on this rule to be recognized as an
+// animation by the peer.
 func (s *Service) markSilentMP4Animated(ctx context.Context, body assembledUploadBlob, spec domain.DocumentSpec) domain.DocumentSpec {
 	if !silentMP4Candidate(spec) || body.Size <= 0 {
 		return spec
@@ -487,8 +744,9 @@ func (s *Service) markSilentMP4Animated(ctx context.Context, body assembledUploa
 	return silentMP4AnimatedSpec(spec, moov)
 }
 
-// silentMP4Candidate 只接纳可能被转为 GIF 的上传：普通 video/mp4 视频，未要求按文件或按
-// 无声视频发送，也不是圆形视频、贴纸、音频或已带 animated 的文档。
+// silentMP4Candidate accepts only uploads that may be converted to GIF: an ordinary video/mp4 video,
+// not requested as a file or as a silent video, and not a round video, sticker, audio, or a document
+// that already carries animated.
 func silentMP4Candidate(spec domain.DocumentSpec) bool {
 	if spec.ForceFile || spec.NosoundVideo || !strings.EqualFold(strings.TrimSpace(spec.MimeType), "video/mp4") {
 		return false
@@ -508,7 +766,7 @@ func silentMP4Candidate(spec domain.DocumentSpec) bool {
 	return video
 }
 
-// silentMP4AnimatedSpec 在 moov 确认有视频轨且没有音频轨时，加上 animated 并把视频属性标为无声。
+// silentMP4AnimatedSpec, when moov confirms a video track and no audio track, adds animated and marks the video attribute as silent.
 func silentMP4AnimatedSpec(spec domain.DocumentSpec, moov []byte) domain.DocumentSpec {
 	if !silentMP4Candidate(spec) {
 		return spec
@@ -529,25 +787,29 @@ func silentMP4AnimatedSpec(spec domain.DocumentSpec, moov []byte) domain.Documen
 	return spec
 }
 
-// maxFaststartBytes 限制 faststart 一次性载入内存的视频大小；超过则跳过（流式 faststart
-// 复杂度高，超大视频是边角）。与缩略图回退路径同样全量读 blob，内存模式无新增。
+// maxFaststartBytes caps the video size that faststart loads into memory at once; larger videos are
+// skipped (streaming faststart is complex and huge videos are an edge case). Like the thumbnail
+// fallback path it reads the whole blob, so the memory profile is unchanged.
 const maxFaststartBytes = 200 << 20
 
-// faststartVideoMimes 是会用 moov/mdat 结构、值得尝试 faststart 的容器 mime。
-// 其它 video/*（webm 等）结构不同，faststartMP4 也会自检后 no-op，故不在此列以免白读 blob。
+// faststartVideoMimes is the set of container mimes that use the moov/mdat structure and are worth a
+// faststart attempt. Other video/* (webm, etc.) have a different structure and faststartMP4 would
+// self-check and no-op anyway, so they are excluded to avoid reading the blob needlessly.
 var faststartVideoMimes = map[string]bool{
 	"video/mp4":       true,
 	"video/quicktime": true,
 	"video/x-m4v":     true,
 }
 
-// maybeFaststartVideoBlob 对 MP4/MOV 视频上传尝试 faststart。性能考量：
-//  1. 先只读顶层 box 头（廉价探测）判断是否需要——绝大多数客户端上传的视频本就已 faststart，
-//     此时只发生几次 16 字节读，不读整段媒体。
-//  2. 仅 moov 在末尾时才重写；且优先走流式（仅 ftyp+moov 进内存，mdat 大块分块流式拼接），
-//     不把整段视频 2× 驻留内存。moov 非末尾的罕见排布回退到全量重排。
+// maybeFaststartVideoBlob attempts faststart for MP4/MOV video uploads. Performance considerations:
+//  1. First read only the top-level box headers (a cheap probe) to decide whether it is needed -- the
+//     vast majority of client-uploaded videos are already faststart, in which case only a few 16-byte
+//     reads happen and the full media is not read.
+//  2. Only rewrite when moov is at the end, and prefer the streaming path (only ftyp+moov go into
+//     memory, with mdat streamed in large chunks) so the whole video is not resident twice in memory.
+//     The rare layout with moov not last falls back to a full reassembly.
 //
-// 任何不适用/失败都返回原 body，绝不让上传失败或损坏数据。
+// Anything inapplicable/failing returns the original body, never failing the upload or corrupting data.
 func (s *Service) maybeFaststartVideoBlob(ctx context.Context, mimeType string, body assembledUploadBlob) assembledUploadBlob {
 	if !faststartVideoMimes[strings.ToLower(strings.TrimSpace(mimeType))] {
 		return body
@@ -561,12 +823,12 @@ func (s *Service) maybeFaststartVideoBlob(ctx context.Context, mimeType string, 
 	}
 	layout, ok := inspectMP4Layout(body.Size, readAt)
 	if !ok || !layout.needsFaststart {
-		return body // 非 MP4 / 已 faststart —— 未读整段媒体
+		return body // non-MP4 / already faststart -- the full media was not read
 	}
 
 	var reader io.Reader
 	if layout.moovIsLast {
-		// 流式重写：只把 ftyp + moov 读进内存并 patch 偏移，mdat 区段分块流式。
+		// Streaming rewrite: only ftyp + moov are read into memory and their offsets patched; the mdat region is streamed in chunks.
 		ftyp, e1 := readAt(layout.ftypStart, layout.ftypEnd-layout.ftypStart)
 		moov, e2 := readAt(layout.moovStart, layout.moovEnd-layout.moovStart)
 		moovSize := layout.moovEnd - layout.moovStart
@@ -579,7 +841,7 @@ func (s *Service) maybeFaststartVideoBlob(ctx context.Context, mimeType string, 
 		mid := &blobRangeReader{ctx: ctx, blobs: s.blobs, key: body.ObjectKey, pos: layout.ftypEnd, end: layout.moovStart}
 		reader = io.MultiReader(bytes.NewReader(ftyp), bytes.NewReader(moov), mid)
 	} else {
-		// 罕见：moov 非末尾。回退到全量读 + 重排（已测函数）。
+		// Rare: moov not last. Fall back to a full read + reassembly (the tested function).
 		data, total, err := s.blobs.GetRange(ctx, body.ObjectKey, 0, body.Size)
 		if err != nil || total != body.Size || int64(len(data)) != body.Size {
 			return body
@@ -598,7 +860,7 @@ func (s *Service) maybeFaststartVideoBlob(ctx context.Context, mimeType string, 
 		return body
 	}
 	if size != body.Size {
-		// faststart 守恒大小；不等说明流式拼接出错，丢弃新 blob 用原 blob 兜底。
+		// faststart conserves size; a mismatch means the streaming concatenation went wrong, so discard the new blob and fall back to the original.
 		s.log.Warn("faststart size mismatch; keeping original blob",
 			zap.Int64("orig", body.Size), zap.Int64("got", size))
 		return body
@@ -608,8 +870,9 @@ func (s *Service) maybeFaststartVideoBlob(ctx context.Context, mimeType string, 
 	return assembledUploadBlob{ObjectKey: key, Size: size, SHA256: sum}
 }
 
-// blobRangeReader 把 blob 的 [pos, end) 区段按 io.Reader 调用方给的缓冲大小分块流式读出，
-// 用于 faststart 流式拼接 mdat，避免整段媒体驻留内存。
+// blobRangeReader streams the blob's [pos, end) region in chunks sized by the buffer the io.Reader
+// caller provides, used for faststart's streaming concatenation of mdat to avoid keeping the whole
+// media in memory.
 type blobRangeReader struct {
 	ctx   context.Context
 	blobs BlobBackend
@@ -631,7 +894,7 @@ func (r *blobRangeReader) Read(p []byte) (int, error) {
 		return 0, err
 	}
 	if len(data) == 0 {
-		return 0, io.ErrUnexpectedEOF // 区段内不应读到空，避免静默截断
+		return 0, io.ErrUnexpectedEOF // must not read empty within the region; avoid silent truncation
 	}
 	n := copy(p, data)
 	r.pos += int64(n)
@@ -664,6 +927,9 @@ func (s *Service) CreateDocumentFromBytes(ctx context.Context, data []byte, spec
 				break
 			}
 		}
+	}
+	if err := s.enforceContentBytes(data, spec.MimeType); err != nil {
+		return domain.Document{}, err
 	}
 	objectKey, size, sum, err := s.blobs.PutReader(ctx, bytes.NewReader(data))
 	if err != nil {
@@ -702,9 +968,28 @@ func (s *Service) CreateDocumentFromBytes(ctx context.Context, data []byte, spec
 	return doc, nil
 }
 
-// SetCurrentProfilePhoto 把已存在的 photo 设为当前头像（updateProfilePhoto 选历史头像）。
+// SetCurrentProfilePhoto makes an existing photo the current avatar (updateProfilePhoto selects from the history).
 func (s *Service) SetCurrentProfilePhoto(ctx context.Context, ownerType domain.PeerType, ownerID, photoID int64, date int) (domain.Photo, bool, error) {
 	return s.SetCurrentProfilePhotoKind(ctx, ownerType, ownerID, domain.ProfilePhotoKindProfile, photoID, date)
+}
+
+// SetCurrentProfilePhotoKindOwned selects an existing photo already present in
+// the owner's active profile photo history, verifying both the supplied access
+// hash and ownership. Used by photos.updateProfilePhoto; unlike the upload path,
+// it cannot bind an arbitrary photo id from another account.
+func (s *Service) SetCurrentProfilePhotoKindOwned(ctx context.Context, ownerType domain.PeerType, ownerID int64, kind domain.ProfilePhotoKind, photoID, accessHash int64, date int) (domain.Photo, bool, error) {
+	if s == nil || s.media == nil || ownerID == 0 || photoID == 0 || accessHash == 0 {
+		return domain.Photo{}, false, nil
+	}
+	photo, found, err := s.media.GetPhoto(ctx, photoID)
+	if err != nil || !found || photo.AccessHash == 0 || photo.AccessHash != accessHash {
+		return domain.Photo{}, false, err
+	}
+	owned, err := s.media.ProfilePhotoOwned(ctx, ownerType, ownerID, photoID)
+	if err != nil || !owned {
+		return domain.Photo{}, false, err
+	}
+	return s.SetCurrentProfilePhotoKind(ctx, ownerType, ownerID, kind, photoID, date)
 }
 
 // SetCurrentProfilePhotoKind sets an existing photo as current for profile or fallback history.
@@ -722,7 +1007,7 @@ func (s *Service) SetCurrentProfilePhotoKind(ctx context.Context, ownerType doma
 	return photo, true, nil
 }
 
-// CurrentProfilePhoto 返回某 owner 的当前头像 Photo。
+// CurrentProfilePhoto returns an owner's current avatar Photo.
 func (s *Service) CurrentProfilePhoto(ctx context.Context, ownerType domain.PeerType, ownerID int64) (domain.Photo, bool, error) {
 	return s.CurrentProfilePhotoKind(ctx, ownerType, ownerID, domain.ProfilePhotoKindProfile)
 }
@@ -736,7 +1021,7 @@ func (s *Service) CurrentProfilePhotoKind(ctx context.Context, ownerType domain.
 	return s.media.GetPhoto(ctx, id)
 }
 
-// GetProfilePhotos 返回 owner 的头像历史（最新在前）。
+// GetProfilePhotos returns an owner's avatar history (newest first).
 func (s *Service) GetProfilePhotos(ctx context.Context, ownerType domain.PeerType, ownerID int64, offset, limit int, maxID int64) ([]domain.Photo, int, error) {
 	return s.GetProfilePhotosKind(ctx, ownerType, ownerID, domain.ProfilePhotoKindProfile, offset, limit, maxID)
 }
@@ -746,7 +1031,7 @@ func (s *Service) GetProfilePhotosKind(ctx context.Context, ownerType domain.Pee
 	return s.media.ListProfilePhotoDetailsKind(ctx, ownerType, ownerID, kind, offset, limit, maxID)
 }
 
-// DeleteProfilePhotos 停用指定头像，返回成功停用数量。
+// DeleteProfilePhotos disables the given avatars and returns how many were successfully disabled.
 func (s *Service) DeleteProfilePhotos(ctx context.Context, ownerType domain.PeerType, ownerID int64, photoIDs []int64) (int, error) {
 	return s.DeleteProfilePhotosKind(ctx, ownerType, ownerID, domain.ProfilePhotoKindProfile, photoIDs)
 }
@@ -760,8 +1045,11 @@ func (s *Service) DeleteProfilePhotosKind(ctx context.Context, ownerType domain.
 	return len(deleted), nil
 }
 
-// createPhoto 把字节落 blob（每个尺寸一个 location_key，指向同一内容）并写 photos 表。
-func (s *Service) createPhoto(ctx context.Context, data []byte, specs []photoSizeSpec, ownerUserID int64) (domain.Photo, error) {
+// createPhoto writes the bytes to blob (one location_key per size, all pointing to the same content) and writes the photos table.
+func (s *Service) createPhoto(ctx context.Context, data []byte, specs []photoSizeSpec) (domain.Photo, error) {
+	if err := s.enforceContentBytes(data, ""); err != nil {
+		return domain.Photo{}, err
+	}
 	photoID := randomID()
 	sizes, err := s.putPhotoStaticSizes(ctx, photoID, data, specs)
 	if err != nil {
@@ -782,7 +1070,10 @@ func (s *Service) createPhoto(ctx context.Context, data []byte, specs []photoSiz
 	return photo, nil
 }
 
-func (s *Service) createAvatarPhoto(ctx context.Context, data []byte, ownerUserID int64) (domain.Photo, error) {
+func (s *Service) createAvatarPhoto(ctx context.Context, data []byte) (domain.Photo, error) {
+	if err := s.enforceContentBytes(data, ""); err != nil {
+		return domain.Photo{}, err
+	}
 	photoID := randomID()
 	sizes, err := s.putAvatarStaticSizes(ctx, photoID, data, photoSizeSpecsForAvatar(data))
 	if err != nil {
@@ -801,6 +1092,83 @@ func (s *Service) createAvatarPhoto(ctx context.Context, data []byte, ownerUserI
 		return domain.Photo{}, err
 	}
 	return photo, nil
+}
+
+// EnsureAvatarPhoto returns a photo that can be set as a chat or channel avatar. A photo that
+// already has the avatar sizes ('a' and 'c'), such as a previous avatar, is returned unchanged.
+// Any other photo, such as a message photo with only 'm'/'x', gets a separate avatar photo
+// rendered from its largest stored size. The original row is never rewritten: photo rows are
+// immutable and messages keep their own copy of the sizes.
+func (s *Service) EnsureAvatarPhoto(ctx context.Context, photo domain.Photo) (domain.Photo, error) {
+	if hasAvatarSizes(photo) {
+		return photo, nil
+	}
+	data, err := s.avatarSourceBytes(ctx, photo)
+	if err != nil {
+		return domain.Photo{}, err
+	}
+	return s.createAvatarPhoto(ctx, data)
+}
+
+func hasAvatarSizes(photo domain.Photo) bool {
+	hasA, hasC := false, false
+	for _, size := range photo.Sizes {
+		switch size.Type {
+		case "a":
+			hasA = true
+		case "c":
+			hasC = true
+		}
+	}
+	return hasA && hasC
+}
+
+// avatarSourceBytes reads the largest stored image size of a photo, falling back to inline
+// cached bytes. Stripped and path sizes are not decodable images and are skipped. Message photo
+// bytes are stored without decoding, and this runs on every chat photo update, so a blob over
+// avatarSourceMaxBytes is skipped before it is read and an image over avatarSourceMaxPixels
+// before it is decoded; the next smaller size is tried instead.
+func (s *Service) avatarSourceBytes(ctx context.Context, photo domain.Photo) ([]byte, error) {
+	sizes := make([]domain.PhotoSize, 0, len(photo.Sizes))
+	for _, size := range photo.Sizes {
+		if size.Kind == domain.PhotoSizeKindDefault || size.Kind == domain.PhotoSizeKindProgressive {
+			sizes = append(sizes, size)
+		}
+	}
+	slices.SortStableFunc(sizes, func(a, b domain.PhotoSize) int {
+		return b.W*b.H - a.W*a.H
+	})
+	for _, size := range sizes {
+		blob, found, err := s.media.GetFileBlob(ctx, fmt.Sprintf("photo:%d:%s", photo.ID, size.Type))
+		if err != nil {
+			return nil, err
+		}
+		if !found || blob.ObjectKey == "" || blob.Size <= 0 || blob.Size > avatarSourceMaxBytes {
+			continue
+		}
+		data, total, err := s.blobs.GetRange(ctx, blob.ObjectKey, 0, blob.Size)
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(data)) == blob.Size && total == blob.Size && avatarSourceDecodable(data) {
+			return data, nil
+		}
+	}
+	for _, size := range photo.Sizes {
+		if size.Kind == domain.PhotoSizeKindCached && avatarSourceDecodable(size.Bytes) {
+			return size.Bytes, nil
+		}
+	}
+	return nil, domain.ErrPhotoInvalid
+}
+
+func avatarSourceDecodable(data []byte) bool {
+	if len(data) == 0 || int64(len(data)) > avatarSourceMaxBytes {
+		return false
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	return err == nil && cfg.Width > 0 && cfg.Height > 0 &&
+		int64(cfg.Width)*int64(cfg.Height) <= avatarSourceMaxPixels
 }
 
 func (s *Service) putPhotoStaticSizes(ctx context.Context, photoID int64, data []byte, specs []photoSizeSpec) ([]domain.PhotoSize, error) {
@@ -834,6 +1202,9 @@ func (s *Service) putPhotoStaticSizes(ctx context.Context, photoID int64, data [
 // Keeping a real 's' rendition therefore gives those two states distinct keys and,
 // more importantly, keeps every advertised size backed by matching image bytes.
 func (s *Service) putAvatarStaticSizes(ctx context.Context, photoID int64, data []byte, specs []photoSizeSpec) ([]domain.PhotoSize, error) {
+	if !avatarSourceDecodable(data) {
+		return nil, domain.ErrPhotoInvalid
+	}
 	src, format, err := image.Decode(bytes.NewReader(data))
 	if err != nil || src.Bounds().Dx() <= 0 || src.Bounds().Dy() <= 0 {
 		return nil, domain.ErrPhotoInvalid
@@ -913,6 +1284,17 @@ func (s *Service) putDocumentThumb(ctx context.Context, docID int64, thumbData [
 	if len(thumbData) == 0 {
 		return domain.PhotoSize{}, fmt.Errorf("empty document thumbnail")
 	}
+	thumbData = stripImageTrailer(thumbData)
+	if _, _, err := image.DecodeConfig(bytes.NewReader(thumbData)); err != nil {
+		// Go's standard library has no WebP decoder, so a WebP thumbnail is
+		// accepted only when the container itself validates. A body that merely
+		// starts with the RIFF/WEBP magic -- but is opaque or not actually a
+		// WebP -- is still refused, so a thumbnail cannot smuggle ciphertext.
+		inspection := InspectBlobPrefix(thumbData, false, "image/webp", "")
+		if inspection.Verdict != ContentOK || inspection.Kind != "webp" {
+			return domain.PhotoSize{}, fmt.Errorf("document thumbnail is not a decodable image: %w", err)
+		}
+	}
 	thumbKey, err := s.blobs.Put(ctx, thumbData)
 	if err != nil {
 		return domain.PhotoSize{}, err
@@ -959,9 +1341,14 @@ func (s *Service) generateVideoThumbFallback(ctx context.Context, docID int64, d
 }
 
 func (s *Service) generateVideoThumbFallbackFromBlob(ctx context.Context, docID int64, objectKey string, size int64, spec domain.DocumentSpec) (domain.PhotoSize, bool) {
-	if s.thumbs == nil || !documentSpecIsVideo(spec) || size > videoThumbnailMaxInputBytes {
+	if s.thumbs == nil || !documentSpecIsVideo(spec) || size <= 0 || size > videoThumbnailMaxInputBytes {
 		return domain.PhotoSize{}, false
 	}
+	release, err := s.acquireThumbReadSlot(ctx)
+	if err != nil {
+		return domain.PhotoSize{}, false
+	}
+	defer release()
 	data, total, err := s.blobs.GetRange(ctx, objectKey, 0, size)
 	if err != nil {
 		s.log.Warn("read video blob for thumbnail fallback failed",
@@ -1015,32 +1402,7 @@ func photoSizeSpecsForAvatar(data []byte) []photoSizeSpec {
 	}
 }
 
-// seedAvatarMaxSide caps the big ('c') size of the server's own avatars at
-// what Telegram serves for profile photos.
-const seedAvatarMaxSide = 640
-
-// putSeedAvatarSizes stores one of the server's own avatars (system user,
-// built-in bots, the operator's identity icon) with every advertised size
-// rendered from the source, the way uploaded avatars are, instead of the
-// source bytes under every size. Peer photo locations carry no size, so Web K
-// fetches an avatar as a single 512 KiB part: the ~1 MB bundled PNG behind
-// the 160px size came out cut off halfway down. A source that cannot be
-// decoded (an identity icon in a format without a Go decoder) is stored as-is,
-// as before.
-func (s *Service) putSeedAvatarSizes(ctx context.Context, photoID int64, data []byte) ([]domain.PhotoSize, error) {
-	if _, _, err := image.DecodeConfig(bytes.NewReader(data)); err != nil {
-		return s.putPhotoStaticSizes(ctx, photoID, data, photoSizeSpecsForAvatar(data))
-	}
-	specs := photoSizeSpecsForAvatar(data)
-	for i := range specs {
-		if specs[i].Type == "c" {
-			specs[i].W, specs[i].H = scaleDown(specs[i].W, specs[i].H, seedAvatarMaxSide)
-		}
-	}
-	return s.putAvatarStaticSizes(ctx, photoID, data, specs)
-}
-
-// photoSizeSpecsForMessage 给图片消息生成下载尺寸（'m' 缩略 + 'x'/'y' 大图）。
+// photoSizeSpecsForMessage generates the download sizes for a photo message ('m' thumbnail + 'x'/'y' large image).
 func photoSizeSpecsForMessage(data []byte) []photoSizeSpec {
 	w, h := imageDimensions(data, 1280, 1280)
 	thumbW, thumbH := scaleDown(w, h, 320)
@@ -1071,33 +1433,45 @@ func scaleDown(w, h, max int) (int, int) {
 const (
 	avatarStillSize            = 640
 	avatarMarkupScale          = 0.70
-	avatarMarkupMaxSourceBytes = 2 << 20 // emoji/sticker thumb 小对象保护线。
+	avatarMarkupMaxSourceBytes = 2 << 20 // guard threshold for small emoji/sticker thumb objects.
+	// avatarSourceMaxBytes and avatarSourceMaxPixels bound the stored photo that EnsureAvatarPhoto
+	// reads and decodes (Telegram caps photos at 10 MB; the pixel cap matches maxWebpageImagePixels).
+	avatarSourceMaxBytes  = int64(10 << 20)
+	avatarSourceMaxPixels = int64(25_000_000)
+	photoMessageMaxBytes  = int64(10 << 20)
 )
 
-// avatarVideoStill 生成动画头像的静态尺寸字节。emoji/sticker markup 能解析到
-// 服务端缩略图时优先合成：DrKLO 生成的 MP4 第一帧可能只有背景渐变，直接抽第一帧
-// 会让静态头像永久缺少 emoji。普通视频或 markup 资源不可用时才回退 ffmpeg 首帧。
+// avatarVideoStill generates the static size bytes for an animated avatar. When the emoji/sticker
+// markup resolves to a server thumbnail it is composed preferentially: the first frame of a DrKLO-
+// generated MP4 may contain only a background gradient, and extracting it directly would permanently
+// strip the emoji from the static avatar. It falls back to the ffmpeg first frame only for ordinary
+// videos or when markup resources are unavailable.
 func (s *Service) avatarVideoStill(ctx context.Context, body assembledUploadBlob, extraSizes []domain.PhotoSize) []byte {
 	markup := avatarStillMarkup(extraSizes)
 	if still, ok := s.generatedAvatarMarkupStill(ctx, markup); ok {
 		return still
 	}
 	if s.thumbs != nil && body.Size > 0 && body.Size <= videoThumbnailMaxInputBytes {
-		data, total, err := s.blobs.GetRange(ctx, body.ObjectKey, 0, body.Size)
-		if err == nil && int64(len(data)) == total && total == body.Size {
-			if thumb, err := s.thumbs.Extract(ctx, data, "video/mp4"); err == nil && len(thumb) > 0 {
+		release, err := s.acquireThumbReadSlot(ctx)
+		if err != nil {
+			return s.generatedAvatarStill(ctx, markup)
+		}
+		defer release()
+		data, total, readErr := s.blobs.GetRange(ctx, body.ObjectKey, 0, body.Size)
+		if readErr == nil && int64(len(data)) == total && total == body.Size {
+			if thumb, extractErr := s.thumbs.Extract(ctx, data, "video/mp4"); extractErr == nil && len(thumb) > 0 {
 				return thumb
-			} else if err != nil {
+			} else if extractErr != nil {
 				s.log.Debug("extract avatar video first frame failed, falling back to composed still",
 					zap.String("object_key", body.ObjectKey),
 					zap.Int64("bytes", body.Size),
-					zap.Error(err))
+					zap.Error(extractErr))
 			}
-		} else if err != nil {
+		} else if readErr != nil {
 			s.log.Warn("read avatar video blob for still failed",
 				zap.String("object_key", body.ObjectKey),
 				zap.Int64("bytes", body.Size),
-				zap.Error(err))
+				zap.Error(readErr))
 		}
 	}
 	return s.generatedAvatarStill(ctx, markup)
@@ -1150,9 +1524,11 @@ func encodeAvatarPNG(img image.Image) []byte {
 	return buf.Bytes()
 }
 
-// avatarMarkupOverlay 加载 markup 引用文档的静态缩略图作为合成贴图。第二个返回值
-// 表示是否染白：仅 text_color 的 custom emoji（单色、由客户端按文字色适配渲染，
-// 头像背景上的约定呈现是白色剪影）需要染白，普通彩色 emoji / sticker 保留原色。
+// avatarMarkupOverlay loads the static thumbnail of the document referenced by the markup as the
+// composition overlay. The second return value reports whether it must be tinted white: only a
+// text_color custom emoji (monochrome, rendered by the client adapted to the text color, whose agreed
+// presentation on an avatar background is a white silhouette) needs tinting, while an ordinary colored
+// emoji / sticker keeps its original color.
 func (s *Service) avatarMarkupOverlay(ctx context.Context, markup domain.PhotoSize) (image.Image, bool, bool) {
 	if s == nil || s.media == nil {
 		return nil, false, false
@@ -1178,7 +1554,7 @@ func (s *Service) avatarMarkupOverlay(ctx context.Context, markup domain.PhotoSi
 		return nil, false, false
 	}
 	data, ok := s.avatarMarkupBytes(ctx, doc)
-	if !ok {
+	if !ok || !avatarSourceDecodable(data) {
 		return nil, false, false
 	}
 	img, _, err := image.Decode(bytes.NewReader(data))
@@ -1189,15 +1565,16 @@ func (s *Service) avatarMarkupOverlay(ctx context.Context, markup domain.PhotoSi
 			zap.Error(err))
 		return nil, false, false
 	}
-	// Seed 的 1x1 透明图只是“没有可用静态资源”的显式占位，不是可合成
-	// 内容。把它视为 unavailable，交给调用方回退到 ffmpeg 视频首帧。
+	// The Seed 1x1 transparent image is only an explicit placeholder meaning "no usable static
+	// resource", not composable content. Treat it as unavailable and let the caller fall back to the
+	// ffmpeg first video frame.
 	if img.Bounds().Dx() <= 1 || img.Bounds().Dy() <= 1 {
 		return nil, false, false
 	}
 	return img, documentIsTextColorEmoji(doc), true
 }
 
-// documentIsTextColorEmoji 判断文档是否为声明 text_color 的 custom emoji。
+// documentIsTextColorEmoji reports whether the document is a custom emoji that declares text_color.
 func documentIsTextColorEmoji(doc domain.Document) bool {
 	for _, attr := range doc.Attributes {
 		if attr.Kind == domain.DocAttrCustomEmoji {
@@ -1287,8 +1664,9 @@ func avatarThumbScore(size domain.PhotoSize) int {
 	return len(size.Bytes)
 }
 
-// drawAvatarMarkup 把贴图缩放后居中画到背景上。默认保留贴图原色（彩色 emoji /
-// sticker 头像），仅 tintWhite 时染成白色剪影。
+// drawAvatarMarkup scales the overlay and draws it centered on the background. By default it keeps the
+// overlay's original color (colored emoji / sticker avatars) and only tints it to a white silhouette
+// when tintWhite is set.
 func drawAvatarMarkup(dst *image.RGBA, src image.Image, tintWhite bool) {
 	srcBounds := src.Bounds()
 	sw, sh := srcBounds.Dx(), srcBounds.Dy()
@@ -1316,9 +1694,10 @@ func drawAvatarMarkup(dst *image.RGBA, src image.Image, tintWhite bool) {
 	stddraw.Draw(dst, rect, scaled, image.Point{}, stddraw.Over)
 }
 
-// tintWhitePremultiplied 把贴图就地染成白色剪影（保留 alpha 形状）。image.RGBA 是
-// alpha 预乘存储，分量必须满足 R,G,B ≤ A：若写入 R=G=B=255 而 A<255 的非法值，
-// draw.Over 合成会算术溢出回绕，凡 alpha 不恰为 255 的像素整片输出近黑色。
+// tintWhitePremultiplied tints the overlay in place to a white silhouette (preserving the alpha
+// shape). image.RGBA stores premultiplied alpha, so the components must satisfy R,G,B <= A: writing
+// the invalid value R=G=B=255 with A<255 makes the draw.Over composition wrap around on arithmetic
+// overflow, turning every pixel whose alpha is not exactly 255 nearly black.
 func tintWhitePremultiplied(img *image.RGBA) {
 	for y := img.Bounds().Min.Y; y < img.Bounds().Max.Y; y++ {
 		for x := img.Bounds().Min.X; x < img.Bounds().Max.X; x++ {

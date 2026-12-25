@@ -1,5 +1,7 @@
 import { withBase } from "./lib/base";
 import type {
+  PublicBranding,
+  AdminConsoleUserList,
   AccountDetail,
   AccountListResponse,
   DonationChainsResponse,
@@ -7,25 +9,27 @@ import type {
   DonationWalletStatus,
   AccountRatingDetail,
   AccountRatingListResponse,
-  AdminConsoleUserList,
+  AccountRatingDetail,
+  StarGiftCatalogListResponse,
+  StarGiftCollectiblePreview,
+  GiftPack,
+  SharedDeviceGroupListResponse,
+  StorageStatsResponse,
+  DashboardActivity,
+  DashboardResponse,
   AdminLoginResult,
   AdminSession,
-  AuditLogListResponse,
   BotDetail,
   BotListResponse,
-  BroadcastListResponse,
-	GifCatalogListResponse,
   BotVerificationCountsResponse,
   BotVerifierListResponse,
+  BroadcastListResponse,
   ChannelDetail,
   CustomVerificationListResponse,
   CustomVerificationRequestDetail,
   CustomVerificationRequestListResponse,
   VerificationIconListResponse,
   EmojiListResponse,
-  EnvGroup,
-  ServerIdentity,
-  ServerStatus,
   ChannelListResponse,
   CollectibleUsernameDetail,
   CollectibleUsernameListResponse,
@@ -35,7 +39,11 @@ import type {
   NameAuctionListResponse,
   NameAuctionRow,
   CommandResult,
-  DashboardResponse,
+  EnvGroup,
+  ServerIdentity,
+  ServerStartupLog,
+  ServerStatus,
+  StorageSettings,
   GroupMessageDetail,
   GroupMessageListResponse,
   MessageDetail,
@@ -78,12 +86,10 @@ import type {
 
 export class APIError extends Error {
   status: number;
-  result?: unknown;
 
-  constructor(status: number, message: string, result?: unknown) {
+  constructor(status: number, message: string) {
     super(message);
     this.status = status;
-    this.result = result;
   }
 }
 
@@ -160,6 +166,15 @@ async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
   }
   const response = await fetch(withBase(url), {
     credentials: "same-origin",
+    // This is an operator console showing live server state -- GET /api/session
+    // in particular is polled by the Restart/Update overlay specifically to
+    // notice a new process (a fresh boot_id) came up, and a browser serving a
+    // cached response for it (no Cache-Control/ETag on the server's side to
+    // tell it not to) means that poll can sit reporting the *old* boot_id
+    // forever, never reloading -- "Still restarting..." even though the new
+    // process has been up and answering for minutes. Nothing this panel calls
+    // should ever be served from the HTTP cache.
+    cache: "no-store",
     ...init,
     headers
   });
@@ -167,7 +182,7 @@ async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
   const data = text ? JSON.parse(text) : null;
   if (!response.ok) {
     const message = data?.error || data?.Error || data?.message || response.statusText;
-    throw new APIError(response.status, message, data);
+    throw new APIError(response.status, message);
   }
   return data as T;
 }
@@ -181,7 +196,14 @@ export function errorMessage(error: unknown): string {
 
 export const api = {
   session: () => request<AdminSession>("/api/session"),
-  login: async (username: string, secret: string) => {
+  // Reachable before login: the sign-in screen says which server it belongs to.
+  publicBranding: () => request<PublicBranding>("/api/public/branding"),
+  publicIconURL: () => `/api/public/icon?t=${Date.now()}`,
+  // The built-in operator is named "owpengram" and is checked against the
+  // configured TELESRV_ADMIN_UI_PASSWORD / _TOKEN -- the break-glass login
+  // that still works when the database is unreachable. A blank username is
+  // rejected: there is no anonymous way in.
+  login: async (secret: string, username = "") => {
     const result = await request<AdminLoginResult>("/api/login", {
       method: "POST",
       body: JSON.stringify({ username, secret })
@@ -191,15 +213,16 @@ export const api = {
     return result;
   },
   logout: () => request<{ ok: boolean }>("/api/logout", { method: "POST", body: "{}" }),
+  adminUsers: () => request<AdminConsoleUserList>("/api/admin-users"),
   accounts: (params: URLSearchParams) => request<AccountListResponse>(`/api/accounts?${params.toString()}`),
-  account: (id: number) => request<AccountDetail>(`/api/accounts/${id}`),
+  accountStats: () => request<AccountStatsResponse>("/api/accounts/stats"),
   sharedDeviceGroups: (params: URLSearchParams) => request<SharedDeviceGroupListResponse>(`/api/accounts/shared-devices?${params.toString()}`),
+  account: (id: number) => request<AccountDetail>(`/api/accounts/${id}`),
   channels: (params: URLSearchParams) => request<ChannelListResponse>(`/api/channels?${params.toString()}`),
   channel: (id: number) => request<ChannelDetail>(`/api/channels/${id}`),
   bots: (params: URLSearchParams) => request<BotListResponse>(`/api/bots?${params.toString()}`),
-  bot: (id: number) => request<BotDetail>(`/api/bots/${id}`),
   broadcasts: (params: URLSearchParams) => request<BroadcastListResponse>(`/api/broadcasts?${params.toString()}`),
-  premiumPlans: () => request<PremiumPlansResponse>("/api/premium/plans"),
+  bot: (id: number) => request<BotDetail>(`/api/bots/${id}`),
   collectibleUsernames: (params: URLSearchParams) =>
     request<CollectibleUsernameListResponse>(`/api/collectible-usernames?${params.toString()}`),
   collectibleUsername: (id: string) =>
@@ -346,18 +369,29 @@ export const api = {
 	stickerDocumentAnimationURL: (documentID: string) => withBase(`/api/stickers/documents/${encodeURIComponent(documentID)}/animation`),
 	gifCatalogDocumentPreviewURL: (documentID: string) => withBase(`/api/gif-catalog/documents/${encodeURIComponent(documentID)}/preview`),
 	createStickerSet: (form: FormData) => request<CommandResult>("/api/actions/create-sticker-set", { method: "POST", body: form }),
-	addStickerToSet: (form: FormData) => request<CommandResult>("/api/actions/add-sticker-to-set", { method: "POST", body: form }),
-	createGifCatalogEntry: (form: FormData) => request<CommandResult>("/api/actions/create-gif-catalog-entry", { method: "POST", body: form }),
 	setAccountAvatar: (form: FormData) => request<CommandResult>("/api/actions/set-account-avatar", { method: "POST", body: form }),
+	setAccountAvatarVideo: (form: FormData) => request<CommandResult>("/api/actions/set-account-avatar-video", { method: "POST", body: form }),
 	setChannelAvatar: (form: FormData) => request<CommandResult>("/api/actions/set-channel-avatar", { method: "POST", body: form }),
-  adminUsers: () => request<AdminConsoleUserList>("/api/admin-users"),
-  auditLogs: (params: URLSearchParams) => request<AuditLogListResponse>(`/api/audit-logs?${params.toString()}`),
-  // Server Settings -- identity and login-notification template overrides are
-  // saved through the generic action() below; the read side and status probes
-  // have their own GETs, and the icon upload is multipart (a base64 body would
-  // inflate a file ~33% and decodeAction's 1MiB cap would reject it before the
-  // handler ever saw it -- see serversettings.go).
+	addStickerToSet: (form: FormData) => request<CommandResult>("/api/actions/add-sticker-to-set", { method: "POST", body: form }),
+	gifCatalog: () => request<GifCatalogListResponse>("/api/gif-catalog"),
+	createGifCatalogEntry: (form: FormData) => request<CommandResult>("/api/actions/create-gif-catalog-entry", { method: "POST", body: form }),
+	starGiftCatalog: () => request<StarGiftCatalogListResponse>("/api/star-gift-catalog"),
+	starGiftCatalogAnimationURL: (giftID: string) => `/api/star-gift-catalog/${encodeURIComponent(giftID)}/animation`,
+	giftAnimation: (giftID: string) => request<Record<string, unknown>>(`/api/star-gift-catalog/${encodeURIComponent(giftID)}/animation`),
+	createStarGiftCatalogEntry: (form: FormData) => request<CommandResult>("/api/actions/create-star-gift-catalog-entry", { method: "POST", body: form }),
+	giftCollectibles: (giftID: string) => request<StarGiftCollectiblePreview>(`/api/star-gift-catalog/${encodeURIComponent(giftID)}/collectibles`),
+	giftCollectibleAnimation: (giftID: string, kind: "model" | "pattern", attributeID: string) =>
+		request<Record<string, unknown>>(`/api/star-gift-catalog/${encodeURIComponent(giftID)}/collectibles/${kind}/${encodeURIComponent(attributeID)}/animation`),
+	publishGiftCollectibles: (form: FormData) => request<CommandResult>("/api/actions/publish-star-gift-collectibles", { method: "POST", body: form }),
+	giftPacks: () => request<{ packs: GiftPack[] }>("/api/gift-packs"),
+	giftPackAnimation: (packID: string, slug: string) =>
+		request<Record<string, unknown>>(`/api/gift-packs/${encodeURIComponent(packID)}/animations/${encodeURIComponent(slug)}`),
+	uploadGiftPack: (form: FormData) => request<CommandResult>("/api/actions/upload-gift-pack", { method: "POST", body: form }),
   serverIdentity: () => request<ServerIdentity>("/api/server/identity"),
+  // share_url is the https page carrying the same link; absent when no public URL is set.
+  addServerLink: () => request<{ link: string; share_url?: string }>("/api/server/add-server-link"),
+  uploadServerIcon: (form: FormData) => request<CommandResult>("/api/actions/upload-server-icon", { method: "POST", body: form }),
+  serverIconURL: () => `/api/server/icon?t=${Date.now()}`,
   serverEnv: () => request<EnvGroup[]>("/api/server/env"),
   serverStatus: () => request<ServerStatus>("/api/server/status"),
   // Configuration Center. Writes go through the generic action() below so they

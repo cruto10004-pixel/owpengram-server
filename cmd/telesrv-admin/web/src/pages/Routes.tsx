@@ -2,8 +2,6 @@ import { routePermission } from "../nav";
 import { PermissionDenied, usePermissions } from "../permissions";
 import { type Navigate, type RouteState } from "../routing";
 import { AccountDetailPage } from "./AccountDetailPage";
-import { AccountRatingDetailPage } from "./AccountRatingDetailPage";
-import { AccountRatingsPage } from "./AccountRatingsPage";
 import { AccountsPage } from "./AccountsPage";
 import { AdminUsersPage } from "./AdminUsersPage";
 import { AuditLogPage } from "./AuditLogPage";
@@ -66,8 +64,8 @@ function RouteView({ route, navigate }: { route: RouteState; navigate: Navigate 
   const moderationCaseID = route.path.match(/^\/moderation\/(\d+)$/)?.[1];
   // int64 ids stay strings so large values never lose precision.
   const collectibleUsernameID = route.path.match(/^\/collectible-usernames\/(\d+)$/)?.[1];
-  const ratingUserID = route.path.match(/^\/account-ratings\/(\d+)$/)?.[1];
   const verificationID = route.path.match(/^\/verification\/(\d+)$/)?.[1];
+  const accountRatingUserID = route.path.match(/^\/account-ratings\/(\d+)$/)?.[1];
   // Third-party verification: a separate section with its own rights, matched before
   // the official one so neither prefix can shadow the other.
   const botVerificationRequestID = route.path.match(/^\/bot-verification\/(\d+)$/)?.[1];
@@ -84,6 +82,54 @@ function RouteView({ route, navigate }: { route: RouteState; navigate: Navigate 
   if (route.path === "/verification") {
     return <VerificationPage navigate={navigate} />;
   }
+  if (collectibleUsernameID) {
+    return gate(permissionUsernamesRead, <CollectibleUsernameDetailPage id={collectibleUsernameID} navigate={navigate} />);
+  }
+  if (route.path === "/collectible-usernames") {
+    return gate(permissionUsernamesRead, <CollectibleUsernamesPage navigate={navigate} />);
+  }
+  if (route.path === "/storage") {
+    return gate(permissionStorageRead, <StoragePage navigate={navigate} />);
+  }
+  if (accountID) {
+    return gate(permissionAccountsRead, <AccountDetailPage id={Number(accountID)} navigate={navigate} initialTab={route.search.get("tab")} />);
+  }
+  if (channelID) {
+    return gate(permissionChannelsRead, <ChannelDetailPage id={Number(channelID)} navigate={navigate} initialTab={route.search.get("tab")} />);
+  }
+  if (botID) {
+    return gate(permissionBotsRead, <BotDetailPage id={Number(botID)} navigate={navigate} />);
+  }
+  if (moderationCaseID) {
+    return gate(permissionModerationReview, <ModerationCaseDetailPage id={Number(moderationCaseID)} navigate={navigate} />);
+  }
+  if (route.path === "/accounts/shared-devices") {
+    return gate(permissionAccountsRead, <SharedDevicesPage navigate={navigate} />);
+  }
+  if (route.path === "/accounts") {
+    return gate(permissionAccountsRead, <AccountsPage navigate={navigate} />);
+  }
+  if (route.path === "/channels") {
+    return gate(permissionChannelsRead, <ChannelsPage navigate={navigate} />);
+  }
+  if (route.path === "/bots") {
+    return gate(permissionBotsRead, <BotsPage navigate={navigate} />);
+  }
+  if (route.path === "/moderation") {
+    return gate(permissionModerationReview, <ModerationCasesPage navigate={navigate} />);
+  }
+  if (route.path === "/broadcasts") {
+    return gate(permissionBroadcastsRead, <BroadcastsPage />);
+  }
+  if (route.path === "/emoji") {
+    return gate(permissionContentRead, <StickerSetsPage kind="emoji" />);
+  }
+	if (route.path === "/stickers") {
+		return gate(permissionContentRead, <StickerSetsPage kind="stickers" />);
+	}
+  if (route.path === "/gif-catalog") {
+    return gate(permissionContentRead, <GifCatalogPage />);
+  }
   if (route.path === "/admin-users") {
     return <AdminUsersPage />;
   }
@@ -98,6 +144,18 @@ function RouteView({ route, navigate }: { route: RouteState; navigate: Navigate 
   }
   if (route.path === "/payments") {
     return <PaymentsPage />;
+  }
+  if (accountRatingUserID) {
+    return gate(permissionRatingsRead, <AccountRatingDetailPage userID={accountRatingUserID} navigate={navigate} />);
+  }
+  if (route.path === "/account-ratings") {
+    return gate(permissionRatingsRead, <AccountRatingsPage navigate={navigate} />);
+  }
+  if (route.path === "/star-gift-catalog") {
+    return gate(permissionStarGiftsRead, <StarGiftCatalogPage />);
+  }
+  if (route.path === "/give-gifts") {
+    return gate(permissionStarGiftsManage, <GiveGiftsPage />);
   }
   if (route.path === "/server-settings") {
     return <ServerSettingsPage search={route.search} />;

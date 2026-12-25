@@ -58,9 +58,7 @@ func (r *Router) onMessagesCreateForumTopic(ctx context.Context, req *tg.Message
 	}
 	echoCache := newViewerPeerCache(r)
 	updates := r.channelMessageUpdatesWithPeerCache(ctx, userID, sendRes, req.RandomID, echoCache)
-	if !res.Duplicate {
-		r.enqueueChannelMessageFanout(ctx, userID, sendRes, nil)
-	}
+	r.applyCreateForumTopicFanout(ctx, userID, res)
 	return updates, nil
 }
 
@@ -114,7 +112,7 @@ func (r *Router) onMessagesEditForumTopic(ctx context.Context, req *tg.MessagesE
 	}
 	echoCache := newViewerPeerCache(r)
 	updates := r.channelMessageUpdatesWithPeerCache(ctx, userID, sendRes, 0, echoCache)
-	r.enqueueChannelMessageFanout(ctx, userID, sendRes, nil)
+	r.applyEditForumTopicFanout(ctx, userID, res)
 	return updates, nil
 }
 
@@ -197,24 +195,11 @@ func (r *Router) onMessagesDeleteTopicHistory(ctx context.Context, req *tg.Messa
 	if r.deps.Channels == nil {
 		return nil, internalErr()
 	}
-	res, err := r.deps.Channels.DeleteForumTopicHistory(ctx, userID, domain.DeleteChannelForumTopicHistoryRequest{
-		UserID:    userID,
-		ChannelID: peer.ID,
-		TopicID:   req.TopMsgID,
-		Date:      int(r.clock.Now().Unix()),
-	})
+	res, err := r.applyDeleteForumTopicHistory(ctx, userID, peer.ID, req.TopMsgID)
 	if err != nil {
 		return nil, forumTopicError(err)
 	}
 	if res.Event.Pts != 0 {
-		r.enqueueChannelFanout(ctx, channelFanoutMessageBox, userID, res.Channel.ID, res.Event.Pts, res.Recipients, func(_ context.Context, viewerUserID int64) *tg.Updates {
-			return &tg.Updates{
-				Updates: []tg.UpdateClass{tgChannelUpdate(viewerUserID, res.Event)},
-				Chats:   []tg.ChatClass{tgChannelChatMin(viewerUserID, res.Channel)},
-				Date:    res.Event.Date,
-				Seq:     0,
-			}
-		})
 		return &tg.MessagesAffectedHistory{Pts: res.Event.Pts, PtsCount: res.Event.PtsCount, Offset: res.Offset}, nil
 	}
 	return &tg.MessagesAffectedHistory{Pts: res.Channel.Pts, PtsCount: 0, Offset: res.Offset}, nil
@@ -279,8 +264,11 @@ func (r *Router) onMessagesGetForumTopics(ctx context.Context, req *tg.MessagesG
 	if req.Limit < 0 || utf8.RuneCountInString(req.Q) > maxMessageSearchQLength {
 		return nil, limitInvalidErr()
 	}
-	// 官方客户端会请求超过单页上限的数量(telegram-tt 首屏 loadTopics 发 limit=500),对齐官方与
-	// store 行为=钳到服务端单页上限,而非报 LIMIT_INVALID;客户端据响应里的 count 用 offset 翻页取其余。
+	// Official clients request counts above the single-page limit (telegram-tt's
+	// first-screen loadTopics sends limit=500); matching the official server and
+	// store behavior means clamping to the server's single-page limit rather than
+	// returning LIMIT_INVALID; the client pages through the rest with offset based
+	// on the count in the response.
 	effectiveLimit := req.Limit
 	if effectiveLimit > domain.MaxChannelForumTopicsLimit {
 		effectiveLimit = domain.MaxChannelForumTopicsLimit
@@ -300,20 +288,27 @@ func (r *Router) onMessagesGetForumTopics(ctx context.Context, req *tg.MessagesG
 			limit--
 		}
 		if limit > 0 {
-			list, err = r.deps.Channels.GetForumTopics(ctx, userID, domain.ChannelForumTopicFilter{
+			topicFilter := domain.ChannelForumTopicFilter{
 				ChannelID:   view.Channel.ID,
 				Query:       req.Q,
 				OffsetDate:  req.OffsetDate,
 				OffsetID:    req.OffsetID,
 				OffsetTopic: req.OffsetTopic,
 				Limit:       limit,
-			})
+			}
+			if iconEmojiID, ok := req.GetIconEmojiID(); ok {
+				topicFilter.IconEmojiID = &iconEmojiID
+			}
+			if closed, ok := req.GetClosed(); ok {
+				topicFilter.Closed = &closed
+			}
+			list, err = r.deps.Channels.GetForumTopics(ctx, userID, topicFilter)
 			if err != nil {
 				return nil, forumTopicError(err)
 			}
 		}
 	}
-	return r.forumTopicsResponse(ctx, userID, view, list, includeGeneral), nil
+	return r.applyForumTopicNotifySettings(ctx, userID, view.Channel.ID, r.forumTopicsResponse(ctx, userID, view, list, includeGeneral))
 }
 
 func (r *Router) onMessagesGetForumTopicsByID(ctx context.Context, req *tg.MessagesGetForumTopicsByIDRequest) (*tg.MessagesForumTopics, error) {
@@ -360,7 +355,7 @@ func (r *Router) onMessagesGetForumTopicsByID(ctx context.Context, req *tg.Messa
 			return nil, forumTopicError(err)
 		}
 	}
-	return r.forumTopicsByIDResponse(ctx, userID, view, list, includeGeneral, requestedIDs), nil
+	return r.applyForumTopicNotifySettings(ctx, userID, view.Channel.ID, r.forumTopicsByIDResponse(ctx, userID, view, list, includeGeneral, requestedIDs))
 }
 
 // forumTopicsByIDResponse keeps the request's unique ID order and returns one
@@ -481,12 +476,18 @@ func (r *Router) forumTopicsResponse(ctx context.Context, userID int64, view dom
 }
 
 func tgForumGeneralTopic(viewerUserID int64, view domain.ChannelView, topic domain.ChannelForumTopic) *tg.ForumTopic {
+	title := topic.Title
+	if strings.TrimSpace(title) == "" {
+		title = "General"
+	}
 	return &tg.ForumTopic{
 		My:                   view.Channel.CreatorUserID == viewerUserID && viewerUserID != 0,
+		Closed:               topic.Closed,
+		Hidden:               topic.Hidden,
 		ID:                   forumGeneralTopicID,
 		Date:                 view.Channel.Date,
 		Peer:                 &tg.PeerChannel{ChannelID: view.Channel.ID},
-		Title:                "General",
+		Title:                title,
 		IconColor:            forumGeneralIconColor,
 		TopMessage:           topic.TopMessageID,
 		ReadInboxMaxID:       topic.ReadInboxMaxID,

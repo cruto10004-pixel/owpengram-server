@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync"
 	"time"
 
@@ -21,14 +22,14 @@ import (
 	"telesrv/internal/store/postgres/sqlcgen"
 )
 
-// MediaStore 用 PostgreSQL 实现 store.MediaStore（媒体元数据 + blob 索引）。
+// MediaStore implements store.MediaStore with PostgreSQL (media metadata + blob index).
 type MediaStore struct {
 	db        sqlcgen.DBTX
 	q         *sqlcgen.Queries
 	documents *documentMetaCache
 }
 
-// NewMediaStore 基于 pgx 连接池（或事务）创建 MediaStore。
+// NewMediaStore creates a MediaStore backed by a pgx pool (or transaction).
 func NewMediaStore(db sqlcgen.DBTX) *MediaStore {
 	return &MediaStore{
 		db:        db,
@@ -37,7 +38,7 @@ func NewMediaStore(db sqlcgen.DBTX) *MediaStore {
 	}
 }
 
-// bytesOrEmpty 把 nil []byte 归一为空切片，避免落入 NOT NULL bytea 列时被当作 NULL。
+// bytesOrEmpty normalizes a nil []byte to an empty slice, avoiding it being treated as NULL when inserted into a NOT NULL bytea column.
 func bytesOrEmpty(b []byte) []byte {
 	if b == nil {
 		return []byte{}
@@ -110,7 +111,7 @@ ON CONFLICT (owner_user_id, file_id) DO NOTHING`,
 	return stored, tag.RowsAffected() == 1, nil
 }
 
-// ---- 上传分片 ----
+// ---- Upload parts ----
 
 func (s *MediaStore) SaveFilePart(ctx context.Context, part domain.UploadPart) error {
 	backend := string(part.Backend)
@@ -204,7 +205,7 @@ func (s *MediaStore) DeleteExpiredUploadParts(ctx context.Context, before time.T
 	})
 }
 
-// ---- blob 索引 ----
+// ---- Blob index ----
 
 func (s *MediaStore) PutFileBlob(ctx context.Context, blob domain.FileBlob) error {
 	if blob.LocationKey == "" || blob.Size < 0 {
@@ -262,8 +263,9 @@ func (s *MediaStore) GetFileBlob(ctx context.Context, locationKey string) (domai
 	}, true, nil
 }
 
-// GetFileBlobs 一发 ANY 查询批量取多个 location_key 的 blob 元数据，替代逐个 GetFileBlob 往返
-// （启动预热曾对 ~2400 个 blob 各打一次 PG，是启动期 N+1）。缺失的 key 不在返回 map 中。
+// GetFileBlobs fetches the blob metadata for multiple location_keys in a single ANY query,
+// replacing per-call GetFileBlob round trips (startup warming used to hit PG once per ~2400 blobs,
+// an N+1 at startup). Missing keys are not in the returned map.
 func (s *MediaStore) GetFileBlobs(ctx context.Context, locationKeys []string) (map[string]domain.FileBlob, error) {
 	if len(locationKeys) == 0 {
 		return nil, nil
@@ -294,8 +296,44 @@ WHERE location_key = ANY($1::text[])`, locationKeys)
 	return out, nil
 }
 
-func (s *MediaStore) SumFileBlobBytes(ctx context.Context) (int64, error) {
-	return s.q.SumFileBlobBytes(ctx)
+// SeedThumbStates batch-fetches the verification metadata for document thumbnails. It
+// deliberately decodes only the first 16 base64 characters: when validating thousands of seed
+// documents at startup, pulling the full inline bytes of thumbs back into memory is the main cost.
+func (s *MediaStore) SeedThumbStates(ctx context.Context, documentIDs []int64) ([]store.SeedThumbState, error) {
+	if len(documentIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := s.db.Query(ctx, `
+SELECT d.id,
+       COALESCE(t->>'type', ''),
+       COALESCE(t->>'kind', ''),
+       COALESCE((t->>'size')::int, 0),
+       CASE WHEN COALESCE(t->>'bytes', '') <> '' THEN octet_length(decode(t->>'bytes', 'base64')) ELSE 0 END,
+       COALESCE(b.size, 0),
+       COALESCE(b.mime_type, ''),
+       b.location_key IS NOT NULL,
+       CASE WHEN COALESCE(t->>'bytes', '') <> '' THEN decode(left(t->>'bytes', 16), 'base64') ELSE NULL END
+FROM documents d
+CROSS JOIN LATERAL jsonb_array_elements(d.thumbs) t
+LEFT JOIN file_blobs b ON b.location_key = 'doc:' || d.id || ':' || (t->>'type')
+WHERE d.id = ANY($1::bigint[])`, documentIDs)
+	if err != nil {
+		return nil, fmt.Errorf("get seed thumb states: %w", err)
+	}
+	defer rows.Close()
+	out := make([]store.SeedThumbState, 0, len(documentIDs))
+	for rows.Next() {
+		var state store.SeedThumbState
+		if err := rows.Scan(&state.DocumentID, &state.Type, &state.Kind, &state.DeclaredSize,
+			&state.DataSize, &state.BlobSize, &state.BlobMime, &state.HasBlob, &state.Head); err != nil {
+			return nil, fmt.Errorf("scan seed thumb state: %w", err)
+		}
+		out = append(out, state)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // FileBlobBackendCounts returns the persisted permanent-backend distribution.
@@ -351,6 +389,46 @@ FROM (
 	return used, nil
 }
 
+// ListFileBlobObjectKeys returns every distinct object key referenced by
+// file_blobs for one backend. It backs the read-only storage orphan report; the
+// result is deduplicated by object_key because many locations share one object.
+func (s *MediaStore) ListFileBlobObjectKeys(ctx context.Context, backend domain.MediaBackend) ([]string, error) {
+	rows, err := s.db.Query(ctx, `
+SELECT DISTINCT object_key
+FROM file_blobs
+WHERE backend = $1`, string(backend))
+	if err != nil {
+		return nil, fmt.Errorf("list %s file blob object keys: %w", backend, err)
+	}
+	defer rows.Close()
+	var keys []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, fmt.Errorf("scan file blob object key: %w", err)
+		}
+		keys = append(keys, key)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate file blob object keys: %w", err)
+	}
+	return keys, nil
+}
+
+// CountFileBlobReferences counts how many file_blobs rows reference an object
+// key on one backend. The storage purge calls it immediately before deleting an
+// object, so zero means the object is safe to reclaim.
+func (s *MediaStore) CountFileBlobReferences(ctx context.Context, backend domain.MediaBackend, objectKey string) (int64, error) {
+	var n int64
+	if err := s.db.QueryRow(ctx, `
+SELECT count(*)
+FROM file_blobs
+WHERE backend = $1 AND object_key = $2`, string(backend), objectKey).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count %s file blob references: %w", backend, err)
+	}
+	return n, nil
+}
+
 func (s *MediaStore) GetSeedState(ctx context.Context, key string) (string, bool, error) {
 	var hash string
 	if err := s.db.QueryRow(ctx, `
@@ -378,7 +456,7 @@ ON CONFLICT (key) DO UPDATE SET
 	return nil
 }
 
-// ---- 文档 ----
+// ---- Documents ----
 
 func (s *MediaStore) PutDocument(ctx context.Context, doc domain.Document) error {
 	params, err := putDocumentParams(doc)
@@ -432,6 +510,171 @@ func (s *MediaStore) GetDocument(ctx context.Context, id int64) (domain.Document
 	}
 	s.documents.put(doc.ID, doc)
 	return doc, true, nil
+}
+
+// GetDocumentByHash resolves a document by its content digest/size/mime as
+// required by messages.getDocumentByHash. Document blobs are indexed under the
+// exact location key doc:<id>. Only existing documents that belong to a
+// non-deleted public sticker/custom-emoji set are returned, and orphaned blob
+// rows (whose documents row is gone) are skipped rather than hiding a later
+// valid candidate with the same content.
+func (s *MediaStore) GetDocumentByHash(ctx context.Context, digest []byte, size int64, mimeType string) (domain.Document, bool, error) {
+	if len(digest) != sha256.Size || size <= 0 || mimeType == "" {
+		return domain.Document{}, false, nil
+	}
+	rows, err := s.db.Query(ctx, `
+SELECT d.id
+FROM file_blobs b
+JOIN documents d ON d.id = substring(b.location_key FROM 5)::bigint
+WHERE b.sha256 = $1
+  AND b.size = $2
+  AND b.mime_type = $3
+  AND b.location_key ~ '^doc:[0-9]+$'
+  AND EXISTS (
+    SELECT 1
+    FROM jsonb_array_elements(d.attributes) AS attr
+    JOIN sticker_sets s
+      ON s.id = CASE WHEN (attr->>'sticker_set_id') ~ '^[0-9]+$'
+                     THEN (attr->>'sticker_set_id')::bigint ELSE 0 END
+    WHERE attr->>'kind' IN ('sticker', 'custom_emoji')
+      AND s.deleted = false
+      AND s.document_ids @> jsonb_build_array(d.id)
+  )
+ORDER BY b.location_key`, digest, size, mimeType)
+	if err != nil {
+		return domain.Document{}, false, fmt.Errorf("get document by hash: %w", err)
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return domain.Document{}, false, fmt.Errorf("scan document by hash: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return domain.Document{}, false, fmt.Errorf("iterate document by hash: %w", err)
+	}
+	rows.Close()
+	for _, docID := range ids {
+		doc, found, err := s.GetDocument(ctx, docID)
+		if err != nil {
+			return domain.Document{}, false, err
+		}
+		if found {
+			return doc, true, nil
+		}
+	}
+	return domain.Document{}, false, nil
+}
+
+// DeleteDocumentFileBlobs deletes the blob index rows belonging to one
+// document (main blob plus thumbnails) and returns their location keys. It is
+// used to roll back a cloned sticker document whose owning mutation failed.
+func (s *MediaStore) DeleteDocumentFileBlobs(ctx context.Context, docID int64) ([]string, error) {
+	if s == nil || s.db == nil || docID <= 0 {
+		return nil, nil
+	}
+	rows, err := s.db.Query(ctx, `
+DELETE FROM file_blobs
+WHERE location_key = $1 OR location_key LIKE $2
+RETURNING location_key`,
+		fmt.Sprintf("doc:%d", docID), fmt.Sprintf("doc:%d:%%", docID))
+	if err != nil {
+		return nil, fmt.Errorf("delete document file blobs: %w", err)
+	}
+	defer rows.Close()
+	var keys []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, fmt.Errorf("scan deleted document file blob: %w", err)
+		}
+		keys = append(keys, key)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate deleted document file blobs: %w", err)
+	}
+	return keys, nil
+}
+
+// DeleteUploadedDocument removes a freshly materialized uploaded document's
+// receipt, blob index rows and document row, returning the removed blobs so the
+// files service can reclaim unreferenced object bytes.
+func (s *MediaStore) DeleteUploadedDocument(ctx context.Context, ownerUserID, fileID, docID int64) ([]domain.FileBlob, error) {
+	if s == nil || s.db == nil || docID <= 0 {
+		return nil, nil
+	}
+	var blobs []domain.FileBlob
+	skipped := false
+	err := withTx(ctx, s.db, "discard uploaded document", func(tx pgx.Tx) error {
+		// Serialize with CreateCustomWallPaper for this creator and never delete
+		// a document that backs an existing custom wallpaper: account_custom_wallpapers
+		// cascades on document delete, so removing a shared/replayed document would
+		// also remove the wallpaper row.
+		if ownerUserID > 0 {
+			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
+				"custom-wallpapers:"+strconv.FormatInt(ownerUserID, 10)); err != nil {
+				return fmt.Errorf("lock custom wallpaper creator: %w", err)
+			}
+		}
+		var referenced bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+  SELECT 1 FROM account_custom_wallpapers WHERE document_id = $1
+)`, docID).Scan(&referenced); err != nil {
+			return fmt.Errorf("check uploaded document references: %w", err)
+		}
+		if referenced {
+			skipped = true
+			return nil
+		}
+		if ownerUserID > 0 && fileID > 0 {
+			if _, err := tx.Exec(ctx, `
+DELETE FROM uploaded_media_receipts
+WHERE owner_user_id = $1 AND file_id = $2 AND media_kind = 'document' AND media_id = $3`,
+				ownerUserID, fileID, docID); err != nil {
+				return fmt.Errorf("delete uploaded document receipt: %w", err)
+			}
+		}
+		rows, err := tx.Query(ctx, `
+DELETE FROM file_blobs
+WHERE location_key = $1 OR location_key LIKE $2
+RETURNING location_key, backend, object_key, size, sha256, mime_type`,
+			fmt.Sprintf("doc:%d", docID), fmt.Sprintf("doc:%d:%%", docID))
+		if err != nil {
+			return fmt.Errorf("delete uploaded document blobs: %w", err)
+		}
+		for rows.Next() {
+			var (
+				blob    domain.FileBlob
+				backend string
+			)
+			if err := rows.Scan(&blob.LocationKey, &backend, &blob.ObjectKey, &blob.Size, &blob.SHA256, &blob.MimeType); err != nil {
+				rows.Close()
+				return fmt.Errorf("scan deleted uploaded document blob: %w", err)
+			}
+			blob.Backend = domain.MediaBackend(backend)
+			blobs = append(blobs, blob)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return fmt.Errorf("iterate deleted uploaded document blobs: %w", err)
+		}
+		rows.Close()
+		if _, err := tx.Exec(ctx, `DELETE FROM documents WHERE id = $1`, docID); err != nil {
+			return fmt.Errorf("delete uploaded document: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !skipped {
+		s.documents.remove(docID)
+	}
+	return blobs, nil
 }
 
 func (s *MediaStore) GetDocuments(ctx context.Context, ids []int64) ([]domain.Document, error) {
@@ -552,8 +795,6 @@ func (c *documentMetaCache) put(id int64, doc domain.Document) {
 	}
 }
 
-// remove evicts id, e.g. after the row is permanently deleted (storage
-// retention sweep) so a stale cache hit can't outlive the row.
 func (c *documentMetaCache) remove(id int64) {
 	if c == nil || id == 0 {
 		return
@@ -612,7 +853,7 @@ func documentFromRow(row sqlcgen.GetDocumentRow) (domain.Document, error) {
 	}, nil
 }
 
-// ---- 照片 ----
+// ---- Photos ----
 
 func (s *MediaStore) PutPhoto(ctx context.Context, photo domain.Photo) error {
 	sizes, err := jsonArrayOrEmpty(photo.Sizes)
@@ -734,7 +975,7 @@ func photoFromFields(id, accessHash int64, fileReference []byte, date, dcID int,
 	}, nil
 }
 
-// ---- 贴纸集 ----
+// ---- Sticker sets ----
 
 func (s *MediaStore) PutStickerSet(ctx context.Context, set domain.StickerSet) error {
 	thumbs, err := jsonArrayOrEmpty(set.Thumbs)
@@ -1235,6 +1476,17 @@ func (s *MediaStore) CountStickerSets(ctx context.Context) (int, error) {
 	return int(n), err
 }
 
+func (s *MediaStore) CountStickerSetsByIDs(ctx context.Context, ids []int64) (int, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	var n int
+	if err := s.db.QueryRow(ctx, `SELECT count(*) FROM sticker_sets WHERE id = ANY($1::bigint[])`, ids).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count sticker sets by ids: %w", err)
+	}
+	return n, nil
+}
+
 func stickerSetFromRow(row sqlcgen.GetStickerSetByIDRow) (domain.StickerSet, bool, error) {
 	thumbs, err := decodePhotoSizes(row.ThumbsJson)
 	if err != nil {
@@ -1275,7 +1527,7 @@ func stickerSetFromRow(row sqlcgen.GetStickerSetByIDRow) (domain.StickerSet, boo
 	}, true, nil
 }
 
-// ---- 可用 reaction ----
+// ---- Available reactions ----
 
 func (s *MediaStore) PutAvailableReaction(ctx context.Context, r domain.AvailableReaction) error {
 	return s.q.PutAvailableReaction(ctx, sqlcgen.PutAvailableReactionParams{
@@ -1324,7 +1576,7 @@ func (s *MediaStore) CountAvailableReactions(ctx context.Context) (int, error) {
 	return int(n), err
 }
 
-// ---- 头像历史 ----
+// ---- Profile photo history ----
 
 func (s *MediaStore) AddProfilePhotoKind(ctx context.Context, ownerType domain.PeerType, ownerID int64, kind domain.ProfilePhotoKind, photoID int64, date int) error {
 	kind = normalizeProfilePhotoKind(kind)
@@ -1592,6 +1844,22 @@ RETURNING photo_id
 		}
 	}
 	return deleted, nil
+}
+
+func (s *MediaStore) ProfilePhotoOwned(ctx context.Context, ownerType domain.PeerType, ownerID, photoID int64) (bool, error) {
+	if photoID == 0 {
+		return false, nil
+	}
+	var exists bool
+	err := s.db.QueryRow(ctx, `
+SELECT EXISTS (
+  SELECT 1 FROM profile_photos
+  WHERE owner_peer_type = $1
+    AND owner_peer_id = $2
+    AND photo_id = $3
+    AND active
+)`, string(ownerType), ownerID, photoID).Scan(&exists)
+	return exists, err
 }
 
 func (s *MediaStore) nextProfilePhotoOrder(ctx context.Context, ownerType domain.PeerType, ownerID int64, kind domain.ProfilePhotoKind) (int64, error) {

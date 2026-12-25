@@ -24,8 +24,10 @@ import (
 // permanent blob backend is s3 -- one S3 round trip per ~512KB chunk isn't
 // worth it for scratch data that's deleted within minutes of assembly.
 type S3FS struct {
-	client *minio.Client
-	bucket string
+	client     *minio.Client
+	bucket     string
+	stagingDir string
+	recentPuts recentBlobPuts
 }
 
 // NewS3FS creates an S3-compatible blob backend. endpoint is host[:port]
@@ -96,7 +98,11 @@ func (s *S3FS) PutReader(ctx context.Context, r io.Reader) (string, int64, []byt
 	sum := h.Sum(nil)
 	key := hex.EncodeToString(sum)
 
-	if _, err := s.client.StatObject(ctx, s.bucket, key, minio.StatObjectOptions{}); err == nil {
+	if info, err := s.client.StatObject(ctx, s.bucket, key, minio.StatObjectOptions{}); err == nil {
+		if info.Size != size {
+			return "", 0, nil, fmt.Errorf("existing s3 blob %q size %d does not match content size %d", key, info.Size, size)
+		}
+		s.recentPuts.mark(key)
 		return key, size, append([]byte(nil), sum...), nil
 	} else if !isS3NotFound(err) {
 		return "", 0, nil, fmt.Errorf("stat s3 blob: %w", err)
@@ -110,6 +116,7 @@ func (s *S3FS) PutReader(ctx context.Context, r io.Reader) (string, int64, []byt
 	if _, err := s.client.PutObject(ctx, s.bucket, key, f, size, minio.PutObjectOptions{}); err != nil {
 		return "", 0, nil, fmt.Errorf("put s3 blob: %w", err)
 	}
+	s.recentPuts.mark(key)
 	return key, size, append([]byte(nil), sum...), nil
 }
 

@@ -86,6 +86,17 @@ func (r *Router) premiumPaymentForm(ctx context.Context, userID int64, input tg.
 	if err != nil {
 		return nil, err
 	}
+	// The fiat Premium form is the local dev checkout; denied by default so
+	// production never grants Premium without a real XTR payment. Reject before
+	// IssuePaymentForm — a denied checkout must not leave a durable payment
+	// intent behind, even for a valid invoice.
+	debitStars := invoice.EffectiveDebitStars()
+	providerReady := r.providerPaymentsAvailable()
+	if !debitStars && !providerReady {
+		if err := r.devPaymentsErr(); err != nil {
+			return nil, err
+		}
+	}
 	recipientID := invoice.RecipientUserID
 	if invoice.Kind == domain.PremiumPurchaseSelf {
 		recipientID = userID
@@ -124,7 +135,29 @@ func (r *Router) premiumPaymentForm(ctx context.Context, userID int64, input tg.
 	if invoice.Kind == domain.PremiumPurchaseSelf {
 		wireInvoice.SetSubscriptionPeriod(invoice.DurationDays * 24 * 60 * 60)
 	}
-	return &tg.PaymentsPaymentFormStars{
+	if debitStars {
+		return &tg.PaymentsPaymentFormStars{
+			FormID: form.ID, BotID: botID, Title: invoice.Title,
+			Description: invoice.Description, Invoice: wireInvoice,
+			Users: tgUsersForViewer(userID, users),
+		}, nil
+	}
+	if providerReady {
+		product := domain.PaymentProductPremium
+		if invoice.Kind == domain.PremiumPurchaseGift {
+			product = domain.PaymentProductPremiumGift
+		}
+		return r.providerPaymentForm(ctx, providerFormSpec{
+			BuyerUserID: userID, FormID: form.ID, Product: product,
+			Stars:    invoice.AmountStars,
+			Currency: invoice.EffectivePaymentCurrency(), Amount: invoice.EffectivePaymentAmount(),
+			BotID: botID, Title: invoice.Title, Description: invoice.Description,
+			Users: users, Invoice: wireInvoice,
+		})
+	}
+	users = append(users, domain.OfficialSystemUser())
+	wireInvoice.Test = true
+	return &tg.PaymentsPaymentForm{
 		FormID: form.ID, BotID: botID, Title: invoice.Title,
 		Description: invoice.Description, Invoice: wireInvoice,
 		Users: tgUsersForViewer(userID, users),

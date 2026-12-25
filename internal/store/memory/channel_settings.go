@@ -416,8 +416,8 @@ func (s *ChannelStore) SetChannelPhoto(_ context.Context, userID, channelID int6
 	}, nil
 }
 
-func (s *ChannelStore) SetSignatures(_ context.Context, userID, channelID int64, enabled bool) (domain.Channel, error) {
-	if userID == 0 || channelID == 0 {
+func (s *ChannelStore) SetSignatures(_ context.Context, userID, channelID int64, enabled, profiles bool) (domain.Channel, error) {
+	if userID == 0 || channelID == 0 || profiles && !enabled {
 		return domain.Channel{}, domain.ErrChannelInvalid
 	}
 	s.mu.Lock()
@@ -430,8 +430,13 @@ func (s *ChannelStore) SetSignatures(_ context.Context, userID, channelID int64,
 	if !canChangeChannelInfo(member) {
 		return domain.Channel{}, domain.ErrChannelAdminRequired
 	}
+	if profiles && (!channel.Broadcast || channel.Megagroup) {
+		return domain.Channel{}, domain.ErrChannelInvalid
+	}
+	prevProfiles := channel.SignatureProfiles
 	prev := channel.Signatures
 	channel.Signatures = enabled
+	channel.SignatureProfiles = profiles
 	s.channels[channelID] = channel
 	if prev != enabled {
 		s.appendChannelAdminLogLocked(domain.ChannelAdminLogEvent{
@@ -441,6 +446,12 @@ func (s *ChannelStore) SetSignatures(_ context.Context, userID, channelID int64,
 			Type:      domain.ChannelAdminLogToggleSignatures,
 			PrevBool:  prev,
 			NewBool:   enabled,
+		})
+	}
+	if prevProfiles != profiles {
+		s.appendChannelAdminLogLocked(domain.ChannelAdminLogEvent{
+			ChannelID: channelID, UserID: userID, Date: int(time.Now().Unix()),
+			Type: domain.ChannelAdminLogToggleSignatureProfiles, PrevBool: prevProfiles, NewBool: profiles,
 		})
 	}
 	return channel, nil
@@ -473,6 +484,28 @@ func (s *ChannelStore) SetAutotranslation(_ context.Context, userID, channelID i
 			NewBool:   enabled,
 		})
 	}
+	return cloneChannel(channel), nil
+}
+
+func (s *ChannelStore) SetChannelNews(_ context.Context, userID, channelID int64, enabled bool) (domain.Channel, error) {
+	if userID == 0 || channelID == 0 {
+		return domain.Channel{}, domain.ErrChannelInvalid
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	channel, err := s.channelForMemberLocked(userID, channelID)
+	if err != nil {
+		return domain.Channel{}, err
+	}
+	member := s.members[channelID][userID]
+	if !canChangeChannelInfo(member) {
+		return domain.Channel{}, domain.ErrChannelAdminRequired
+	}
+	if !channel.Broadcast {
+		return domain.Channel{}, domain.ErrChannelNotModified
+	}
+	channel.InNews = enabled
+	s.channels[channelID] = channel
 	return cloneChannel(channel), nil
 }
 

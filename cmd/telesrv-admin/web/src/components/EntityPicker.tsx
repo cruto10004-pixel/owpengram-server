@@ -1,7 +1,6 @@
-import { Check, Loader2, Search, X } from "lucide-react";
+import { Check, Loader2, Search, X } from "./icons";
 import { useEffect, useState } from "react";
 import { api, errorMessage } from "../api";
-import { useI18n } from "../i18n";
 import { channelKind, displayName, displayPhone, displayUsername } from "../lib/format";
 import type { AccountRow, BotRow, ChannelRow } from "../types";
 import { Badge } from "./ui";
@@ -9,25 +8,18 @@ import { Badge } from "./ui";
 export function UserPicker({
   label,
   value,
-  onChange,
-  variant = "panel"
+  onChange
 }: {
   label: string;
   value: AccountRow | null;
   onChange: (row: AccountRow | null) => void;
-  variant?: "panel" | "dropdown";
 }) {
-  const { t } = useI18n();
   const [query, setQuery] = useState("");
   const [rows, setRows] = useState<AccountRow[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [open, setOpen] = useState(false);
 
-  async function search(showResults = false) {
-    if (showResults && variant === "dropdown") {
-      setOpen(true);
-    }
+  async function search() {
     setBusy(true);
     setError("");
     const params = new URLSearchParams({ limit: "20" });
@@ -45,23 +37,16 @@ export function UserPicker({
   }
 
   useEffect(() => {
-    void search(false);
+    void search();
   }, []);
 
   return (
-    <div
-      className={`entity-picker ${variant === "dropdown" ? "entity-picker-dropdown" : ""}`}
-      onBlur={(event) => {
-        if (variant === "dropdown" && !event.currentTarget.contains(event.relatedTarget as Node | null)) {
-          setOpen(false);
-        }
-      }}
-    >
+    <div className="entity-picker">
       <div className="picker-head">
         <span>{label}</span>
         {value ? (
-          <button className="link-button" type="button" onClick={() => { onChange(null); setOpen(true); }}>
-            <X size={13} /> {t("common.clear")}
+          <button className="link-button" type="button" onClick={() => onChange(null)}>
+            <X size={13} /> {"Clear"}
           </button>
         ) : null}
       </div>
@@ -75,41 +60,153 @@ export function UserPicker({
           <span>{displayUsername(value.Username) || displayPhone(value.Phone) || "-"}</span>
         </div>
       ) : null}
-      {(!value || variant !== "dropdown") && <div className="picker-search">
+      <div className="picker-search">
         <Search size={15} />
         <input
           value={query}
           onChange={(event) => setQuery(event.target.value)}
-          onFocus={() => { if (variant === "dropdown") setOpen(true); }}
           onKeyDown={(event) => {
             if (event.key === "Enter") {
               event.preventDefault();
-              void search(true);
+              void search();
             }
           }}
-          placeholder={t("picker.userPlaceholder")}
+          placeholder={"Search user_id / phone / username"}
         />
-        <button className="btn compact-btn" type="button" onClick={() => void search(true)} disabled={busy}>
-          {busy ? <Loader2 size={14} className="spin" /> : t("common.search")}
+        <button className="btn compact-btn" type="button" onClick={search} disabled={busy}>
+          {busy ? <Loader2 size={14} className="spin" /> : "Search"}
         </button>
-      </div>}
+      </div>
       {error && <div className="picker-error">{error}</div>}
-      {(variant !== "dropdown" || open) && <div className="picker-results">
+      <div className="picker-results">
         {rows.map((row) => (
           <button
             key={row.ID}
             className={`picker-row ${value?.ID === row.ID ? "selected" : ""}`}
             type="button"
-            onClick={() => { onChange(row); setOpen(false); }}
+            onClick={() => onChange(row)}
           >
             <span className="mono">{row.ID}</span>
             <strong>{displayName(row)}</strong>
             <span>{displayUsername(row.Username) || displayPhone(row.Phone) || "-"}</span>
-            {row.Verified ? <Badge tone="good">{t("picker.verified")}</Badge> : <Badge>{t("picker.regular")}</Badge>}
+            {row.Verified ? <Badge tone="good">{"Verified"}</Badge> : <Badge>{"Regular"}</Badge>}
           </button>
         ))}
-        {rows.length === 0 && !busy ? <div className="picker-empty">{t("common.noResults")}</div> : null}
-      </div>}
+        {rows.length === 0 && !busy ? <div className="picker-empty">{"No results"}</div> : null}
+      </div>
+    </div>
+  );
+}
+
+// MultiUserPicker is UserPicker's search widget with a running selection
+// instead of a single slot -- clicking a result toggles it in or out of the
+// list, shown above the search box as removable chips.
+export function MultiUserPicker({
+  label,
+  selected,
+  onChange
+}: {
+  label: string;
+  selected: AccountRow[];
+  onChange: (rows: AccountRow[]) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [rows, setRows] = useState<AccountRow[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function search() {
+    setBusy(true);
+    setError("");
+    const params = new URLSearchParams({ limit: "20" });
+    if (query.trim()) {
+      params.set("q", query.trim());
+    }
+    try {
+      const result = await api.accounts(params);
+      setRows(result.rows);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    void search();
+  }, []);
+
+  function toggle(row: AccountRow) {
+    if (selected.some((entry) => entry.ID === row.ID)) {
+      onChange(selected.filter((entry) => entry.ID !== row.ID));
+    } else {
+      onChange([...selected, row]);
+    }
+  }
+
+  function remove(id: number) {
+    onChange(selected.filter((entry) => entry.ID !== id));
+  }
+
+  return (
+    <div className="entity-picker">
+      <div className="picker-head">
+        <span>{label}</span>
+        {selected.length > 0 ? (
+          <button className="link-button" type="button" onClick={() => onChange([])}>
+            <X size={13} /> {"Clear all"}
+          </button>
+        ) : null}
+      </div>
+      {selected.length > 0 ? (
+        <div className="picker-chip-list">
+          {selected.map((row) => (
+            <span key={row.ID} className="picker-chip">
+              {displayName(row)} <span className="mono">{row.ID}</span>
+              <button type="button" onClick={() => remove(row.ID)} aria-label={`Remove ${row.ID}`}>
+                <X size={12} />
+              </button>
+            </span>
+          ))}
+        </div>
+      ) : null}
+      <div className="picker-search">
+        <Search size={15} />
+        <input
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              void search();
+            }
+          }}
+          placeholder={"Search user_id / phone / username"}
+        />
+        <button className="btn compact-btn" type="button" onClick={search} disabled={busy}>
+          {busy ? <Loader2 size={14} className="spin" /> : "Search"}
+        </button>
+      </div>
+      {error && <div className="picker-error">{error}</div>}
+      <div className="picker-results">
+        {rows.map((row) => {
+          const isSelected = selected.some((entry) => entry.ID === row.ID);
+          return (
+            <button
+              key={row.ID}
+              className={`picker-row ${isSelected ? "selected" : ""}`}
+              type="button"
+              onClick={() => toggle(row)}
+            >
+              <span className="mono">{row.ID}</span>
+              <strong>{displayName(row)}</strong>
+              <span>{displayUsername(row.Username) || displayPhone(row.Phone) || "-"}</span>
+              {isSelected ? <Check size={15} /> : null}
+            </button>
+          );
+        })}
+        {rows.length === 0 && !busy ? <div className="picker-empty">{"No results"}</div> : null}
+      </div>
     </div>
   );
 }
@@ -126,7 +223,6 @@ export function BotPicker({
   value: BotRow | null;
   onChange: (row: BotRow | null) => void;
 }) {
-  const { t } = useI18n();
   const [query, setQuery] = useState("");
   const [rows, setRows] = useState<BotRow[]>([]);
   const [busy, setBusy] = useState(false);
@@ -159,7 +255,7 @@ export function BotPicker({
         <span>{label}</span>
         {value ? (
           <button className="link-button" type="button" onClick={() => onChange(null)}>
-            <X size={13} /> {t("common.clear")}
+            <X size={13} /> {"Clear"}
           </button>
         ) : null}
       </div>
@@ -184,10 +280,10 @@ export function BotPicker({
               void search();
             }
           }}
-          placeholder={t("picker.botPlaceholder")}
+          placeholder={"Bot username or id"}
         />
         <button className="btn compact-btn" type="button" onClick={search} disabled={busy}>
-          {busy ? <Loader2 size={14} className="spin" /> : t("common.search")}
+          {busy ? <Loader2 size={14} className="spin" /> : "Search"}
         </button>
       </div>
       {error && <div className="picker-error">{error}</div>}
@@ -202,10 +298,10 @@ export function BotPicker({
             <span className="mono">{row.ID}</span>
             <strong>{row.FirstName || "-"}</strong>
             <span>{displayUsername(row.Username) || "-"}</span>
-            {row.System ? <Badge tone="warn">{t("picker.system")}</Badge> : <Badge>{t("picker.regular")}</Badge>}
+            {row.System ? <Badge tone="warn">{"System"}</Badge> : <Badge>{"Regular"}</Badge>}
           </button>
         ))}
-        {rows.length === 0 && !busy ? <div className="picker-empty">{t("common.noResults")}</div> : null}
+        {rows.length === 0 && !busy ? <div className="picker-empty">{"No results"}</div> : null}
       </div>
     </div>
   );
@@ -220,7 +316,6 @@ export function ChannelPicker({
   value: ChannelRow | null;
   onChange: (row: ChannelRow | null) => void;
 }) {
-  const { t } = useI18n();
   const [query, setQuery] = useState("");
   const [rows, setRows] = useState<ChannelRow[]>([]);
   const [busy, setBusy] = useState(false);
@@ -253,7 +348,7 @@ export function ChannelPicker({
         <span>{label}</span>
         {value ? (
           <button className="link-button" type="button" onClick={() => onChange(null)}>
-            <X size={13} /> {t("common.clear")}
+            <X size={13} /> {"Clear"}
           </button>
         ) : null}
       </div>
@@ -264,7 +359,7 @@ export function ChannelPicker({
             <strong>{value.Title || "-"}</strong>
             <span className="mono">{value.ID}</span>
           </div>
-          <span>{displayUsername(value.Username) || channelKind(value, t)}</span>
+          <span>{displayUsername(value.Username) || channelKind(value)}</span>
         </div>
       ) : null}
       <div className="picker-search">
@@ -278,10 +373,10 @@ export function ChannelPicker({
               void search();
             }
           }}
-          placeholder={t("picker.channelPlaceholder")}
+          placeholder={"Search channel_id / username / title"}
         />
         <button className="btn compact-btn" type="button" onClick={search} disabled={busy}>
-          {busy ? <Loader2 size={14} className="spin" /> : t("common.search")}
+          {busy ? <Loader2 size={14} className="spin" /> : "Search"}
         </button>
       </div>
       {error && <div className="picker-error">{error}</div>}
@@ -295,11 +390,11 @@ export function ChannelPicker({
           >
             <span className="mono">{row.ID}</span>
             <strong>{row.Title || "-"}</strong>
-            <span>{displayUsername(row.Username) || channelKind(row, t)}</span>
-            {row.Verified ? <Badge tone="good">{t("picker.verified")}</Badge> : <Badge>{channelKind(row, t)}</Badge>}
+            <span>{displayUsername(row.Username) || channelKind(row)}</span>
+            {row.Verified ? <Badge tone="good">{"Verified"}</Badge> : <Badge>{channelKind(row)}</Badge>}
           </button>
         ))}
-        {rows.length === 0 && !busy ? <div className="picker-empty">{t("common.noResults")}</div> : null}
+        {rows.length === 0 && !busy ? <div className="picker-empty">{"No results"}</div> : null}
       </div>
     </div>
   );

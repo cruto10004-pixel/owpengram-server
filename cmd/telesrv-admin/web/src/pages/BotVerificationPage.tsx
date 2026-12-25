@@ -14,13 +14,13 @@ import {
   Stamp,
   Sticker,
   Trash2
-} from "lucide-react";
+} from "../components/icons";
 import { useEffect, useState, type ReactNode } from "react";
 import { api, APIError, errorMessage } from "../api";
 import { ActionButton } from "../components/ActionButton";
+import { EmojiPicker } from "../components/EmojiPicker";
 import { BotPicker } from "../components/EntityPicker";
 import { Alert, Badge, EmptyRow, Metric, PageFrame, QueryPanel, SectionHead } from "../components/ui";
-import { useI18n } from "../i18n";
 import { displayUsername, formatDate } from "../lib/format";
 import {
   permissionBotVerificationManage,
@@ -45,13 +45,24 @@ type PeerTypeFilter = "all" | BotVerificationPeerType;
 const statuses: CustomVerificationRequestStatus[] = ["pending", "approved", "rejected", "revoked"];
 const peerTypes: BotVerificationPeerType[] = ["user", "channel"];
 
+export const statusLabels: Record<CustomVerificationRequestStatus, string> = {
+  pending: "Pending",
+  approved: "Approved",
+  rejected: "Rejected",
+  revoked: "Mark revoked"
+};
+
+export const peerTypeLabels: Record<BotVerificationPeerType, string> = {
+  user: "Account",
+  channel: "Channel"
+};
+
 // The section owns four different objects — applications, verifiers, the icon
 // catalogue and the granted marks — and mixing them into one table would hide which
 // row an action addresses. They are separate tabs over one shared verifier/icon
 // load: the roster feeds three of the four filters, so it is fetched once here
 // rather than per tab.
 export function BotVerificationPage({ navigate }: { navigate: Navigate }) {
-  const { t } = useI18n();
   const { can } = usePermissions();
   const canManage = can(permissionBotVerificationManage);
   const canSeeOfficial = can(permissionVerificationReview);
@@ -90,36 +101,36 @@ export function BotVerificationPage({ navigate }: { navigate: Navigate }) {
   }, []);
 
   const tabs: Array<{ key: Tab; label: string; icon: ReactNode }> = [
-    { key: "requests", label: t("botverification.tabRequests"), icon: <Stamp size={15} /> },
-    { key: "verifiers", label: t("botverification.tabVerifiers"), icon: <Building2 size={15} /> },
-    { key: "icons", label: t("botverification.tabIcons"), icon: <Sticker size={15} /> },
-    { key: "marks", label: t("botverification.tabMarks"), icon: <BadgeCheck size={15} /> }
+    { key: "requests", label: "Applications", icon: <Stamp size={15} /> },
+    { key: "verifiers", label: "Verifiers", icon: <Building2 size={15} /> },
+    { key: "icons", label: "Icon catalogue", icon: <Sticker size={15} /> },
+    { key: "marks", label: "Granted marks", icon: <BadgeCheck size={15} /> }
   ];
 
   return (
     <PageFrame
-      title={t("botverification.pageTitle")}
-      eyebrow={t("botverification.eyebrow")}
+      title={"Third-party verification"}
+      eyebrow={"Third-party verification / Verifiers, icons, marks"}
       actions={
         canSeeOfficial ? (
           <button className="btn icon-text" type="button" onClick={() => navigate("/verification")}>
-            <ExternalLink size={15} /> {t("botverification.openOfficial")}
+            <ExternalLink size={15} /> {"Official verification"}
           </button>
         ) : undefined
       }
     >
       {error && <Alert>{error}</Alert>}
-      {rosterDenied && <Alert>{t("botverification.rosterDenied")}</Alert>}
+      {rosterDenied && <Alert>{"The server refused the verifier roster and the icon catalogue for this session (403), so both lists are empty here — applications can still be reviewed."}</Alert>}
       {/* The one thing an operator has to understand before touching anything here:
           this is a verifier company's own icon, not the platform checkmark. */}
       <section className="section-block">
-        <SectionHead title={t("botverification.explainTitle")} text={t("botverification.explainText")} />
-        <p className="bot-create-note">{t("botverification.explainIcon")}</p>
-        <p className="bot-create-note">{t("botverification.explainOfficial")}</p>
-        {!canManage && <p className="bot-create-note">{t("botverification.manageMissing")}</p>}
+        <SectionHead title={"A verifier company's icon — not the official checkmark"} text={"A third-party mark is a verifier bot's own icon, drawn right BEFORE the name of an account, a bot or a channel, plus one line of description in the profile. It says “this verifier vouches for this peer”, and nothing more."} />
+        <p className="bot-create-note">{"The icon is a custom emoji document. The client fetches it through messages.getCustomEmojiDocuments, so a document id that resolves to nothing renders as no badge at all — which is why marks are granted from the catalogue below rather than from a typed number."}</p>
+        <p className="bot-create-note">{"The official checkmark is a different mechanism, granted by the platform in the Verification section. The two are stored, shown and taken away separately, and neither one implies the other."}</p>
+        {!canManage && <p className="bot-create-note">{"This session can read the section and decide applications, but not change verifiers or the icon catalogue — that needs the botverification.manage permission."}</p>}
       </section>
 
-      <div className="toolbar" role="group" aria-label={t("botverification.pageTitle")}>
+      <div className="toolbar" role="group" aria-label={"Third-party verification"}>
         {tabs.map((item) => (
           <button
             key={item.key}
@@ -156,7 +167,6 @@ export function BotVerificationPage({ navigate }: { navigate: Navigate }) {
 // ---------------------------------------------------------------------------
 
 function RequestsBlock({ navigate, verifiers }: { navigate: Navigate; verifiers: BotVerifierRow[] }) {
-  const { t } = useI18n();
   const [status, setStatus] = useState<StatusFilter>("pending");
   const [verifierBotID, setVerifierBotID] = useState("");
   const [peerType, setPeerType] = useState<PeerTypeFilter>("all");
@@ -219,11 +229,11 @@ function RequestsBlock({ navigate, verifiers }: { navigate: Navigate; verifiers:
     <>
       <section className="section-block">
         <SectionHead
-          title={t("botverification.queueTitle")}
-          text={t("botverification.queueHint")}
+          title={"Application queue"}
+          text={"Applications filed with a verifier bot by the owner of the peer. The counters cover the whole queue, not the page below."}
           action={
             <button className="btn icon-text" type="button" onClick={refresh} disabled={busy}>
-              <RefreshCw size={15} className={busy ? "spin" : ""} /> {t("common.refresh")}
+              <RefreshCw size={15} className={busy ? "spin" : ""} /> {"Refresh"}
             </button>
           }
         />
@@ -232,7 +242,7 @@ function RequestsBlock({ navigate, verifiers }: { navigate: Navigate; verifiers:
           {statuses.map((item) => (
             <Metric
               key={item}
-              label={t(`botverification.status.${item}`)}
+              label={statusLabels[item]}
               value={counts[item] ?? "0"}
               mono
               tone={countTone(item, counts[item] ?? "0")}
@@ -245,36 +255,36 @@ function RequestsBlock({ navigate, verifiers }: { navigate: Navigate; verifiers:
         <form className="toolbar" onSubmit={(event) => { event.preventDefault(); void load(false); }}>
           <label className="searchbox">
             <Search size={15} />
-            <input value={q} onChange={(event) => setQ(event.target.value)} placeholder={t("botverification.searchPlaceholder")} />
+            <input value={q} onChange={(event) => setQ(event.target.value)} placeholder={"Application id, peer id, username or title"} />
           </label>
           <label className="field-inline">
-            <span>{t("common.status")}</span>
+            <span>{"Status"}</span>
             <select value={status} onChange={(event) => setStatus(event.target.value as StatusFilter)}>
-              <option value="all">{t("botverification.statusAll")}</option>
+              <option value="all">{"All statuses"}</option>
               {statuses.map((item) => (
-                <option key={item} value={item}>{t(`botverification.status.${item}`)}</option>
+                <option key={item} value={item}>{statusLabels[item]}</option>
               ))}
             </select>
           </label>
           <label className="field-inline">
-            <span>{t("botverification.verifier")}</span>
+            <span>{"Verifier"}</span>
             <VerifierOptions value={verifierBotID} verifiers={verifiers} onChange={setVerifierBotID} />
           </label>
           <label className="field-inline">
-            <span>{t("botverification.peerType")}</span>
+            <span>{"Peer type"}</span>
             <select value={peerType} onChange={(event) => setPeerType(event.target.value as PeerTypeFilter)}>
-              <option value="all">{t("botverification.peerTypeAll")}</option>
+              <option value="all">{"All types"}</option>
               {peerTypes.map((item) => (
-                <option key={item} value={item}>{t(`botverification.peer.${item}`)}</option>
+                <option key={item} value={item}>{peerTypeLabels[item]}</option>
               ))}
             </select>
           </label>
           <label className="field-inline">
-            <span>{t("common.limit")}</span>
+            <span>{"Limit"}</span>
             <input className="small-input" value={limit} onChange={(event) => setLimit(event.target.value)} type="number" min="1" max="200" />
           </label>
           <button className="btn primary icon-text" type="submit" disabled={busy}>
-            {busy ? <Loader2 size={15} className="spin" /> : <Search size={15} />} {t("common.search")}
+            {busy ? <Loader2 size={15} className="spin" /> : <Search size={15} />} {"Search"}
           </button>
         </form>
       </QueryPanel>
@@ -283,13 +293,13 @@ function RequestsBlock({ navigate, verifiers }: { navigate: Navigate; verifiers:
         <table className="data-table">
           <thead>
             <tr>
-              <th>{t("common.id")}</th>
-              <th>{t("botverification.verifier")}</th>
-              <th>{t("botverification.target")}</th>
-              <th>{t("botverification.applicant")}</th>
-              <th>{t("botverification.reason")}</th>
-              <th>{t("common.status")}</th>
-              <th>{t("botverification.createdAt")}</th>
+              <th>{"ID"}</th>
+              <th>{"Verifier"}</th>
+              <th>{"Peer"}</th>
+              <th>{"Applicant"}</th>
+              <th>{"Stated reason"}</th>
+              <th>{"Status"}</th>
+              <th>{"Filed"}</th>
               <th></th>
             </tr>
           </thead>
@@ -308,7 +318,7 @@ function RequestsBlock({ navigate, verifiers }: { navigate: Navigate; verifiers:
                 <td>
                   <strong>{peerLabel(row)}</strong>
                   <div className="entity-subtitle mono">
-                    {t(`botverification.peer.${row.PeerType}`)} · {row.PeerID}
+                    {peerTypeLabels[row.PeerType]} · {row.PeerID}
                   </div>
                 </td>
                 <td>
@@ -320,7 +330,7 @@ function RequestsBlock({ navigate, verifiers }: { navigate: Navigate; verifiers:
                 <td>{formatDate(row.CreatedAt) || "-"}</td>
                 <td>
                   <button className="row-link" type="button" onClick={() => navigate(`/bot-verification/${row.ID}`)}>
-                    <Stamp size={14} /> {t("common.detail")} <ChevronRight size={14} />
+                    <Stamp size={14} /> {"Details"} <ChevronRight size={14} />
                   </button>
                 </td>
               </tr>
@@ -332,7 +342,7 @@ function RequestsBlock({ navigate, verifiers }: { navigate: Navigate; verifiers:
       {hasMore && (
         <div className="toolbar">
           <button className="btn icon-text" type="button" onClick={() => load(true)} disabled={busy}>
-            {busy ? <Loader2 size={15} className="spin" /> : <ChevronDown size={15} />} {t("common.loadMore")}
+            {busy ? <Loader2 size={15} className="spin" /> : <ChevronDown size={15} />} {"Load more"}
           </button>
         </div>
       )}
@@ -357,7 +367,6 @@ function VerifiersBlock({
   onChanged: () => void;
   navigate: Navigate;
 }) {
-  const { t } = useI18n();
   const [bot, setBot] = useState<BotRow | null>(null);
   // editing carries the bot id of the row being updated: the grant endpoint is an
   // upsert, and version is the optimistic lock of the row it overwrites. A fresh
@@ -379,7 +388,7 @@ function VerifiersBlock({
     const retired = icons.find((icon) => icon.DocumentID === iconDocumentID);
     iconOptions.unshift({
       value: iconDocumentID,
-      label: `${retired?.Name ?? iconDocumentID} · ${iconDocumentID} (${t("botverification.iconInactive")})`
+      label: `${retired?.Name ?? iconDocumentID} · ${iconDocumentID} (${"Retired"})`
     });
   }
 
@@ -420,63 +429,60 @@ function VerifiersBlock({
       {canManage && (
         <section className="section-block">
           <SectionHead
-            title={editing ? t("botverification.updateTitle") : t("botverification.grantTitle")}
-            text={t("botverification.grantHint")}
+            title={editing ? "Update verifier" : "Grant verifier status"}
+            text={"The bot gets an icon from the catalogue and a company name to vouch under. The same call updates an existing verifier, which is why it carries a version."}
             action={
               editing ? (
                 <button className="btn icon-text" type="button" onClick={resetForm}>
-                  {t("botverification.cancelEdit")}
+                  {"Cancel update"}
                 </button>
               ) : undefined
             }
           />
           {editing ? (
             <p className="bot-create-note">
-              {t("botverification.editing", {
-                bot: displayUsername(editing.BotUsername) || editing.BotID,
-                version: editing.Version
-              })}
+              {`Updating ${displayUsername(editing.BotUsername) || editing.BotID} — version ${editing.Version} is sent as the optimistic lock, so a row somebody else changed meanwhile is refused instead of overwritten.`}
             </p>
           ) : (
-            <BotPicker label={t("botverification.grantBot")} value={bot} onChange={setBot} />
+            <BotPicker label={"Bot"} value={bot} onChange={setBot} />
           )}
           <div className="bot-create-fields">
             <label className="duration-field">
-              <span>{t("botverification.grantIcon")}</span>
+              <span>{"Icon from the catalogue"}</span>
               <select value={iconDocumentID} onChange={(event) => setIconDocumentID(event.target.value)}>
-                <option value="">{t("botverification.grantIconPick")}</option>
+                <option value="">{"Pick an icon"}</option>
                 {iconOptions.map((option) => (
                   <option key={option.value} value={option.value}>{option.label}</option>
                 ))}
               </select>
             </label>
             <label className="duration-field">
-              <span>{t("botverification.company")}</span>
+              <span>{"Company"}</span>
               <input
                 value={company}
                 onChange={(event) => setCompany(event.target.value)}
-                placeholder={t("botverification.companyPlaceholder")}
+                placeholder={"Acme Verification Ltd"}
               />
             </label>
             <label className="duration-field">
-              <span>{t("botverification.defaultDescription")}</span>
+              <span>{"Default description"}</span>
               <input
                 value={defaultDescription}
                 onChange={(event) => setDefaultDescription(event.target.value)}
-                placeholder={t("botverification.defaultDescriptionPlaceholder")}
+                placeholder={"Verified by Acme"}
               />
             </label>
           </div>
           <label className="checkline">
             <input type="checkbox" checked={canModify} onChange={(event) => setCanModify(event.target.checked)} />
-            {t("botverification.canModify")}
+            {"The verifier may replace the description per peer"}
           </label>
-          <p className="bot-create-note">{t("botverification.canModifyHint")}</p>
-          {activeIcons.length === 0 && <Alert>{t("botverification.noActiveIcons")}</Alert>}
+          <p className="bot-create-note">{"This is botVerifierSettings.can_modify_custom_description: with it off, every mark this verifier grants carries the default description above, whatever the applicant asked for."}</p>
+          {activeIcons.length === 0 && <Alert>{"The catalogue has no active icon, so there is nothing to grant. Add one in the icon catalogue first."}</Alert>}
           <div className="bot-create-actions">
-            <span className="bot-create-note">{t("botverification.grantNote")}</span>
+            <span className="bot-create-note">{"The bot can mark peers as soon as the row exists and is enabled."}</span>
             <ActionButton
-              label={editing ? t("botverification.update") : t("botverification.grant")}
+              label={editing ? "Update verifier" : "Grant verifier status"}
               icon={<Plus size={15} />}
               tone="neutral"
               path="/api/actions/grant-bot-verifier"
@@ -492,11 +498,11 @@ function VerifiersBlock({
 
       <section className="section-block">
         <SectionHead
-          title={t("botverification.verifiersTitle")}
-          text={t("botverification.verifiersHint")}
+          title={"Verifier bots"}
+          text={"Bots allowed to hand out their own mark. Verifier status is granted per deployment, so every row here is a badge printer an operator switched on by hand."}
           action={
             <button className="btn icon-text" type="button" onClick={onChanged}>
-              <RefreshCw size={15} /> {t("common.refresh")}
+              <RefreshCw size={15} /> {"Refresh"}
             </button>
           }
         />
@@ -504,14 +510,14 @@ function VerifiersBlock({
           <table className="data-table">
             <thead>
               <tr>
-                <th>{t("botverification.bot")}</th>
-                <th>{t("botverification.company")}</th>
-                <th>{t("botverification.icon")}</th>
-                <th>{t("botverification.canModifyShort")}</th>
-                <th>{t("common.status")}</th>
-                <th>{t("botverification.markCount")}</th>
-                <th>{t("botverification.grantedBy")}</th>
-                <th>{t("common.updatedAt")}</th>
+                <th>{"Bot"}</th>
+                <th>{"Company"}</th>
+                <th>{"Icon"}</th>
+                <th>{"Own description"}</th>
+                <th>{"Status"}</th>
+                <th>{"Marks"}</th>
+                <th>{"Granted by"}</th>
+                <th>{"Updated"}</th>
                 {canManage && <th></th>}
               </tr>
             </thead>
@@ -526,17 +532,17 @@ function VerifiersBlock({
                   </td>
                   <td>
                     <strong>{row.CompanyName || "-"}</strong>
-                    <div className="entity-subtitle truncate">{row.DefaultDescription || t("botverification.notProvided")}</div>
+                    <div className="entity-subtitle truncate">{row.DefaultDescription || "Not set"}</div>
                   </td>
                   <td>
                     {row.IconName || "-"}
                     <div className="entity-subtitle mono">{row.IconDocumentID}</div>
                   </td>
-                  <td>{row.CanModifyCustomDescription ? t("common.yes") : t("common.no")}</td>
+                  <td>{row.CanModifyCustomDescription ? "Yes" : "No"}</td>
                   <td>
                     {row.Enabled
-                      ? <Badge tone="good">{t("botverification.enabled")}</Badge>
-                      : <Badge tone="warn">{t("botverification.disabled")}</Badge>}
+                      ? <Badge tone="good">{"Enabled"}</Badge>
+                      : <Badge tone="warn">{"disabled"}</Badge>}
                   </td>
                   <td className="mono">{String(row.MarkCount ?? "0")}</td>
                   <td>
@@ -548,10 +554,10 @@ function VerifiersBlock({
                     <td>
                       <div className="row-actions">
                         <button className="btn compact-btn" type="button" onClick={() => startEdit(row)}>
-                          {t("botverification.edit")}
+                          {"Edit"}
                         </button>
                         <ActionButton
-                          label={row.Enabled ? t("botverification.disable") : t("botverification.enable")}
+                          label={row.Enabled ? "Disable" : "Enable"}
                           icon={row.Enabled ? <PowerOff size={14} /> : <Power size={14} />}
                           tone={row.Enabled ? "warn" : "neutral"}
                           compact
@@ -560,7 +566,7 @@ function VerifiersBlock({
                           onDone={onChanged}
                         />
                         <ActionButton
-                          label={t("botverification.revokeVerifier")}
+                          label={"Revoke status"}
                           icon={<Trash2 size={14} />}
                           tone="danger"
                           compact
@@ -577,8 +583,8 @@ function VerifiersBlock({
             </tbody>
           </table>
         </div>
-        <p className="bot-create-note">{t("botverification.disableHint")}</p>
-        <p className="bot-create-note">{t("botverification.revokeVerifierHint")}</p>
+        <p className="bot-create-note">{"Disabling is the per-verifier kill switch: the marks already granted keep rendering, but the bot can no longer mark anything new and its settings stop being projected into botInfo."}</p>
+        <p className="bot-create-note">{"Revoking verifier status removes the row and every mark this verifier granted — the icon disappears from all of its peers at once."}</p>
       </section>
     </>
   );
@@ -599,7 +605,6 @@ function IconsBlock({
   canManage: boolean;
   onChanged: () => void;
 }) {
-  const { t } = useI18n();
   const [documentID, setDocumentID] = useState("");
   const [name, setName] = useState("");
   const [ownerBotID, setOwnerBotID] = useState("");
@@ -619,29 +624,21 @@ function IconsBlock({
     <>
       {canManage && (
         <section className="section-block">
-          <SectionHead title={t("botverification.addIconTitle")} text={t("botverification.addIconHint")} />
+          <SectionHead title={"Add or rename an icon"} text={"Search and pick any custom-emoji document already on this deployment (including bundled/system ones). Adding an id that already exists renames it instead of duplicating it."} />
+          <EmojiPicker label={"Document"} value={documentID} onChange={setDocumentID} />
           <div className="bot-create-fields">
             <label className="duration-field">
-              <span>{t("botverification.iconDocument")}</span>
-              <input
-                value={documentID}
-                onChange={(event) => setDocumentID(event.target.value)}
-                inputMode="numeric"
-                placeholder="5361371319611781774"
-              />
-            </label>
-            <label className="duration-field">
-              <span>{t("botverification.iconName")}</span>
+              <span>{"Name"}</span>
               <input
                 value={name}
                 onChange={(event) => setName(event.target.value)}
-                placeholder={t("botverification.iconNamePlaceholder")}
+                placeholder={"Acme blue tick"}
               />
             </label>
             <label className="duration-field">
-              <span>{t("botverification.iconOwner")}</span>
+              <span>{"Owner"}</span>
               <select value={ownerBotID} onChange={(event) => setOwnerBotID(event.target.value)}>
-                <option value="">{t("botverification.iconOwnerShared")}</option>
+                <option value="">{"Shared"}</option>
                 {verifiers.map((row) => (
                   <option key={row.BotID} value={row.BotID}>
                     {`${row.CompanyName || row.BotID} · ${displayUsername(row.BotUsername) || row.BotID}`}
@@ -650,12 +647,12 @@ function IconsBlock({
               </select>
             </label>
           </div>
-          <p className="bot-create-note">{t("botverification.iconDocumentHint")}</p>
-          <p className="bot-create-note">{t("botverification.iconOwnerHint")}</p>
+          <p className="bot-create-note">{"A document id that resolves to nothing produces an invisible badge: the peer is marked in the database and the client draws nothing."}</p>
+          <p className="bot-create-note">{"A shared icon may be granted to any verifier; picking an owner reserves it for that one bot."}</p>
           <div className="bot-create-actions">
-            <span className="bot-create-note">{t("botverification.addIconNote")}</span>
+            <span className="bot-create-note">{"Adding an icon grants nothing by itself — it only makes the document available to grant."}</span>
             <ActionButton
-              label={t("botverification.addIcon")}
+              label={"Save icon"}
               icon={<Plus size={15} />}
               tone="neutral"
               path="/api/actions/upsert-verification-icon"
@@ -673,11 +670,11 @@ function IconsBlock({
 
       <section className="section-block">
         <SectionHead
-          title={t("botverification.iconsTitle")}
-          text={t("botverification.iconsHint")}
+          title={"Icon catalogue"}
+          text={"The custom emoji documents a verifier may mark with. Nothing else can be used as an icon, so the catalogue is where a wrong badge is prevented rather than fixed."}
           action={
             <button className="btn icon-text" type="button" onClick={onChanged}>
-              <RefreshCw size={15} /> {t("common.refresh")}
+              <RefreshCw size={15} /> {"Refresh"}
             </button>
           }
         />
@@ -685,12 +682,12 @@ function IconsBlock({
           <table className="data-table">
             <thead>
               <tr>
-                <th>{t("botverification.iconDocument")}</th>
-                <th>{t("botverification.iconName")}</th>
-                <th>{t("botverification.iconOwner")}</th>
-                <th>{t("common.status")}</th>
-                <th>{t("botverification.usedBy")}</th>
-                <th>{t("botverification.createdAt")}</th>
+                <th>{"Document ID"}</th>
+                <th>{"Name"}</th>
+                <th>{"Owner"}</th>
+                <th>{"Status"}</th>
+                <th>{"Verifiers using it"}</th>
+                <th>{"Filed"}</th>
                 {canManage && <th></th>}
               </tr>
             </thead>
@@ -705,12 +702,12 @@ function IconsBlock({
                           {displayUsername(row.OwnerBotUsername) || row.OwnerBotID}
                           <div className="entity-subtitle mono">{row.OwnerBotID}</div>
                         </>
-                      : <Badge>{t("botverification.iconOwnerShared")}</Badge>}
+                      : <Badge>{"Shared"}</Badge>}
                   </td>
                   <td>
                     {row.Active
-                      ? <Badge tone="good">{t("botverification.iconActive")}</Badge>
-                      : <Badge tone="warn">{t("botverification.iconInactive")}</Badge>}
+                      ? <Badge tone="good">{"Active"}</Badge>
+                      : <Badge tone="warn">{"Retired"}</Badge>}
                   </td>
                   <td className="mono">{String(row.UsedByVerifiers ?? "0")}</td>
                   <td>{formatDate(row.CreatedAt) || "-"}</td>
@@ -718,7 +715,7 @@ function IconsBlock({
                     <td>
                       <div className="row-actions">
                         <ActionButton
-                          label={row.Active ? t("botverification.deactivateIcon") : t("botverification.activateIcon")}
+                          label={row.Active ? "Retire" : "Activate"}
                           icon={row.Active ? <PowerOff size={14} /> : <Power size={14} />}
                           tone={row.Active ? "warn" : "neutral"}
                           compact
@@ -735,7 +732,7 @@ function IconsBlock({
             </tbody>
           </table>
         </div>
-        <p className="bot-create-note">{t("botverification.deactivateIconHint")}</p>
+        <p className="bot-create-note">{"Retiring an icon stops it from being granted to anybody new. Marks already carrying it keep it: the icon is copied onto the mark when it is granted."}</p>
       </section>
     </>
   );
@@ -754,7 +751,6 @@ function MarksBlock({
   canManage: boolean;
   navigate: Navigate;
 }) {
-  const { t } = useI18n();
   const [verifierBotID, setVerifierBotID] = useState("");
   const [peerType, setPeerType] = useState<PeerTypeFilter>("all");
   const [q, setQ] = useState("");
@@ -794,11 +790,11 @@ function MarksBlock({
     <>
       <section className="section-block">
         <SectionHead
-          title={t("botverification.marksTitle")}
-          text={t("botverification.marksHint")}
+          title={"Granted marks"}
+          text={"Every peer currently carrying a third-party mark, whoever granted it — an operator decision, the verifier bot itself, or the peer's owner through bots.setCustomVerification."}
           action={
             <button className="btn icon-text" type="button" onClick={() => load(false)} disabled={busy}>
-              <RefreshCw size={15} className={busy ? "spin" : ""} /> {t("common.refresh")}
+              <RefreshCw size={15} className={busy ? "spin" : ""} /> {"Refresh"}
             </button>
           }
         />
@@ -809,27 +805,27 @@ function MarksBlock({
         <form className="toolbar" onSubmit={(event) => { event.preventDefault(); void load(false); }}>
           <label className="searchbox">
             <Search size={15} />
-            <input value={q} onChange={(event) => setQ(event.target.value)} placeholder={t("botverification.markSearchPlaceholder")} />
+            <input value={q} onChange={(event) => setQ(event.target.value)} placeholder={"Peer id, username or title"} />
           </label>
           <label className="field-inline">
-            <span>{t("botverification.verifier")}</span>
+            <span>{"Verifier"}</span>
             <VerifierOptions value={verifierBotID} verifiers={verifiers} onChange={setVerifierBotID} />
           </label>
           <label className="field-inline">
-            <span>{t("botverification.peerType")}</span>
+            <span>{"Peer type"}</span>
             <select value={peerType} onChange={(event) => setPeerType(event.target.value as PeerTypeFilter)}>
-              <option value="all">{t("botverification.peerTypeAll")}</option>
+              <option value="all">{"All types"}</option>
               {peerTypes.map((item) => (
-                <option key={item} value={item}>{t(`botverification.peer.${item}`)}</option>
+                <option key={item} value={item}>{peerTypeLabels[item]}</option>
               ))}
             </select>
           </label>
           <label className="field-inline">
-            <span>{t("common.limit")}</span>
+            <span>{"Limit"}</span>
             <input className="small-input" value={limit} onChange={(event) => setLimit(event.target.value)} type="number" min="1" max="200" />
           </label>
           <button className="btn primary icon-text" type="submit" disabled={busy}>
-            {busy ? <Loader2 size={15} className="spin" /> : <Search size={15} />} {t("common.search")}
+            {busy ? <Loader2 size={15} className="spin" /> : <Search size={15} />} {"Search"}
           </button>
         </form>
       </QueryPanel>
@@ -838,12 +834,12 @@ function MarksBlock({
         <table className="data-table">
           <thead>
             <tr>
-              <th>{t("common.id")}</th>
-              <th>{t("botverification.verifier")}</th>
-              <th>{t("botverification.target")}</th>
-              <th>{t("botverification.description")}</th>
-              <th>{t("botverification.icon")}</th>
-              <th>{t("botverification.createdAt")}</th>
+              <th>{"ID"}</th>
+              <th>{"Verifier"}</th>
+              <th>{"Peer"}</th>
+              <th>{"Description"}</th>
+              <th>{"Icon"}</th>
+              <th>{"Filed"}</th>
               {canManage && <th></th>}
             </tr>
           </thead>
@@ -862,17 +858,17 @@ function MarksBlock({
                     <strong>{peerLabel(row)}</strong>
                   </button>
                   <div className="entity-subtitle mono">
-                    {t(`botverification.peer.${row.PeerType}`)} · {row.PeerID}
+                    {peerTypeLabels[row.PeerType]} · {row.PeerID}
                   </div>
                 </td>
-                <td className="truncate">{row.Description || t("botverification.notProvided")}</td>
+                <td className="truncate">{row.Description || "Not set"}</td>
                 <td className="mono">{row.IconDocumentID}</td>
                 <td>{formatDate(row.CreatedAt) || "-"}</td>
                 {canManage && (
                   <td>
                     <div className="row-actions">
                       <ActionButton
-                        label={t("botverification.revokeMark")}
+                        label={"Remove mark"}
                         icon={<Ban size={14} />}
                         tone="danger"
                         compact
@@ -893,11 +889,11 @@ function MarksBlock({
           </tbody>
         </table>
       </div>
-      <p className="bot-create-note">{t("botverification.revokeMarkHint")}</p>
+      <p className="bot-create-note">{"Removing a mark clears the icon and the description from the peer. The application it came from keeps its history."}</p>
       {hasMore && (
         <div className="toolbar">
           <button className="btn icon-text" type="button" onClick={() => load(true)} disabled={busy}>
-            {busy ? <Loader2 size={15} className="spin" /> : <ChevronDown size={15} />} {t("common.loadMore")}
+            {busy ? <Loader2 size={15} className="spin" /> : <ChevronDown size={15} />} {"Load more"}
           </button>
         </div>
       )}
@@ -921,14 +917,13 @@ function VerifierOptions({
   verifiers: BotVerifierRow[];
   onChange: (value: string) => void;
 }) {
-  const { t } = useI18n();
   return (
     <select value={value} onChange={(event) => onChange(event.target.value)}>
-      <option value="">{t("botverification.verifierAll")}</option>
+      <option value="">{"All verifiers"}</option>
       {verifiers.map((row) => (
         <option key={row.BotID} value={row.BotID}>
           {`${row.CompanyName || row.BotID} · ${displayUsername(row.BotUsername) || row.BotID}`
-            + (row.Enabled ? "" : ` (${t("botverification.disabled")})`)}
+            + (row.Enabled ? "" : ` (${"disabled"})`)}
         </option>
       ))}
     </select>
@@ -936,8 +931,7 @@ function VerifierOptions({
 }
 
 export function RequestStatusBadge({ status }: { status: CustomVerificationRequestStatus }) {
-  const { t } = useI18n();
-  return <Badge tone={statusTone(status)}>{t(`botverification.status.${status}`)}</Badge>;
+  return <Badge tone={statusTone(status)}>{statusLabels[status]}</Badge>;
 }
 
 export function statusTone(status: CustomVerificationRequestStatus): "neutral" | "good" | "warn" | "danger" {

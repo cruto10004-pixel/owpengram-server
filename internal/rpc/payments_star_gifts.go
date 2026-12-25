@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"net/url"
 	"strconv"
 	"strings"
@@ -19,11 +20,18 @@ import (
 	"telesrv/internal/domain"
 )
 
-// Star gift（payments.* 礼物 RPC）：目录 / 购买表单 / 发送 / 收礼列表 / 展示切换 / 转换回 Stars。
-// 扣费经原子礼物聚合账本；用户礼物走私聊服务消息，频道礼物落 saved gift/admin log，
-// 并由持久 notification job 向启用通知的礼物管理员投递私聊 service message。
+// Star gifts (payments.* gift RPCs): catalog / purchase form / send / received list / display
+// toggle / conversion back to Stars. Charges go through the atomic gift aggregate ledger; user
+// gifts arrive as private-chat service messages, channel gifts land in saved gifts/admin log, and
+// a persistent notification job delivers a private-chat service message to gift admins with
+// notifications enabled.
 
 func starGiftInvalidErr() error { return tgerr.New(400, "STARGIFT_INVALID") }
+
+// starGiftSlugInvalidErr aligns with the official payments.getUniqueStarGiftValueInfo's
+// STARGIFT_SLUG_INVALID: only "the slug itself is invalid" uses it; other semantics still go
+// through STARGIFT_INVALID.
+func starGiftSlugInvalidErr() error { return tgerr.New(400, "STARGIFT_SLUG_INVALID") }
 
 func devStarsTopupOptions() []tg.StarsTopupOption {
 	return []tg.StarsTopupOption{
@@ -92,11 +100,185 @@ func validDevStarsPaymentCredentials(credentials tg.InputPaymentCredentialsClass
 	return payload["type"] == "telesrv_dev" && payload["form_id"] == strconv.FormatInt(formID, 10)
 }
 
+// devPaymentsErr reports a denied dev/fiat purchase. The local checkout is
+// denied by default (AllowDevPayments); the purchase simply does not exist
+// here, matching the NOT_IMPLEMENTED policy used for unconfigured purchases.
+func (r *Router) devPaymentsErr() error {
+	if r.cfg.AllowDevPayments {
+		return nil
+	}
+	return notImplementedErr()
+}
+
+// providerPaymentsAvailable reports whether a real external checkout is wired.
+func (r *Router) providerPaymentsAvailable() bool {
+	return r.deps.PaymentProviders != nil && r.deps.PaymentProviders.Available()
+}
+
+// starsTopupOptions returns the Stars catalog in the active provider's
+// currency, falling back to the dev catalog when no provider is configured.
+func (r *Router) starsTopupOptions() []tg.StarsTopupOption {
+	if r.providerPaymentsAvailable() {
+		// Provider configured: never fall back to the dev USD catalog, or the
+		// client would show prices the active gateway cannot charge.
+		tiers := r.deps.PaymentProviders.TopupOptions()
+		out := make([]tg.StarsTopupOption, 0, len(tiers))
+		for _, t := range tiers {
+			out = append(out, tg.StarsTopupOption{Stars: t.Stars, Currency: t.Currency, Amount: t.Amount})
+		}
+		return out
+	}
+	return devStarsTopupOptions()
+}
+
+// starsGiftOptions mirrors starsTopupOptions for the friend-gift catalog.
+func (r *Router) starsGiftOptions() []tg.StarsGiftOption {
+	tiers := r.starsTopupOptions()
+	out := make([]tg.StarsGiftOption, 0, len(tiers))
+	for _, t := range tiers {
+		out = append(out, tg.StarsGiftOption{Stars: t.Stars, Currency: t.Currency, Amount: t.Amount})
+	}
+	return out
+}
+
+// starsGiveawayOptions keeps the dev giveaway shape but re-prices each tier in
+// the active provider's currency.
+func (r *Router) starsGiveawayOptions() []tg.StarsGiveawayOption {
+	if !r.providerPaymentsAvailable() {
+		return devStarsGiveawayOptions()
+	}
+	// Rebuild from the active catalog so a tier that could not be converted is
+	// dropped rather than advertised at a stale dev price.
+	tiers := r.deps.PaymentProviders.TopupOptions()
+	template := devStarsGiveawayOptions()
+	options := make([]tg.StarsGiveawayOption, 0, len(tiers))
+	for _, tier := range tiers {
+		for _, candidate := range template {
+			if candidate.Stars == tier.Stars {
+				candidate.Currency = tier.Currency
+				candidate.Amount = tier.Amount
+				options = append(options, candidate)
+				break
+			}
+		}
+	}
+	return options
+}
+
+// providerWireID maps a provider id to a stable, distinct positive ProviderID
+// the client shows on the payment form. A hash keeps every gateway unique
+// instead of collapsing them all onto the official system account.
+func providerWireID(provider string) int64 {
+	if provider == "" {
+		return domain.OfficialSystemUserID
+	}
+	hash := fnv.New64a()
+	_, _ = hash.Write([]byte("telesrv:payment-provider:" + provider))
+	id := int64(hash.Sum64() & 0x7fffffffffffffff)
+	if id == 0 {
+		id = 1
+	}
+	return id
+}
+
+// providerCredentialToken extracts the checkout token from a provider
+// credentials payload emitted by the hosted checkout page. It rejects any
+// payload whose form binding does not match the request.
+func providerCredentialToken(credentials tg.InputPaymentCredentialsClass, formID int64) (string, bool) {
+	value, ok := credentials.(*tg.InputPaymentCredentials)
+	if !ok || value == nil || value.Save || formID == 0 {
+		return "", false
+	}
+	var payload map[string]string
+	if err := json.Unmarshal([]byte(value.Data.Data), &payload); err != nil {
+		return "", false
+	}
+	if payload["type"] != "telesrv_provider" {
+		return "", false
+	}
+	token := payload["intent"]
+	if token == "" || payload["form_id"] != strconv.FormatInt(formID, 10) {
+		return "", false
+	}
+	return token, true
+}
+
+// authorizePaymentForm accepts either a provider checkout token whose intent is
+// server-side paid, or the dev form marker when dev payments are enabled. The
+// client's credentials are never trusted for payment status.
+func (r *Router) authorizePaymentForm(ctx context.Context, userID int64, req *tg.PaymentsSendPaymentFormRequest) error {
+	if token, ok := providerCredentialToken(req.Credentials, req.FormID); ok {
+		if r.deps.PaymentProviders == nil {
+			return tgerr.New(400, "PAYMENT_CREDENTIALS_INVALID")
+		}
+		intent, found, err := r.deps.PaymentProviders.PaymentIntentByToken(ctx, token)
+		if err != nil {
+			return internalErr()
+		}
+		if !found || intent.BuyerUserID != userID || intent.FormID != req.FormID || !intent.Paid() {
+			return tgerr.New(400, "PAYMENT_CREDENTIALS_INVALID")
+		}
+		return nil
+	}
+	if err := r.devPaymentsErr(); err != nil {
+		return err
+	}
+	if !validDevStarsPaymentCredentials(req.Credentials, req.FormID) {
+		return tgerr.New(400, "PAYMENT_CREDENTIALS_INVALID")
+	}
+	return nil
+}
+
+// providerFormSpec carries the display fields for one hosted provider checkout.
+type providerFormSpec struct {
+	BuyerUserID int64
+	FormID      int64
+	Product     domain.PaymentProductKind
+	Stars       int64
+	Currency    string
+	Amount      int64
+	BotID       int64
+	Title       string
+	Description string
+	Users       []domain.User
+	Invoice     tg.Invoice
+}
+
+// providerPaymentForm opens a hosted provider checkout for an already-issued
+// form and returns the fiat payment form pointing at it.
+func (r *Router) providerPaymentForm(ctx context.Context, spec providerFormSpec) (tg.PaymentsPaymentFormClass, error) {
+	if !r.providerPaymentsAvailable() {
+		return nil, notImplementedErr()
+	}
+	res, err := r.deps.PaymentProviders.CreateCheckout(ctx, domain.PaymentCheckoutRequest{
+		BuyerUserID: spec.BuyerUserID, FormID: spec.FormID, Product: spec.Product,
+		Stars: spec.Stars, Currency: spec.Currency, Amount: spec.Amount,
+		Title: spec.Title, Description: spec.Description,
+	})
+	if err != nil {
+		return nil, starsPurchaseErr(err)
+	}
+	botID := spec.BotID
+	if botID == 0 {
+		botID = domain.OfficialSystemUserID
+	}
+	return &tg.PaymentsPaymentForm{
+		FormID: spec.FormID, BotID: botID, Title: spec.Title, Description: spec.Description,
+		Invoice:    spec.Invoice,
+		ProviderID: providerWireID(res.Provider),
+		// NativeProvider gives the client a human-readable provider name even
+		// though ProviderID is a non-resolvable synthetic id.
+		NativeProvider: res.Provider,
+		URL:            res.PayURL,
+		Users:          r.tgUsersForViewer(spec.BuyerUserID, spec.Users),
+	}, nil
+}
+
 func (r *Router) onPaymentsGetStarsGiveawayOptions(ctx context.Context) ([]tg.StarsGiveawayOption, error) {
 	if _, _, err := r.currentUserID(ctx); err != nil {
 		return nil, internalErr()
 	}
-	return devStarsGiveawayOptions(), nil
+	return r.starsGiveawayOptions(), nil
 }
 
 func (r *Router) onPaymentsGetGiveawayInfo(ctx context.Context, req *tg.PaymentsGetGiveawayInfoRequest) (tg.PaymentsGiveawayInfoClass, error) {
@@ -167,7 +349,7 @@ func (r *Router) onPaymentsGetStarsGiftOptions(ctx context.Context, req *tg.Paym
 			}
 		}
 	}
-	return devStarsGiftOptions(), nil
+	return r.starsGiftOptions(), nil
 }
 
 func (r *Router) starsGiftRecipient(ctx context.Context, buyerUserID int64, input tg.InputUserClass) (domain.User, error) {
@@ -333,7 +515,7 @@ func (r *Router) starsGiveawayPaymentForm(ctx context.Context, buyerUserID int64
 		[]domain.User{domain.OfficialSystemUser()}), nil
 }
 
-// onPaymentsGetStarGifts 返回可购买礼物目录（hash 命中返回 NotModified）。
+// onPaymentsGetStarGifts returns the purchasable gift catalog (a hash match returns NotModified).
 func (r *Router) onPaymentsGetStarGifts(ctx context.Context, hash int) (tg.PaymentsStarGiftsClass, error) {
 	if r.deps.Gifts == nil {
 		return &tg.PaymentsStarGifts{Gifts: []tg.StarGiftClass{}, Chats: []tg.ChatClass{}, Users: []tg.UserClass{}}, nil
@@ -346,9 +528,11 @@ func (r *Router) onPaymentsGetStarGifts(ctx context.Context, hash int) (tg.Payme
 	if err != nil {
 		return nil, internalErr()
 	}
-	// 刻意不返回 starGiftsNotModified：目录只有少量静态礼物，而 DrKLO 在 force-stop/重装后
-	// 会保留 catalog hash 但丢失礼物缓存——一旦命中 hash 返回 NotModified，送礼选择器就永远空。
-	// 始终回完整目录（带宽可忽略），保证客户端无论缓存状态都能渲染礼物网格。
+	// Deliberately never return starGiftsNotModified: the catalog has only a few static gifts, and
+	// after a force-stop/reinstall DrKLO keeps the catalog hash but loses the gift cache — if a hash
+	// match returned NotModified, the gift picker would stay empty forever. Always return the full
+	// catalog (negligible bandwidth) so the client can render the gift grid regardless of cache
+	// state.
 	_ = catalogHash
 	return &tg.PaymentsStarGifts{
 		Hash:  catalogHash,
@@ -358,14 +542,16 @@ func (r *Router) onPaymentsGetStarGifts(ctx context.Context, hash int) (tg.Payme
 	}, nil
 }
 
-// onPaymentsGetPaymentForm 处理 Stars 专用 invoice：
-//   - inputInvoiceStarGift 返回 paymentFormStarGift。
-//   - inputInvoiceStars(top-up/gift/giveaway) 返回普通 test paymentForm，由本地 dev
-//     provider WebView 生成 form-bound credentials 后走 sendPaymentForm。
+// onPaymentsGetPaymentForm handles Stars-specific invoices:
+//   - inputInvoiceStarGift returns paymentFormStarGift.
+//   - inputInvoiceStars(top-up/gift/giveaway) returns an ordinary test paymentForm, whose
+//     form-bound credentials are generated by the local dev provider WebView before going through
+//     sendPaymentForm.
 //
-// 崩溃约束：star gift invoice 必须返 paymentFormStarGift#b425cfe1（TDesktop 单分支 match），
-// Stars 法币购买表单 Invoice.Prices 必须非空且保持套餐 currency/amount；不能返回
-// paymentFormStars，否则 TDesktop 会把它解释为花现有 XTR，Android 会打开空 URL WebView。
+// Crash constraint: a star gift invoice must return paymentFormStarGift#b425cfe1 (TDesktop matches
+// on a single branch), and the Stars fiat purchase form's Invoice.Prices must be non-empty and
+// preserve the plan's currency/amount; it must not return paymentFormStars, otherwise TDesktop
+// interprets it as spending existing XTR and Android opens an empty URL WebView.
 func (r *Router) onPaymentsGetPaymentForm(ctx context.Context, req *tg.PaymentsGetPaymentFormRequest) (tg.PaymentsPaymentFormClass, error) {
 	if req == nil {
 		return nil, inputRequestInvalidErr()
@@ -376,7 +562,28 @@ func (r *Router) onPaymentsGetPaymentForm(ctx context.Context, req *tg.PaymentsG
 	}
 
 	switch inv := req.Invoice.(type) {
-	case *tg.InputInvoicePremiumGiftStars, *tg.InputInvoicePremiumGiftCode, *tg.InputInvoiceMessage:
+	case *tg.InputInvoiceMessage:
+		// A bot's own invoice wins over the Premium path: the premium handler
+		// only accepts the built-in Premium bot, so a third-party bot invoice
+		// would otherwise be rejected as an unknown invoice.
+		if form, err := r.botInvoicePaymentForm(ctx, userID, inv.Peer, inv.MsgID); err == nil {
+			return form, nil
+		} else if !isInvoiceLookupMiss(err) {
+			// Logged as well, so a failure here is distinguishable from the
+			// miss path above when reading the server log.
+			if r.log != nil {
+				r.log.Warn("bot invoice form error",
+					zap.Int64("viewer_id", userID),
+					zap.Int("msg_id", inv.MsgID),
+					zap.Error(err),
+				)
+			}
+			return nil, err
+		}
+		return r.premiumPaymentForm(ctx, userID, inv)
+	case *tg.InputInvoiceSlug:
+		return r.botInvoiceLinkPaymentForm(ctx, userID, inv.Slug)
+	case *tg.InputInvoicePremiumGiftStars, *tg.InputInvoicePremiumGiftCode:
 		return r.premiumPaymentForm(ctx, userID, inv)
 	case *tg.InputInvoiceStars:
 		if inv != nil {
@@ -444,7 +651,7 @@ func (r *Router) onPaymentsGetPaymentForm(ctx context.Context, req *tg.PaymentsG
 	}
 	upgradeStars := int64(0)
 	if inv.IncludeUpgrade {
-		if gift.UpgradeStars <= 0 || gift.UpgradeIssued >= gift.UpgradeTotal {
+		if gift.UpgradeStars < 0 || gift.UpgradeIssued >= gift.UpgradeTotal {
 			return nil, starGiftInvalidErr()
 		}
 		upgradeStars = gift.UpgradeStars
@@ -545,6 +752,12 @@ func (r *Router) starsGiftPaymentForm(ctx context.Context, buyerUserID int64, pu
 	if !ok {
 		return nil, notImplementedErr()
 	}
+	providerReady := r.providerPaymentsAvailable()
+	if !providerReady {
+		if err := r.devPaymentsErr(); err != nil {
+			return nil, err
+		}
+	}
 	now := int(r.clock.Now().Unix())
 	form, err := service.IssuePurchaseForm(ctx, domain.StarsPurchaseForm{
 		Kind: domain.StarsPurchaseGift, BuyerUserID: buyerUserID, RecipientUserID: recipient.ID,
@@ -555,16 +768,25 @@ func (r *Router) starsGiftPaymentForm(ctx context.Context, buyerUserID int64, pu
 		return nil, starsPurchaseErr(err)
 	}
 	users := []domain.User{domain.OfficialSystemUser(), recipient}
+	if providerReady {
+		return r.providerPaymentForm(ctx, providerFormSpec{
+			BuyerUserID: buyerUserID, FormID: form.FormID, Product: domain.PaymentProductStarsGift,
+			Stars: form.Stars, Currency: form.Currency, Amount: form.Amount,
+			Title: "Gift Stars", Description: "Gift Stars to a friend", Users: users,
+			Invoice: tg.Invoice{Currency: form.Currency, Prices: []tg.LabeledPrice{{Label: branding.StarsName(), Amount: form.Amount}}},
+		})
+	}
 	return r.devStarsFiatPaymentForm(buyerUserID, form,
 		"Gift Stars", "Gift Stars to a friend", users), nil
 }
 
-// onPaymentsSendStarsForm 只处理真正以 XTR/TON 付款的 Star Gift invoice。
-// 直接购买 Stars 是法币 test paymentForm，必须携带 dev provider credentials 走
-// sendPaymentForm；禁止把它伪装为 sendStarsForm 后无凭证铸币。
+// onPaymentsSendStarsForm handles only Star Gift invoices actually paid in XTR/TON. Buying Stars
+// directly is a fiat test paymentForm and must carry dev provider credentials through
+// sendPaymentForm; it must not be disguised as sendStarsForm to mint without credentials.
 //
-// 返回 paymentResult{updates}（含 updateStarsBalance；用户礼物还含私聊服务消息）。
-// 崩溃约束：必须返回合法 paymentResult{非空 Updates}（DrKLO 强转）。
+// Returns paymentResult{updates} (including updateStarsBalance; user gifts also carry a
+// private-chat service message). Crash constraint: it must return a valid paymentResult{non-empty
+// Updates} (DrKLO hard-casts it).
 func (r *Router) onPaymentsSendStarsForm(ctx context.Context, req *tg.PaymentsSendStarsFormRequest) (tg.PaymentsPaymentResultClass, error) {
 	if req == nil {
 		return nil, inputRequestInvalidErr()
@@ -572,6 +794,28 @@ func (r *Router) onPaymentsSendStarsForm(ctx context.Context, req *tg.PaymentsSe
 	userID, _, err := r.currentUserID(ctx)
 	if err != nil {
 		return nil, internalErr()
+	}
+
+	if slugInv, ok := req.Invoice.(*tg.InputInvoiceSlug); ok {
+		res, handled, err := r.botInvoiceLinkSettle(ctx, userID, req.FormID, slugInv)
+		if handled {
+			return res, err
+		}
+	}
+
+	if msgInv, ok := req.Invoice.(*tg.InputInvoiceMessage); ok {
+		// A bot invoice is settled here too, not only over sendPaymentForm:
+		// TDesktop pays a stars invoice with sendStarsForm, so routing this
+		// straight to the Premium handler answered INVOICE_INVALID for every
+		// bot invoice. A miss falls through so Premium invoices still work.
+		res, handled, err := r.botInvoiceSettle(ctx, userID, &tg.PaymentsSendPaymentFormRequest{
+			FormID:  req.FormID,
+			Invoice: msgInv,
+		}, msgInv)
+		if handled {
+			return res, err
+		}
+		return r.sendPremiumStarsForm(ctx, userID, req.FormID, msgInv)
 	}
 
 	switch inv := req.Invoice.(type) {
@@ -640,7 +884,7 @@ func (r *Router) onPaymentsSendStarsForm(ctx context.Context, req *tg.PaymentsSe
 	}
 	upgradeStars := int64(0)
 	if inv.IncludeUpgrade {
-		if gift.UpgradeStars <= 0 || gift.UpgradeIssued >= gift.UpgradeTotal {
+		if gift.UpgradeStars < 0 || gift.UpgradeIssued >= gift.UpgradeTotal {
 			return nil, starGiftInvalidErr()
 		}
 		upgradeStars = gift.UpgradeStars
@@ -708,8 +952,30 @@ func (r *Router) onPaymentsSendPaymentForm(ctx context.Context, req *tg.Payments
 	if err != nil {
 		return nil, internalErr()
 	}
-	if !validDevStarsPaymentCredentials(req.Credentials, req.FormID) {
-		return nil, tgerr.New(400, "PAYMENT_CREDENTIALS_INVALID")
+	// A bot invoice is settled for real Stars, so it is handled before the
+	// dev-payment gates below: those require a local WebView provider and
+	// form-bound credentials, which an XTR purchase never carries.
+	if inv, ok := req.Invoice.(*tg.InputInvoiceMessage); ok {
+		if result, settled, err := r.botInvoiceSettle(ctx, userID, req, inv); settled {
+			return result, err
+		}
+	}
+	if slugInv, ok := req.Invoice.(*tg.InputInvoiceSlug); ok {
+		if _, present := req.GetRequestedInfoID(); present || req.RequestedInfoID != "" {
+			return nil, tgerr.New(400, "REQUESTED_INFO_ID_INVALID")
+		}
+		if _, present := req.GetShippingOptionID(); present || req.ShippingOptionID != "" {
+			return nil, tgerr.New(400, "SHIPPING_OPTION_INVALID")
+		}
+		if _, present := req.GetTipAmount(); present || req.TipAmount != 0 {
+			return nil, tgerr.New(400, "TIP_AMOUNT_INVALID")
+		}
+		if result, settled, err := r.botInvoiceLinkSettle(ctx, userID, req.FormID, slugInv); settled {
+			return result, err
+		}
+	}
+	if err := r.authorizePaymentForm(ctx, userID, req); err != nil {
+		return nil, err
 	}
 	if _, present := req.GetRequestedInfoID(); present || req.RequestedInfoID != "" {
 		return nil, tgerr.New(400, "REQUESTED_INFO_ID_INVALID")
@@ -859,7 +1125,7 @@ func (r *Router) validateStarsTopupPurpose(ctx context.Context, userID int64, pu
 	}
 	var matched tg.StarsTopupOption
 	found := false
-	for _, opt := range devStarsTopupOptions() {
+	for _, opt := range r.starsTopupOptions() {
 		if opt.Stars == purpose.Stars && opt.Currency == purpose.Currency && opt.Amount == purpose.Amount {
 			matched = opt
 			found = true
@@ -885,6 +1151,12 @@ func (r *Router) starsTopupPaymentForm(ctx context.Context, userID int64, purpos
 	if !ok {
 		return nil, notImplementedErr()
 	}
+	providerReady := r.providerPaymentsAvailable()
+	if !providerReady {
+		if err := r.devPaymentsErr(); err != nil {
+			return nil, err
+		}
+	}
 	_, peer, err := r.validateStarsTopupPurpose(ctx, userID, purpose)
 	if err != nil {
 		return nil, err
@@ -898,6 +1170,15 @@ func (r *Router) starsTopupPaymentForm(ctx context.Context, userID int64, purpos
 	})
 	if err != nil {
 		return nil, starsPurchaseErr(err)
+	}
+	if providerReady {
+		return r.providerPaymentForm(ctx, providerFormSpec{
+			BuyerUserID: userID, FormID: form.FormID, Product: domain.PaymentProductStarsTopup,
+			Stars: form.Stars, Currency: form.Currency, Amount: form.Amount,
+			Title: branding.StarsName(), Description: branding.ProductName() + " Stars top-up",
+			Users:   []domain.User{domain.OfficialSystemUser()},
+			Invoice: tg.Invoice{Currency: form.Currency, Prices: []tg.LabeledPrice{{Label: branding.StarsName(), Amount: form.Amount}}},
+		})
 	}
 	return r.devStarsFiatPaymentForm(userID, form,
 		branding.StarsName(), branding.ProductName()+" dev Stars top-up",
@@ -948,12 +1229,13 @@ func (r *Router) sendStarGiftToUser(ctx context.Context, senderID, recipientID i
 		}
 		prepaidUpgradeHash = base64.RawURLEncoding.EncodeToString(token[:])
 	}
-	// 2. 投递礼物服务消息到收礼人私聊（双盒 + 推送）。
+	// 2. Deliver the gift service message to the recipient's private chat (both boxes + push).
 	send, err := r.deliverStarGift(ctx, senderID, recipientID, gift, hideName, message, messageEntities, prepaidUpgradeStars, prepaidUpgradeHash)
 	if err != nil {
 		return domain.SavedStarGiftRef{}, nil, err
 	}
-	// 3. 记账：收礼人收到一份礼物实例（msg_id = 收礼人侧消息 id）。
+	// 3. Bookkeeping: the recipient receives a gift instance (msg_id = the recipient-side message
+	// id).
 	if _, err := r.deps.Gifts.RecordSavedGift(ctx, domain.SavedStarGift{
 		Owner:               domain.Peer{Type: domain.PeerTypeUser, ID: recipientID},
 		FromUserID:          senderID,
@@ -971,7 +1253,8 @@ func (r *Router) sendStarGiftToUser(ctx context.Context, senderID, recipientID i
 	}); err != nil {
 		return domain.SavedStarGiftRef{}, nil, err
 	}
-	// 收礼人 stargifts_count 变化 → 失效其 userFull 投影，资料页 Gifts 区段才会出现。
+	// The recipient's stargifts_count changed -> invalidate their userFull projection so the Gifts
+	// section appears on the profile page.
 	r.invalidateRPCProjectionForUser(recipientID)
 
 	ref := domain.SavedStarGiftRef{Owner: domain.Peer{Type: domain.PeerTypeUser, ID: recipientID}, MsgID: send.RecipientMessage.ID}
@@ -996,7 +1279,7 @@ func (r *Router) sendStarGiftToChannel(ctx context.Context, senderID, channelID 
 			FromUserID:        senderID,
 			NameHidden:        hideName,
 			Saved:             true,
-			CanUpgrade:        gift.UpgradeStars > 0,
+			CanUpgrade:        gift.UpgradeStars >= 0 && gift.UpgradeIssued < gift.UpgradeTotal,
 			PrepaidUpgrade:    prepaidUpgradeStars > 0,
 			UpgradePriceStars: gift.UpgradeStars,
 			UpgradeStars:      prepaidUpgradeStars,
@@ -1035,7 +1318,8 @@ func (r *Router) sendStarGiftToChannel(ctx context.Context, senderID, channelID 
 	return ref, nil, nil
 }
 
-// deliverStarGift 经 SendPrivateText 把 messageActionStarGift 服务消息投递到收礼人私聊。
+// deliverStarGift delivers the messageActionStarGift service message to the recipient's private
+// chat via SendPrivateText.
 func (r *Router) deliverStarGift(ctx context.Context, senderID, recipientID int64, gift domain.StarGift, hideName bool, message string, messageEntities []domain.MessageEntity, prepaidUpgradeStars int64, prepaidUpgradeHash string) (domain.SendPrivateTextResult, error) {
 	recipientBlocked, err := r.peerBlocksUser(ctx, senderID, recipientID)
 	if err != nil {
@@ -1059,7 +1343,7 @@ func (r *Router) deliverStarGift(ctx context.Context, senderID, recipientID int6
 				PeerUserID:         recipientID,
 				NameHidden:         hideName,
 				Saved:              true,
-				CanUpgrade:         gift.UpgradeStars > 0,
+				CanUpgrade:         gift.UpgradeStars >= 0 && gift.UpgradeIssued < gift.UpgradeTotal,
 				PrepaidUpgrade:     prepaidUpgradeStars > 0,
 				PrepaidUpgradeHash: prepaidUpgradeHash,
 				UpgradePriceStars:  gift.UpgradeStars,
@@ -1080,14 +1364,16 @@ func (r *Router) deliverStarGift(ctx context.Context, senderID, recipientID int6
 	})
 }
 
-// refundStarGift 补偿退款（投递/记账失败时把已 Debit 的星退回）。
+// refundStarGift compensates a refund (credits back the Stars debited when delivery/bookkeeping
+// fails).
 func (r *Router) refundStarGift(ctx context.Context, userID int64, peer domain.Peer, gift domain.StarGift, amount int64) {
 	if _, err := r.deps.Stars.Credit(ctx, userID, amount, domain.StarsReasonGift, peer, "Star gift refund", gift.Title); err != nil {
 		r.log.Error("star gift refund failed", zap.Int64("user_id", userID), zap.Int64("gift_id", gift.ID), zap.Error(err))
 	}
 }
 
-// onPaymentsGetSavedStarGifts 返回某 peer 收到的礼物列表（末页省略 next_offset）。
+// onPaymentsGetSavedStarGifts returns the list of gifts a peer has received (the last page omits
+// next_offset).
 func (r *Router) onPaymentsGetSavedStarGifts(ctx context.Context, req *tg.PaymentsGetSavedStarGiftsRequest) (*tg.PaymentsSavedStarGifts, error) {
 	if req == nil {
 		return nil, inputRequestInvalidErr()
@@ -1125,6 +1411,9 @@ func (r *Router) onPaymentsGetSavedStarGifts(ctx context.Context, req *tg.Paymen
 		ExcludeUnique:       req.ExcludeUnique,
 		ExcludeUpgradable:   req.ExcludeUpgradable,
 		ExcludeUnupgradable: req.ExcludeUnupgradable,
+		ExcludeHosted:       req.ExcludeHosted,
+		SortByValue:         req.SortByValue,
+		PeerColorAvailable:  req.PeerColorAvailable,
 		CollectionID:        collectionID,
 		Offset:              req.Offset,
 		Limit:               req.Limit,
@@ -1148,7 +1437,7 @@ func (r *Router) onPaymentsGetSavedStarGifts(ctx context.Context, req *tg.Paymen
 	return response, nil
 }
 
-// onPaymentsGetSavedStarGift 按 InputSavedStarGift 引用取指定礼物。
+// onPaymentsGetSavedStarGift fetches the specified gifts by InputSavedStarGift reference.
 func (r *Router) onPaymentsGetSavedStarGift(ctx context.Context, refs []tg.InputSavedStarGiftClass) (*tg.PaymentsSavedStarGifts, error) {
 	userID, _, err := r.currentUserID(ctx)
 	if err != nil {
@@ -1209,7 +1498,7 @@ func (r *Router) onPaymentsGetSavedStarGift(ctx context.Context, refs []tg.Input
 	return response, nil
 }
 
-// onPaymentsSaveStarGift 切换礼物在资料的展示（unsave=true 隐藏）。
+// onPaymentsSaveStarGift toggles a gift's display on the profile (unsave=true hides it).
 func (r *Router) onPaymentsSaveStarGift(ctx context.Context, req *tg.PaymentsSaveStarGiftRequest) (bool, error) {
 	if req == nil {
 		return false, inputRequestInvalidErr()
@@ -1238,7 +1527,8 @@ func (r *Router) onPaymentsSaveStarGift(ctx context.Context, req *tg.PaymentsSav
 	if !updated {
 		return false, starGiftInvalidErr()
 	}
-	// 隐藏/展示切换改变展示礼物数 → 失效 owner full 投影。
+	// Toggling hide/display changes the displayed gift count -> invalidate the owner's full
+	// projection.
 	r.invalidateStarGiftOwnerProjection(ref.Owner)
 	return true, nil
 }
@@ -1312,7 +1602,7 @@ func (r *Router) onPaymentsConvertStarGift(ctx context.Context, ref tg.InputSave
 			return false, internalErr()
 		}
 	}
-	// 转换移除一份展示礼物 → 失效 owner full 投影。
+	// Conversion removes a displayed gift -> invalidate the owner's full projection.
 	r.invalidateStarGiftOwnerProjection(result.Saved.Owner)
 	return true, nil
 }
@@ -1347,7 +1637,8 @@ func (r *Router) starGiftOwnerDeleted(ctx context.Context, viewerUserID int64, o
 	return u.Deleted
 }
 
-// starGiftOwnerPeer 解析 getSavedStarGifts 的 owner：inputPeerSelf/空 → 自己，否则解析 user/channel peer。
+// starGiftOwnerPeer resolves getSavedStarGifts' owner: inputPeerSelf/empty -> self, otherwise
+// resolve the user/channel peer.
 func (r *Router) starGiftOwnerPeer(ctx context.Context, userID int64, peer tg.InputPeerClass) (domain.Peer, error) {
 	switch peer.(type) {
 	case nil, *tg.InputPeerSelf:
@@ -1462,8 +1753,10 @@ func (r *Router) tgSavedStarGiftsResponse(ctx context.Context, viewerUserID int6
 			}
 		}
 	}
+	uniques := make(map[int64]domain.UniqueStarGift)
 	if len(uniqueIDs) > 0 {
-		uniques, err := r.deps.Gifts.UniqueByIDs(ctx, uniqueIDs)
+		var err error
+		uniques, err = r.deps.Gifts.UniqueByIDs(ctx, uniqueIDs)
 		if err != nil {
 			return nil, err
 		}
@@ -1471,6 +1764,41 @@ func (r *Router) tgSavedStarGiftsResponse(ctx context.Context, viewerUserID int6
 			if unique, ok := uniques[gifts[i].UniqueGiftID]; ok {
 				copy := unique
 				gifts[i].Unique = &copy
+			}
+		}
+	}
+	if capability, ok := r.deps.Gifts.(interface {
+		CrossCraftCapability(context.Context, int64) (bool, int, error)
+	}); ok && len(uniqueIDs) > 0 {
+		allowed, chance, err := capability.CrossCraftCapability(ctx, viewerUserID)
+		if err != nil {
+			return nil, err
+		}
+		if !allowed {
+			for i := range gifts {
+				gift := &gifts[i]
+				if gift.Owner != (domain.Peer{Type: domain.PeerTypeUser, ID: viewerUserID}) {
+					continue
+				}
+				gift.CanCraftAt = 0
+				if gift.Unique != nil {
+					gift.Unique.CraftChancePermille = 0
+				}
+			}
+		} else {
+			for i := range gifts {
+				gift := &gifts[i]
+				if gift.Owner != (domain.Peer{Type: domain.PeerTypeUser, ID: viewerUserID}) ||
+					!gift.LifecycleStatus.Live() || gift.Unique == nil || gift.Unique.Burned ||
+					gift.Unique.OwnerAddress != "" || gift.Unique.GiftAddress != "" {
+					continue
+				}
+				if gift.CanCraftAt == 0 {
+					gift.CanCraftAt = 1
+				}
+				if gift.Unique.CraftChancePermille == 0 {
+					gift.Unique.CraftChancePermille = chance
+				}
 			}
 		}
 	}
@@ -1482,7 +1810,28 @@ func (r *Router) tgSavedStarGiftsResponse(ctx context.Context, viewerUserID int6
 	if err != nil {
 		return nil, err
 	}
-	projected := tgSavedStarGifts(viewerUserID, gifts, catalog, availability)
+	projected := tgSavedStarGifts(viewerUserID, gifts, catalog, availability, r.clock.Now().Unix())
+	eligible := make(map[int64]bool)
+	for _, item := range projected {
+		gift, ok := item.Gift.(*tg.StarGiftUnique)
+		if !ok {
+			continue
+		}
+		allowed, checked := eligible[gift.GiftID]
+		if !checked {
+			entry, found, err := r.deps.Gifts.GiftByID(ctx, gift.GiftID)
+			if err != nil {
+				return nil, err
+			}
+			allowed = found && entry.PeerColorAvailable
+			eligible[gift.GiftID] = allowed
+		}
+		if allowed {
+			if palette := domain.GiftPeerColor(uniques[gift.ID]); palette.Valid() {
+				gift.SetPeerColor(tgCollectiblePeerColor(palette))
+			}
+		}
+	}
 	out := &tg.PaymentsSavedStarGifts{
 		Count: count,
 		Gifts: projected,
@@ -1530,8 +1879,8 @@ func emptySavedStarGifts() *tg.PaymentsSavedStarGifts {
 	}
 }
 
-// tgStarGifts 把目录投影为 []tg.StarGiftClass。
-func tgStarGifts(catalog []domain.StarGift) []tg.StarGiftClass {
+// tgStarGifts projects the catalog into []tg.StarGiftClass.
+func tgStarGifts(catalog []domain.StarGift, now int64) []tg.StarGiftClass {
 	out := make([]tg.StarGiftClass, 0, len(catalog))
 	for _, g := range catalog {
 		out = append(out, tgStarGift(g))
@@ -1539,19 +1888,32 @@ func tgStarGifts(catalog []domain.StarGift) []tg.StarGiftClass {
 	return out
 }
 
-// tgStarGift 把目录项投影为 tg.StarGift（Sticker 须为带 sticker 属性的有效 Document）。
-func tgStarGift(g domain.StarGift) *tg.StarGift {
+// tgStarGift projects a catalog entry into tg.StarGift (Sticker must be a valid Document with the
+// sticker attribute).
+func tgStarGift(g domain.StarGift, now int64) *tg.StarGift {
 	gift := &tg.StarGift{
 		Limited: g.Limited, SoldOut: g.SoldOut, Birthday: g.Birthday,
 		RequirePremium: g.RequirePremium, LimitedPerUser: g.LimitedPerUser,
 		PeerColorAvailable: g.PeerColorAvailable, Auction: g.Auction,
-		ID: g.ID, Sticker: tgDocument(g.Sticker), Stars: g.Stars, ConvertStars: g.ConvertStars,
+		// Layer 235 starGift.new marks a catalog entry whose catalog insertion
+		// time (AddedAt) is still inside the new window; unknown stays false.
+		New:          g.IsNew(now),
+		ID:           g.ID,
+		Sticker:      tgDocument(g.Sticker),
+		Stars:        g.Stars,
+		ConvertStars: g.ConvertStars,
 	}
 	if g.Limited {
 		gift.SetAvailabilityRemains(g.AvailabilityRemains)
 		gift.SetAvailabilityTotal(g.AvailabilityTotal)
 	}
-	if g.AvailabilityResale > 0 {
+	// availability_resale gates the client's "resale from <resell_min_stars>"
+	// picker row, whose price comes from resell_min_stars. The count covers every
+	// resale listing while the floor only covers Stars listings (a TON-only
+	// market, or every Stars listing above the display cap, projects a zero
+	// floor), and the client renders a missing floor as "0 stars". Publish the
+	// Stars resale market only when both halves are present.
+	if g.AvailabilityResale > 0 && g.ResellMinStars > 0 {
 		gift.SetAvailabilityResale(g.AvailabilityResale)
 	}
 	// sold_out, first_sale_date and last_sale_date share TL flags.1. The store
@@ -1564,7 +1926,7 @@ func tgStarGift(g domain.StarGift) *tg.StarGift {
 	if g.Title != "" {
 		gift.SetTitle(g.Title)
 	}
-	if g.UpgradeStars > 0 && g.UpgradeIssued < g.UpgradeTotal {
+	if g.UpgradeStars >= 0 && g.UpgradeIssued < g.UpgradeTotal {
 		gift.SetUpgradeStars(g.UpgradeStars)
 	}
 	if g.ResellMinStars > 0 {
@@ -1595,7 +1957,7 @@ func tgStarGift(g domain.StarGift) *tg.StarGift {
 	return gift
 }
 
-// tgMessageActionStarGift 把礼物服务消息载荷投影为 messageActionStarGift。
+// tgMessageActionStarGift projects the gift service message payload into messageActionStarGift.
 func tgMessageActionStarGiftForViewer(in *domain.MessageStarGiftAction, viewerUserID int64) tg.MessageActionClass {
 	if in == nil {
 		return &tg.MessageActionEmpty{}
@@ -1637,7 +1999,7 @@ func tgMessageActionStarGift(in *domain.MessageStarGiftAction) tg.MessageActionC
 	if in.Title != "" {
 		gift.SetTitle(in.Title)
 	}
-	if in.UpgradePriceStars > 0 {
+	if in.UpgradePriceStars > 0 || in.CanUpgrade && in.UpgradePriceStars == 0 {
 		gift.SetUpgradeStars(in.UpgradePriceStars)
 	}
 	action := &tg.MessageActionStarGift{Gift: gift}
@@ -1692,7 +2054,8 @@ func tgMessageActionStarGift(in *domain.MessageStarGiftAction) tg.MessageActionC
 	return action
 }
 
-// resolveStarGiftCatalog 解析这批 saved gift 涉及的不可变目录版本（revisionID → StarGift）。
+// resolveStarGiftCatalog resolves the immutable catalog revisions involved in this batch of saved
+// gifts (revisionID -> StarGift).
 func (r *Router) resolveStarGiftCatalog(ctx context.Context, gifts []domain.SavedStarGift) (map[int64]domain.StarGift, error) {
 	out := make(map[int64]domain.StarGift, len(gifts))
 	if r.deps.Gifts == nil {
@@ -1717,8 +2080,8 @@ func (r *Router) resolveStarGiftCatalog(ctx context.Context, gifts []domain.Save
 	return out, nil
 }
 
-// tgSavedStarGifts 把已收到礼物实例投影为 []tg.SavedStarGift。
-func tgSavedStarGifts(viewerUserID int64, gifts []domain.SavedStarGift, catalog map[int64]domain.StarGift, availability map[int64]domain.StarGiftCollectibleAvailability) []tg.SavedStarGift {
+// tgSavedStarGifts projects received gift instances into []tg.SavedStarGift.
+func tgSavedStarGifts(viewerUserID int64, gifts []domain.SavedStarGift, catalog map[int64]domain.StarGift, availability map[int64]domain.StarGiftCollectibleAvailability, now int64) []tg.SavedStarGift {
 	out := make([]tg.SavedStarGift, 0, len(gifts))
 	for _, g := range gifts {
 		item := tg.SavedStarGift{
@@ -1748,7 +2111,7 @@ func tgSavedStarGifts(viewerUserID int64, gifts []domain.SavedStarGift, catalog 
 		}
 		if g.UniqueGiftID == 0 {
 			current, available := availability[g.GiftID]
-			canIssue := available && current.UpgradeStars > 0 && current.Issued < current.SupplyTotal
+			canIssue := available && current.UpgradeStars >= 0 && current.Issued < current.SupplyTotal
 			if canIssue {
 				item.CanUpgrade = true
 			}
@@ -1760,7 +2123,7 @@ func tgSavedStarGifts(viewerUserID int64, gifts []domain.SavedStarGift, catalog 
 			// invoice. The owner must use InputSavedStarGift instead; otherwise
 			// DrKLO prefers the hash path and substitutes the private dialog peer.
 			ownerIsViewer := g.Owner.Type == domain.PeerTypeUser && g.Owner.ID == viewerUserID
-			if g.PrepaidUpgradeHash != "" && g.PrepaidUpgradeStars == 0 && canIssue && !ownerIsViewer {
+			if g.PrepaidUpgradeHash != "" && g.PrepaidUpgradeStars == 0 && canIssue && current.UpgradeStars > 0 && !ownerIsViewer {
 				item.SetPrepaidUpgradeHash(g.PrepaidUpgradeHash)
 			}
 		}
@@ -1803,8 +2166,9 @@ func tgSavedStarGifts(viewerUserID int64, gifts []domain.SavedStarGift, catalog 
 	return out
 }
 
-// tgSavedStarGiftGift 按收到时的不可变 revision 投影，目录停用或后续改版不影响历史显示。
-func tgSavedStarGiftGift(g domain.SavedStarGift, catalog map[int64]domain.StarGift, availability map[int64]domain.StarGiftCollectibleAvailability) tg.StarGiftClass {
+// tgSavedStarGiftGift projects by the immutable revision at receipt time, so catalog retirement or
+// later revisions do not affect historical display.
+func tgSavedStarGiftGift(g domain.SavedStarGift, catalog map[int64]domain.StarGift, availability map[int64]domain.StarGiftCollectibleAvailability, now int64) tg.StarGiftClass {
 	if g.Unique != nil {
 		return tgUniqueStarGift(*g.Unique)
 	}
@@ -1816,13 +2180,15 @@ func tgSavedStarGiftGift(g domain.SavedStarGift, catalog map[int64]domain.StarGi
 		}
 		out := tgStarGift(gift)
 		out.ConvertStars = g.ConvertStars
-		// 拍卖中标的礼物必须显示成交价（中标出价），目录 revision 里存的是起拍价。
+		// A gift won at auction must show the sale price (the winning bid); the catalog revision
+		// stores the starting price.
 		if g.PaidStars > 0 {
 			out.Stars = g.PaidStars
 		}
 		return out
 	}
-	// resolveStarGiftCatalog 在进入投影前保证每个 revision 都存在；该分支仅保留类型完备性。
+	// resolveStarGiftCatalog guarantees every revision exists before projection; this branch is kept
+	// only for type completeness.
 	return &tg.StarGift{
 		ID:           g.GiftID,
 		Sticker:      &tg.DocumentEmpty{},
@@ -1842,6 +2208,16 @@ func savedStarGiftUserIDs(viewerUserID int64, gifts []domain.SavedStarGift) []in
 	seen := make(map[int64]struct{}, len(gifts))
 	ids := make([]int64, 0, len(gifts))
 	for _, g := range gifts {
+		if g.Unique != nil {
+			for _, peer := range []domain.Peer{g.Unique.Owner, g.Unique.Host} {
+				if peer.Type == domain.PeerTypeUser && peer.ID > 0 {
+					if _, ok := seen[peer.ID]; !ok {
+						seen[peer.ID] = struct{}{}
+						ids = append(ids, peer.ID)
+					}
+				}
+			}
+		}
 		if g.FromUserID == 0 || !savedStarGiftOriginalDetailsVisible(viewerUserID, g) {
 			continue
 		}

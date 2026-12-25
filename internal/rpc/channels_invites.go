@@ -67,13 +67,16 @@ func (r *Router) onMessagesCheckChatInvite(ctx context.Context, hash string) (tg
 		return &tg.ChatInviteAlready{Chat: chat}, nil
 	}
 	invite := &tg.ChatInvite{
-		Channel:           true,
-		Broadcast:         res.Channel.Broadcast,
-		Megagroup:         res.Channel.Megagroup,
-		Public:            res.Channel.Username != "",
-		RequestNeeded:     res.Invite.RequestNeeded,
-		Title:             res.Channel.Title,
-		About:             res.Channel.About,
+		Channel:       true,
+		Broadcast:     res.Channel.Broadcast,
+		Megagroup:     res.Channel.Megagroup,
+		Public:        res.Channel.Username != "",
+		RequestNeeded: res.Invite.RequestNeeded,
+		Title:         res.Channel.Title,
+		// Same server-authored SCAM/FAKE line the full-channel projection
+		// carries, so the mark is visible before the viewer joins -- this
+		// preview is all a non-member gets (see the flag comment below).
+		About:             domain.ModerationProfileWarning(res.Channel.Scam, res.Channel.Fake, res.Channel.About),
 		Photo:             &tg.PhotoEmpty{},
 		ParticipantsCount: res.Channel.ParticipantsCount,
 	}
@@ -133,8 +136,8 @@ func (r *Router) onMessagesImportChatInvite(ctx context.Context, hash string) (t
 	r.pushChannelUpdates(ctx, userID, res.Channel.ID, res.Recipients, func(viewerUserID int64) *tg.Updates {
 		return r.channelOperationUpdates(ctx, viewerUserID, res)
 	})
-	// Layer 227：messages.importChatInvite 返回 messages.ChatInviteJoinResult；
-	// 正常加入即 chatInviteJoinResultOk 包裹本次操作的 updates。
+	// Layer 227: messages.importChatInvite returns messages.ChatInviteJoinResult; a normal join is
+	// chatInviteJoinResultOk wrapping this operation's updates.
 	return &tg.MessagesChatInviteJoinResultOk{Updates: updates}, nil
 }
 
@@ -309,11 +312,8 @@ func (r *Router) onMessagesGetChatInviteImporters(ctx context.Context, req *tg.M
 	if err != nil {
 		return nil, err
 	}
-	link, hasLink := req.GetLink()
-	query, hasQuery := req.GetQ()
-	if hasLink && hasQuery && strings.TrimSpace(link) != "" && strings.TrimSpace(query) != "" {
-		return nil, tgerr400("SEARCH_WITH_LINK_NOT_SUPPORTED")
-	}
+	link, _ := req.GetLink()
+	query, _ := req.GetQ()
 	if req.Limit < 0 || req.Limit > maxChatInviteListLimit || len(link) > maxChatInviteLinkLength || len(query) > maxChatInviteSearchLength {
 		return nil, limitInvalidErr()
 	}

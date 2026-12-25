@@ -6,11 +6,13 @@ export function AppLink({
   href,
   navigate,
   className,
+  title,
   children
 }: {
   href: string;
   navigate: Navigate;
   className?: string;
+  title?: string;
   children: ReactNode;
 }) {
   return (

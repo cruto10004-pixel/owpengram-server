@@ -188,6 +188,7 @@ func (r *Router) onChannelsGetFullChannel(ctx context.Context, input tg.InputCha
 			return nil, channelInvalidErr(domain.ErrChannelPrivate)
 		}
 		full := cached.full
+		r.applyChannelFullBotCommands(ctx, userID, ref.ID, cached.viewerActive, cached.viewerIsAdmin, &full)
 		if err := r.applyWelcomeMessagesToFullChat(ctx, ref.ID, &full); err != nil {
 			return nil, err
 		}
@@ -200,9 +201,16 @@ func (r *Router) onChannelsGetFullChannel(ctx context.Context, input tg.InputCha
 		r.applyBotVerificationToChannelFull(ctx, ref.ID, &full)
 		r.applyAndroidChannelReactionEditorCompat(ctx, &full, cached.canChangeInfo)
 		chats := append([]tg.ChatClass(nil), cached.chats...)
+		if cached.defaultSendAsChannelID != 0 {
+			view := domain.ChannelView{Channel: domain.Channel{ID: ref.ID}}
+			view.Dialog.DefaultSendAs = &domain.Peer{Type: domain.PeerTypeChannel, ID: cached.defaultSendAsChannelID}
+			r.applyForeignDefaultSendAsToFull(ctx, userID, view, &full, &chats)
+		}
 		chats = r.appendLinkedDiscussionChat(ctx, userID, ref.ID, chats)
 		r.trackChannelInterest(ctx, userID, ref.ID)
-		users := r.tgUsersForIDs(ctx, userID, cached.userIDs)
+		userIDs := append([]int64(nil), cached.userIDs...)
+		r.applyGroupCallDefaultJoinAsToFull(ctx, userID, ref.ID, &full, &chats, &userIDs)
+		users := r.tgUsersForIDs(ctx, userID, userIDs)
 		r.applyPeerReadModels(ctx, userID, users, chats)
 		return &tg.MessagesChatFull{
 			FullChat: &full,
@@ -215,11 +223,15 @@ func (r *Router) onChannelsGetFullChannel(ctx context.Context, input tg.InputCha
 		return nil, err
 	}
 	full := tgChannelFull(view, r.cfg.PublicBaseURL)
+	if tab, ok := r.mainTabFor(ctx, domain.Peer{Type: domain.PeerTypeChannel, ID: view.Channel.ID}); ok {
+		full.SetMainTab(tab)
+	}
 	r.applyChannelStatsCapability(full)
 	r.applyStarGiftsCountToChannelFull(ctx, view.Channel.ID, full)
 	userIDs := []int64{view.Channel.CreatorUserID, view.Self.UserID}
-	// 注：Bots 过滤实际会返回群内 bot（TestGroupBotRPCShape 覆盖），这里据此富化 full.BotInfo。
-	// （此前审计误判为死代码，已由单测纠正——勿删。）
+	// Note: the Bots filter actually returns in-group bots (covered by TestGroupBotRPCShape), and
+	// full.BotInfo is enriched from it here. (An earlier audit misjudged this as dead code; a unit
+	// test corrected that -- do not delete.)
 	botInfo := r.channelFullBotInfo(ctx, userID, view.Channel.ID)
 	userIDs = append(userIDs, botInfo.userIDs...)
 	full.BotInfo = append(full.BotInfo, botInfo.botInfos...)
@@ -232,17 +244,28 @@ func (r *Router) onChannelsGetFullChannel(ctx context.Context, input tg.InputCha
 	if mono, ok := r.linkedMonoforumForChannelState(ctx, userID, view.Channel); ok {
 		chats = appendUniqueTGChats(chats, tgChannelChat(userID, mono, nil))
 	}
-	// 当前频道默认已由 tgChannelFull 处理；外部频道默认（以自己拥有的别的频道身份发言）需在此投影并
-	// 带上该频道对象，否则客户端拿不到默认 chip。
-	r.applyForeignDefaultSendAsToFull(ctx, userID, view, full, &chats)
+	// The current channel default is already handled by tgChannelFull; the external-channel
+	// default (posting as another channel one owns) must be projected here with that channel
+	// object attached, otherwise the client gets no default chip.
+	var defaultSendAsChannelID int64
+	if def := view.Dialog.DefaultSendAs; def != nil && def.Type == domain.PeerTypeChannel && def.ID != view.Channel.ID {
+		defaultSendAsChannelID = def.ID
+	}
 	canChangeInfo := channelMemberCanChangeInfo(view.Self)
+	viewerIsAdmin := channelMemberIsAdmin(view.Self)
+	viewerActive := view.Self.Status == domain.ChannelMemberActive
 	r.channelFullProjectionCache.StoreIfEpoch(userID, view.Channel.ID, channelFullProjection{
-		accessHash:    view.Channel.AccessHash,
-		canChangeInfo: canChangeInfo,
-		full:          *full,
-		chats:         append([]tg.ChatClass(nil), chats...),
-		userIDs:       userIDs,
+		accessHash:             view.Channel.AccessHash,
+		defaultSendAsChannelID: defaultSendAsChannelID,
+		canChangeInfo:          canChangeInfo,
+		viewerIsAdmin:          viewerIsAdmin,
+		viewerActive:           viewerActive,
+		full:                   *full,
+		chats:                  append([]tg.ChatClass(nil), chats...),
+		userIDs:                userIDs,
 	}, loadEpoch)
+	r.applyChannelFullBotCommands(ctx, userID, view.Channel.ID, viewerActive, viewerIsAdmin, full)
+	r.applyForeignDefaultSendAsToFull(ctx, userID, view, full, &chats)
 	if err := r.applyWelcomeMessagesToFullChat(ctx, view.Channel.ID, full); err != nil {
 		return nil, err
 	}
@@ -255,6 +278,7 @@ func (r *Router) onChannelsGetFullChannel(ctx context.Context, input tg.InputCha
 	// projection cache so a revoked badge cannot outlive the change by a cache TTL.
 	r.applyBotVerificationToChannelFull(ctx, view.Channel.ID, full)
 	r.applyAndroidChannelReactionEditorCompat(ctx, full, canChangeInfo)
+	r.applyGroupCallDefaultJoinAsToFull(ctx, userID, view.Channel.ID, full, &chats, &userIDs)
 	users := r.tgUsersForIDs(ctx, userID, userIDs)
 	r.applyPeerReadModels(ctx, userID, users, chats)
 	return &tg.MessagesChatFull{
@@ -262,6 +286,36 @@ func (r *Router) onChannelsGetFullChannel(ctx context.Context, input tg.InputCha
 		Chats:    chats,
 		Users:    users,
 	}, nil
+}
+
+// applyGroupCallDefaultJoinAsToFull projects the viewer's saved
+// phone.saveDefaultGroupCallJoinAs choice into channelFull.
+func (r *Router) applyGroupCallDefaultJoinAsToFull(ctx context.Context, userID, channelID int64, full *tg.ChannelFull, chats *[]tg.ChatClass, userIDs *[]int64) {
+	if full == nil {
+		return
+	}
+	peer, ok := r.groupCallDefaultJoinAs(ctx, userID, channelID)
+	if !ok {
+		return
+	}
+	tgPeerClass := tgPeer(peer)
+	if tgPeerClass == nil {
+		return
+	}
+	full.SetGroupcallDefaultJoinAs(tgPeerClass)
+	if peer.Type == domain.PeerTypeUser && userIDs != nil && peer.ID > 0 {
+		found := false
+		for _, id := range *userIDs {
+			if id == peer.ID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			*userIDs = append(*userIDs, peer.ID)
+		}
+	}
+	_ = chats
 }
 
 func (r *Router) applyWelcomeMessagesToFullChat(ctx context.Context, channelID int64, full tg.ChatFullClass) error {
@@ -337,6 +391,9 @@ func (r *Router) onChannelsGetSendAs(ctx context.Context, req *tg.ChannelsGetSen
 		}
 		chats = []tg.ChatClass{tgChannelChatForView(userID, view)}
 		owned, ownedErr := r.deps.Channels.ListSendAsChannels(ctx, userID)
+		if ownedErr != nil {
+			return nil, internalErr()
+		}
 		if req.ForPaidReactions {
 			// Paid reaction identities are self plus currently owned/postable
 			// broadcast channels. They are not message send-as candidates and do
@@ -356,21 +413,25 @@ func (r *Router) onChannelsGetSendAs(ctx context.Context, req *tg.ChannelsGetSen
 				}
 			}
 		} else {
-			// 以「当前频道/群本身」发言：广播频道自帖、匿名管理员等（canCurrentChannelSendAs 判定）。
+			if view.Channel.Broadcast || view.Self.AdminRights.Anonymous {
+				peers = nil
+			}
+			if view.Channel.Broadcast && view.Channel.SignatureProfiles && canSendAsForeignChannel(view) {
+				peers = append(peers, tg.SendAsPeer{Peer: &tg.PeerUser{UserID: userID}})
+			}
+			// Post as "the current channel/group itself": broadcast self-posts, anonymous admins, etc. (decided by canCurrentChannelSendAs).
 			if canCurrentChannelSendAs(view) {
 				peers = append(peers, tg.SendAsPeer{Peer: &tg.PeerChannel{ChannelID: view.Channel.ID}})
 			}
-			// 以「用户自己拥有的其它广播频道」身份在本群发言。非本群关联频道的个人频道需会员
-			// （premium_required，对齐官方：仅本群的 linked 讨论频道免会员），客户端据此置灰/引导开会员，
-			// 服务端在发送侧用 PremiumActiveAt 兜底门控。
-			if ownedErr == nil && len(owned) > 0 {
+			// Broadcast profile authors are free; in groups only linked or verified channels are exempt from Premium.
+			if len(owned) > 0 && (!view.Channel.Broadcast || view.Channel.SignatureProfiles && canSendAsForeignChannel(view)) {
 				extras := make([]domain.Channel, 0, len(owned))
 				for _, ch := range owned {
 					if ch.ID == 0 || ch.ID == view.Channel.ID {
 						continue
 					}
 					sendAs := tg.SendAsPeer{Peer: &tg.PeerChannel{ChannelID: ch.ID}}
-					if ch.ID != view.Channel.LinkedChatID {
+					if !view.Channel.Broadcast && !ch.Verified && ch.ID != view.Channel.LinkedChatID {
 						sendAs.PremiumRequired = true
 					}
 					peers = append(peers, sendAs)

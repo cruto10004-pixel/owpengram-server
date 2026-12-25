@@ -17,9 +17,9 @@ import (
 	"telesrv/internal/domain"
 )
 
-// BotFather 对话状态机：用户发给 BotFather 的每条私聊消息经 app/messages 的
-// responder hook 进入 OnPrivateMessage；用户消息已先行入库，这里只负责生成并
-// 写入 BotFather 的回复（完整 SendPrivateText 链路：双盒+事件+outbox 推送）。
+// BotFather dialog state machine: each private message a user sends to BotFather enters OnPrivateMessage via the
+// app/messages responder hook; the user's message has already been stored first, so here we only generate and
+// write BotFather's reply (the full SendPrivateText chain: both boxes + events + outbox push).
 
 const (
 	botFatherCmdNewBot         = "newbot"
@@ -34,15 +34,19 @@ const (
 	botFatherCmdSetInlineFB    = "setinlinefeedback"
 	botFatherCmdSetJoinGroups  = "setjoingroups"
 	botFatherCmdSetPrivacy     = "setprivacy"
+	botFatherCmdSetUserPic     = "setuserpic"
+	botFatherCmdDeleteBot      = "deletebot"
 	botFatherCmdSetLogin       = "setlogin"
 	botFatherCmdLoginInfo      = "logininfo"
 	botFatherCmdResetLogin     = "resetloginsecret"
+	botFatherCmdServerless     = "serverless"
 	botFatherCmdDone           = "done"
 
 	botFatherStepName     = "name"
 	botFatherStepUsername = "username"
 	botFatherStepChoose   = "choose"
 	botFatherStepValue    = "value"
+	botFatherStepConfirm  = "confirm"
 
 	botFatherDraftBotID       = "bot_id"
 	botFatherDraftBotUsername = "bot_username"
@@ -50,34 +54,51 @@ const (
 	maxTelegramLoginCommandsPerMessage = 32
 )
 
+// botFatherHelpText lists commands grouped by function like the official BotFather, rather than one flat long
+// table: the readability of /help in the client depends directly on this layout. Commands the official BotFather
+// has but this server does not (/setuserpic) are explicitly marked unsupported -- the help text does not promise
+// what cannot be done; the extra Telegram Login commands this server adds are listed in their own section, so
+// they do not mix with the official entries.
 func botFatherHelpText() string {
 	return `I can help you create and manage ` + branding.ProductName() + ` bots.
 
 You can control me by sending these commands:
 
 /newbot - create a new bot
-/mybots - list your bots
-/token - show a bot's token
-/revoke - revoke a bot's token
+/mybots - edit your bots
+
+Edit Bots
 /setname - change a bot's name
-/setdescription - change a bot's description
-/setabouttext - change a bot's about info
-/setcommands - change a bot's command list
+/setdescription - change bot description
+/setabouttext - change bot about info
+/setuserpic - change bot profile photo (not available on this server yet)
+/setcommands - change the list of commands
+/deletebot - delete a bot
+
+Bot Settings
+/token - get authorization token
+/revoke - revoke bot access token
 /setinline - toggle inline mode
 /setinlinegeo - toggle inline location requests
 /setinlinefeedback - change inline feedback settings
-/setjoingroups - toggle whether a bot can join groups
-/setprivacy - toggle a bot's group privacy mode
-/setlogin - configure Telegram Login allowed URLs and signing
+/setjoingroups - can your bot be added to groups?
+/setprivacy - toggle privacy mode in groups
+
+Telegram Login
+/setlogin - configure Telegram Login for a bot
 /logininfo - show a bot's Telegram Login configuration
 /resetloginsecret - rotate a bot's OIDC Client Secret
 /done - finish the active Telegram Login configuration
+
+Telegram Serverless
+/serverless - get a CLI access token for your bot's serverless project
+
 /cancel - cancel the current operation
 /help - show this message`
 }
 
-// botReply 是内置 service bot 的一条回复。ReplyMarkup 为可选 inline keyboard
-// 快照（@verifybot 的按钮式对话使用）；落库前经 domain.ValidateReplyMarkup 校验。
+// botReply is one reply from a built-in service bot. ReplyMarkup is an optional inline keyboard snapshot (used
+// by @verifybot's button dialog); it is validated via domain.ValidateReplyMarkup before being stored.
 type botReply struct {
 	Text        string
 	Entities    []domain.MessageEntity
@@ -85,10 +106,16 @@ type botReply struct {
 	Media       *domain.MessageMedia
 }
 
-// HandlesBot 报告该收件人是否为内置应答 bot（messages.BotResponder 实现）。
+// HandlesBot reports whether the recipient is a built-in responder bot (messages.BotResponder implementation).
 func (s *Service) HandlesBot(botUserID int64) bool {
 	if s == nil {
 		return false
+	}
+	if s.premium != nil && botUserID == s.premium.BotUserID() {
+		return true
+	}
+	if botUserID == gramsrvOperatorBotUserID && len(s.gramsrvOperators) > 0 && s.gramsrvFreezes != nil {
+		return true
 	}
 	switch botUserID {
 	case domain.VerifierBotUserID:
@@ -105,9 +132,10 @@ func (s *Service) HandlesBot(botUserID int64) bool {
 	}
 }
 
-// OnPrivateMessage 处理投递给内置 bot 的私聊消息（messages.BotResponder 实现）。
-// msg 是 bot 视角的收件 box 行。回复异步生成（不占用户 sendMessage 的 RPC
-// goroutine——官方 bot 回复本就异步到达），失败只记日志，绝不影响用户消息本身。
+// OnPrivateMessage handles private messages delivered to a built-in bot (messages.BotResponder implementation).
+// msg is the recipient box row from the bot's perspective. Replies are generated asynchronously (not occupying
+// the user's sendMessage RPC goroutine -- official bot replies arrive asynchronously anyway); a failure only logs
+// and never affects the user's message itself.
 func (s *Service) OnPrivateMessage(ctx context.Context, botUserID int64, msg domain.Message, session domain.ClientSessionMetadata) {
 	if s == nil || s.messages == nil || !s.HandlesBot(botUserID) {
 		return
@@ -127,14 +155,19 @@ func (s *Service) OnPrivateMessage(ctx context.Context, botUserID int64, msg dom
 		go s.respondAsVerify(userID, msg)
 	case domain.VerifierBotUserID:
 		go s.respondAsVerifier(userID, msg)
-	case domain.PremiumBotUserID:
-		go s.respondAsPremium(userID, msg)
+	case gramsrvOperatorBotUserID:
+		go s.respondAsGramsrvOperator(userID, msg.Body)
+	default:
+		if s.premium != nil && botUserID == s.premium.BotUserID() {
+			go s.respondAsPremium(botUserID, userID, msg, session)
+		}
 	}
 }
 
-// respondAsBotFather 生成并写入 BotFather 回复（OnPrivateMessage 在 goroutine 内调用）。
-// 按用户取条带锁串行：状态机 Get→modify→Upsert/Delete 的 RMW 因此原子、回复保序，
-// 不同用户并发不受影响。ctx 用 Background（脱离已返回的用户 RPC），限较长超时。
+// respondAsBotFather generates and writes the BotFather reply (called by OnPrivateMessage inside a goroutine).
+// Serialized per user by stripe lock: the state machine's Get->modify->Upsert/Delete RMW is therefore atomic and
+// replies stay ordered, while different users run concurrently unaffected. ctx uses Background (detached from the
+// already-returned user RPC) with a long timeout.
 func (s *Service) respondAsBotFather(userID int64, body string) {
 	mu := s.serviceBotReplyLock(domain.BotFatherUserID, userID)
 	mu.Lock()
@@ -173,8 +206,9 @@ func (s *Service) sendServiceBotReplyResult(ctx context.Context, botUserID, user
 	}
 	markup := reply.ReplyMarkup
 	if err := domain.ValidateReplyMarkup(markup); err != nil {
-		// 键盘校验必须先于落库（I9）：结构非法的 markup 绝不写库，但正文仍然发出
-		// ——用户至少收到提示文本，不会因为一颗坏按钮而完全失联。
+		// Keyboard validation must precede persistence (I9): a structurally invalid markup is never written to the
+		// store, but the body is still sent -- the user at least receives the prompt text and is not completely cut
+		// off by one bad button.
 		s.log.Error("service bot: invalid reply markup",
 			zap.Int64("bot_user_id", botUserID), zap.Int64("user_id", userID), zap.Error(err))
 		markup = nil
@@ -200,9 +234,9 @@ func (s *Service) sendServiceBotReplyResult(ctx context.Context, botUserID, user
 	return res, true
 }
 
-// botReplyRandomID 为服务端回复构造非零幂等键（(sender, random_id) 唯一索引）。
-// 所有服务 bot 回复按各自 sender 命名空间唯一——用
-// crypto/rand 取 64 位随机数（碰撞概率可忽略），熵源失败时退化为纳秒+单调序列。
+// botReplyRandomID constructs a non-zero idempotency key for a server reply (the (sender, random_id) unique index).
+// All service-bot replies are unique per their own sender namespace -- using crypto/rand for a 64-bit random number
+// (collision probability negligible), falling back to nanoseconds + a monotonic sequence when the entropy source fails.
 func (s *Service) botReplyRandomID() int64 {
 	if v, err := randomInt64(); err == nil && v != 0 {
 		return v
@@ -214,10 +248,11 @@ func (s *Service) botReplyRandomID() int64 {
 	return v
 }
 
-// botFatherGlobalCommands 是任何状态下都优先按命令处理的全局命令。其余以 "/"
-// 开头的文本（如 /empty、或粘贴的 "/start - Begin" 命令列表首行）在收值步骤里
-// 必须作为原始内容透传给状态机，否则 /setcommands 的 /empty 永不可达、且首行
-// 带斜杠的命令列表会被截成命令名 "start" 静默销毁整个流程。
+// botFatherGlobalCommands are global commands handled as commands in any state. Other text starting with "/" (such
+// as /empty, or the pasted first line of a "/start - Begin" command list) must be passed through to the state
+// machine as raw content during a value step; otherwise /setcommands' /empty would be unreachable, and a
+// slash-prefixed command list's first line would be truncated into the command name "start", silently destroying
+// the whole flow.
 var botFatherGlobalCommands = map[string]bool{
 	"start": true, "help": true, "cancel": true, botFatherCmdDone: true,
 	botFatherCmdNewBot: true, "mybots": true,
@@ -225,6 +260,7 @@ var botFatherGlobalCommands = map[string]bool{
 	botFatherCmdSetName: true, botFatherCmdSetDescription: true, botFatherCmdSetAbout: true,
 	botFatherCmdSetCommands: true, botFatherCmdSetInline: true, botFatherCmdSetInlineGeo: true,
 	botFatherCmdSetInlineFB: true, botFatherCmdSetJoinGroups: true, botFatherCmdSetPrivacy: true,
+	botFatherCmdSetUserPic: true, botFatherCmdDeleteBot: true,
 	botFatherCmdSetLogin: true, botFatherCmdLoginInfo: true, botFatherCmdResetLogin: true,
 }
 
@@ -235,8 +271,9 @@ func (s *Service) handleBotFather(ctx context.Context, userID int64, text string
 		s.log.Error("botfather: get chat state", zap.Int64("user_id", userID), zap.Error(err))
 		return internalReply()
 	}
-	// 命令拦截：仅当不在收值步骤、或文本是已知全局命令时，才走命令分发。收值步骤
-	// 下的非全局 "/..." 文本（/empty、命令列表首行）必须当原始值透传给状态机。
+	// Command interception: dispatch as a command only when not in a value step, or when the text is a known
+	// global command. Non-global "/..." text during a value step (/empty, a command list's first line) must be
+	// passed through to the state machine as a raw value.
 	if cmd, ok := parseBotCommand(text); ok {
 		inValueStep := found && state.Step == botFatherStepValue
 		if !inValueStep || botFatherGlobalCommands[cmd] {
@@ -244,8 +281,8 @@ func (s *Service) handleBotFather(ctx context.Context, userID int64, text string
 		}
 	}
 	if text == "" {
-		// 空白文本 / 贴纸 / 无 caption 媒体：有活动状态时回当前步骤提示，
-		// 无状态保持沉默（避免对任意非文本消息刷屏）。
+		// Blank text / sticker / captionless media: when there is an active state, return the current step prompt;
+		// when there is no state, stay silent (to avoid spamming on arbitrary non-text messages).
 		if !found {
 			return botReply{}
 		}
@@ -261,41 +298,63 @@ func (s *Service) handleBotFather(ctx context.Context, userID int64, text string
 		return s.handleNewBotUsername(ctx, state, text)
 	case state.Step == botFatherStepChoose:
 		return s.handleChooseBot(ctx, state, text)
+	case state.Step == botFatherStepConfirm:
+		return s.handleBotConfirm(ctx, state, text)
 	case state.Step == botFatherStepValue:
 		return s.handleSetValue(ctx, state, text)
 	default:
-		// 不可达的脏状态：清掉重来，避免用户被卡死。
+		// Unreachable dirty state: clear it and start over, so the user is not stuck.
 		_ = s.bots.DeleteBotChatState(ctx, domain.BotFatherUserID, userID)
 		return botReply{Text: "Something went wrong, I forgot what we were doing. Send /help for a list of commands."}
 	}
 }
 
-// pickerCommands 是「先选 bot」的命令集（choose step 后按命令分流）。
+// pickerCommands is the set of "choose a bot first" commands (after the choose step, dispatch by command).
 var pickerPrompts = map[string]string{
-	botFatherCmdToken:          "Choose a bot to generate a token for. Send the bot's username:",
+	botFatherCmdToken:          "Choose a bot to get Bot API access token.",
 	botFatherCmdRevoke:         "Choose a bot to revoke the token of. Send the bot's username:",
-	botFatherCmdSetName:        "Choose a bot to change the name of. Send the bot's username:",
-	botFatherCmdSetDescription: "Choose a bot to change the description of. Send the bot's username:",
-	botFatherCmdSetAbout:       "Choose a bot to change the about info of. Send the bot's username:",
-	botFatherCmdSetCommands:    "Choose a bot to change the command list of. Send the bot's username:",
-	botFatherCmdSetInline:      "Choose a bot to change inline mode for. Send the bot's username:",
-	botFatherCmdSetInlineGeo:   "Choose a bot to change inline location requests for. Send the bot's username:",
-	botFatherCmdSetJoinGroups:  "Choose a bot to configure group joining for. Send the bot's username:",
-	botFatherCmdSetPrivacy:     "Choose a bot to configure group privacy for. Send the bot's username:",
+	botFatherCmdSetName:        "Choose a bot to change name.",
+	botFatherCmdSetDescription: "Choose a bot to change description.",
+	botFatherCmdSetAbout:       "Choose a bot to change the about section.",
+	botFatherCmdSetCommands:    "Choose a bot to change the list of commands.",
+	botFatherCmdSetInline:      "Choose a bot to change inline queries status.",
+	botFatherCmdSetInlineGeo:   "Choose a bot to change inline location request settings.",
+	botFatherCmdSetJoinGroups:  "Choose a bot to change group membership settings.",
+	botFatherCmdSetPrivacy:     "Choose a bot to change group messages settings.",
+	botFatherCmdDeleteBot:      "Choose a bot to delete. Send the bot's username:",
 	botFatherCmdSetLogin:       "Choose a bot to configure Telegram Login for. Send the bot's username:",
 	botFatherCmdLoginInfo:      "Choose a bot whose Telegram Login configuration you want to inspect:",
 	botFatherCmdResetLogin:     "Choose a bot whose OIDC Client Secret you want to rotate:",
 }
 
-// startBotPicker 列出 owner 的 bot 并进入 choose step（所有需先选 bot 的命令共用）。
+// startBotPicker lists the owner's bots and enters the choose step (shared by all commands that first require
+// choosing a bot). Each bot is rendered as an @username text button in a reply keyboard (below the input box, not
+// a message attachment); tapping it sends the client the username, which goes through exactly the same
+// manual-entry path as handleChooseBot -- so no callback query is needed, and there is no forgeable/expirable
+// button data. The keyboard is single_use: selecting one collapses it automatically.
 func (s *Service) startBotPicker(ctx context.Context, userID int64, cmd string) botReply {
-	usernames, err := s.ownedBotUsernames(ctx, userID)
+	owned, err := s.ownedBots(ctx, userID)
 	if err != nil {
 		s.log.Error("botfather: list bots", zap.Int64("user_id", userID), zap.Error(err))
 		return internalReply()
 	}
-	if len(usernames) == 0 {
+	if len(owned) == 0 {
+		// Do not clear state here: with no bots at all, the only thing that could be pending is a /newbot draft, so
+		// leave it for the user to continue creating (bot-level steps will fail when they re-check owner themselves
+		// and clean up on their own).
 		return botReply{Text: "You don't have any bots yet. Use /newbot to create one."}
+	}
+	// /setinlinegeo only makes sense for bots with inline mode enabled, so the keyboard also lists only those bots.
+	if cmd == botFatherCmdSetInlineGeo {
+		owned = botFatherInlineBots(owned)
+		if len(owned) == 0 {
+			// If the command cannot start, the pending step must be cleared: otherwise, after the user sees "no
+			// inline bot", the next text they casually send would be executed as that prior command's step input --
+			// for example /setname's value collection would write that text as the bot name, or /deletebot's confirm
+			// would still be awaiting confirmation.
+			s.clearState(ctx, userID)
+			return botReply{Text: "You don't have any bots with inline mode enabled. Use /setinline to enable it first."}
+		}
 	}
 	if err := s.bots.UpsertBotChatState(ctx, domain.BotChatState{
 		BotUserID: domain.BotFatherUserID,
@@ -306,10 +365,63 @@ func (s *Service) startBotPicker(ctx context.Context, userID int64, cmd string) 
 		s.log.Error("botfather: save chat state", zap.Int64("user_id", userID), zap.Error(err))
 		return internalReply()
 	}
-	return botReply{Text: pickerPrompts[cmd] + "\n\n@" + strings.Join(usernames, "\n@")}
+	reply := botReply{Text: pickerPrompts[cmd]}
+	var buttons []domain.MarkupButton
+	for _, b := range owned {
+		if b.user.Username == "" {
+			continue
+		}
+		buttons = append(buttons, domain.MarkupButton{
+			Type: domain.MarkupButtonText,
+			Text: "@" + b.user.Username,
+		})
+	}
+	// Two per row: an owner usually has more than one bot, and two columns is half as tall as one.
+	var rows [][]domain.MarkupButton
+	for len(buttons) > 0 {
+		n := min(2, len(buttons))
+		rows = append(rows, buttons[:n])
+		buttons = buttons[n:]
+	}
+	if len(rows) > 0 {
+		reply.ReplyMarkup = &domain.MessageReplyMarkup{
+			Type:      domain.MessageReplyMarkupKeyboard,
+			Keyboard:  rows,
+			Resize:    true,
+			SingleUse: true,
+		}
+	}
+	return reply
 }
 
-// stepPrompt 返回当前对话步骤的引导文案（空输入兜底用）。
+// botFatherInlineBots keeps only bots with inline mode enabled (a non-empty placeholder means enabled).
+func botFatherInlineBots(owned []ownedBot) []ownedBot {
+	out := make([]ownedBot, 0, len(owned))
+	for _, b := range owned {
+		if b.profile.InlinePlaceholder != "" {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+// botFatherToggleKeyboard is a two-button Enable/Disable reply keyboard; tapping sends the corresponding text,
+// going through exactly the manual-entry path already supported by applyToggle/applySetInlineGeo.
+func botFatherToggleKeyboard() *domain.MessageReplyMarkup {
+	return &domain.MessageReplyMarkup{
+		Type: domain.MessageReplyMarkupKeyboard,
+		Keyboard: [][]domain.MarkupButton{
+			{
+				{Type: domain.MarkupButtonText, Text: "Enable"},
+				{Type: domain.MarkupButtonText, Text: "Disable"},
+			},
+		},
+		Resize:    true,
+		SingleUse: true,
+	}
+}
+
+// stepPrompt returns the guidance text for the current dialog step (used as the fallback for empty input).
 func (s *Service) stepPrompt(state domain.BotChatState) botReply {
 	switch {
 	case state.Command == botFatherCmdNewBot && state.Step == botFatherStepName:
@@ -317,7 +429,9 @@ func (s *Service) stepPrompt(state domain.BotChatState) botReply {
 	case state.Command == botFatherCmdNewBot && state.Step == botFatherStepUsername:
 		return botReply{Text: "Please send a username for your bot. It must end in `bot`. Or /cancel."}
 	case state.Step == botFatherStepChoose:
-		return botReply{Text: "Please send the username of one of your bots, or /cancel."}
+		return botReply{Text: "Tap one of the buttons above, or send the username of one of your bots, or /cancel."}
+	case state.Step == botFatherStepConfirm:
+		return botReply{Text: botDeleteConfirmPrompt(state.Draft[botFatherDraftBotUsername])}
 	case state.Step == botFatherStepValue:
 		return botReply{Text: valuePrompt(state.Command, state.Draft[botFatherDraftBotUsername])}
 	default:
@@ -378,44 +492,74 @@ func (s *Service) handleBotFatherCommand(ctx context.Context, userID int64, cmd 
 			return botReply{Text: "You don't have any bots yet. Use /newbot to create one."}
 		}
 		return botReply{Text: "Here are your bots:\n\n@" + strings.Join(usernames, "\n@")}
-	case botFatherCmdToken, botFatherCmdRevoke,
+	case botFatherCmdToken, botFatherCmdRevoke, botFatherCmdDeleteBot,
 		botFatherCmdSetName, botFatherCmdSetDescription, botFatherCmdSetAbout,
 		botFatherCmdSetCommands, botFatherCmdSetInline, botFatherCmdSetInlineGeo,
 		botFatherCmdSetJoinGroups, botFatherCmdSetPrivacy,
-		botFatherCmdSetLogin, botFatherCmdLoginInfo, botFatherCmdResetLogin:
+		botFatherCmdSetLogin, botFatherCmdLoginInfo, botFatherCmdResetLogin,
+		botFatherCmdServerless:
 		return s.startBotPicker(ctx, userID, cmd)
+	case "confirm":
+		return s.handleBotFatherConfirmCommand(ctx, userID)
 	case botFatherCmdSetInlineFB:
 		_ = s.bots.DeleteBotChatState(ctx, domain.BotFatherUserID, userID)
 		return botReply{Text: "Inline feedback settings are not supported yet. Use /setinline to enable or disable inline mode."}
+	case botFatherCmdSetUserPic:
+		_ = s.bots.DeleteBotChatState(ctx, domain.BotFatherUserID, userID)
+		return botReply{Text: "Sorry, changing a bot's profile photo is not supported on this server yet. Send /help for a list of commands."}
 	default:
 		return botReply{Text: "Unrecognized command. Say what? Send /help for a list of commands."}
 	}
 }
 
-// valuePrompts 是选中 bot 后、value step 的收值提示（按命令）。
+// valuePrompts is the value-collection prompt for the value step after a bot is selected (by command).
 func valuePrompt(cmd, username string) string {
 	switch cmd {
 	case botFatherCmdSetName:
-		return fmt.Sprintf("OK. Send me the new name for @%s.", username)
+		return "OK. Send me the new name for your bot."
 	case botFatherCmdSetDescription:
-		return fmt.Sprintf("OK. Send me the new description for @%s. People will see it on the bot's profile page, before they start a chat with it.", username)
+		return "OK. Send me the new description for the bot. People will see this description when they open a chat with your bot, in a block titled 'What can this bot do?'."
 	case botFatherCmdSetAbout:
-		return fmt.Sprintf("OK. Send me the new about text for @%s. People will see this text on the bot's profile page and it will be sent together with a link to your bot when they share it with someone.", username)
+		return "OK. Send me the new 'About' text. People will see this text on the bot's profile page and it will be sent together with a link to your bot when they share it with someone."
 	case botFatherCmdSetCommands:
-		return fmt.Sprintf("OK. Send me a list of commands for @%s. Please use this format:\n\ncommand1 - Description\ncommand2 - Another description\n\nSend /empty to clear the list.", username)
+		return "OK. Send me a list of commands for your bot. Please use this format:\n\ncommand1 - Description\ncommand2 - Another description\n\nSend /empty to keep the list empty."
 	case botFatherCmdSetInline:
-		return fmt.Sprintf("This will enable inline queries for @%s. Send me the placeholder text people will see after typing the bot username, or send /empty to disable inline mode.", username)
+		return fmt.Sprintf("This will enable inline queries for your bot. https://core.telegram.org/bots/inline. Use /empty to disable.\n\nTo enable inline mode, please send me the placeholder message for queries to your bot. People will see this placeholder whenever they type @%s in the message field – in any chat. Tell them what they can get from your bot (e.g., Search GIFs...).", username)
 	case botFatherCmdSetInlineGeo:
-		return fmt.Sprintf("Send 'enable' to allow @%s to receive location in inline queries, or 'disable' to turn it off.", username)
+		return fmt.Sprintf("If enabled, @%s will ask for permission to get the user's location each time they send a request.\n\nSend 'enable' or 'disable'.", username)
 	case botFatherCmdSetJoinGroups:
-		return fmt.Sprintf("Send 'enable' to allow @%s to be added to groups, or 'disable' to prevent it.", username)
+		return "'Enable' - bot can be added to groups.\n'Disable' - block group invitations, the bot can't be added to groups.\n\nSend 'enable' or 'disable'."
 	case botFatherCmdSetPrivacy:
-		return fmt.Sprintf("Send 'enable' to turn ON group privacy for @%s (it will only receive commands and replies), or 'disable' to let it receive all group messages.", username)
+		return "'Enable' - your bot will only receive messages that either start with the '/' symbol or mention the bot by username.\n'Disable' - your bot will receive all messages that people send to groups.\n\nSend 'enable' or 'disable'."
 	case botFatherCmdSetLogin:
 		return telegramLoginConfigurationPrompt(username)
 	default:
 		return "Send the new value, or /cancel."
 	}
+}
+
+func inlineGeoPrompt(username string, enabled bool) string {
+	status := "DISABLED"
+	if enabled {
+		status = "ENABLED"
+	}
+	return fmt.Sprintf("If enabled, @%s will ask for permission to get the user's location each time they send a request.\nCurrent value is: %s.", username, status)
+}
+
+func joinGroupsPrompt(allowed bool) string {
+	status := "DISABLED"
+	if allowed {
+		status = "ENABLED"
+	}
+	return fmt.Sprintf("'Enable' - bot can be added to groups.\n'Disable' - block group invitations, the bot can't be added to groups.\nCurrent status is: %s", status)
+}
+
+func privacyPrompt(enabled bool) string {
+	status := "DISABLED"
+	if enabled {
+		status = "ENABLED"
+	}
+	return fmt.Sprintf("'Enable' - your bot will only receive messages that either start with the '/' symbol or mention the bot by username.\n'Disable' - your bot will receive all messages that people send to groups.\nCurrent status is: %s", status)
 }
 
 func (s *Service) handleNewBotName(ctx context.Context, state domain.BotChatState, name string) botReply {
@@ -445,7 +589,7 @@ func (s *Service) handleNewBotUsername(ctx context.Context, state domain.BotChat
 		_ = s.bots.DeleteBotChatState(ctx, domain.BotFatherUserID, state.UserID)
 		return botReply{Text: fmt.Sprintf("That I cannot do. You have reached the limit of %d bots per account.", domain.MaxBotsPerOwner)}
 	case errors.Is(err, domain.ErrBotNameInvalid):
-		// name 步已校验，这里只可能是脏状态；重新走 name 步。
+		// The name step already validated; this can only be dirty state; re-run the name step.
 		state.Step = botFatherStepName
 		if err := s.bots.UpsertBotChatState(ctx, state); err != nil {
 			s.log.Error("botfather: save chat state", zap.Int64("user_id", state.UserID), zap.Error(err))
@@ -460,7 +604,15 @@ func (s *Service) handleNewBotUsername(ctx context.Context, state domain.BotChat
 		s.log.Error("botfather: delete chat state", zap.Int64("user_id", state.UserID), zap.Error(err))
 	}
 	head := fmt.Sprintf("Done! Congratulations on your new bot. You will find it at %s.\n\nUse this token to access the HTTP API:\n", s.publicURL(u.Username))
-	return tokenReply(head, token, "\n\nKeep your token secure and store it safely, it can be used by anyone to control your bot.")
+	return tokenReply(head, token, s.botAPIHint()+"\n\nKeep your token secure and store it safely, it can be used by anyone to control your bot.")
+}
+
+// botAPIHint names this server's Bot API base URL, when one is configured.
+func (s *Service) botAPIHint() string {
+	if s.botAPIURL == "" {
+		return ""
+	}
+	return "\n\nBot API on this server: " + s.botAPIURL + "/bot<token>/<method>"
 }
 
 func (s *Service) handleChooseBot(ctx context.Context, state domain.BotChatState, text string) botReply {
@@ -480,6 +632,12 @@ func (s *Service) handleChooseBot(ctx context.Context, state domain.BotChatState
 	if chosen == nil {
 		return botReply{Text: "I don't see that bot among yours. Send the username of one of your bots, or /cancel."}
 	}
+	return s.applyBotChoice(ctx, state, *chosen)
+}
+
+// applyBotChoice is the single entry point that executes the command for the choose step after the bot is
+// confirmed to belong to that user -- both direct username entry and tapping the @username button go through here.
+func (s *Service) applyBotChoice(ctx context.Context, state domain.BotChatState, chosen domain.User) botReply {
 	switch state.Command {
 	case botFatherCmdToken:
 		defer s.clearState(ctx, state.UserID)
@@ -490,15 +648,27 @@ func (s *Service) handleChooseBot(ctx context.Context, state domain.BotChatState
 			}
 			return internalReply()
 		}
-		head := fmt.Sprintf("You can use this token to access the HTTP API for @%s:\n", chosen.Username)
-		return tokenReply(head, domain.FormatBotToken(chosen.ID, profile.TokenSecret), "\n\nKeep your token secure and store it safely, it can be used by anyone to control your bot.")
+		head := "You can use this token to access HTTP API:\n"
+		return tokenReply(head, domain.FormatBotToken(chosen.ID, profile.TokenSecret), s.botAPIHint()+"\n\nFor a description of the Bot API, see this page: https://core.telegram.org/bots/api")
+	case botFatherCmdServerless:
+		defer s.clearState(ctx, state.UserID)
+		if s.serverless == nil {
+			return botReply{Text: "Telegram Serverless is not enabled on this server."}
+		}
+		token, err := s.serverless.ProvisionServerless(ctx, chosen.ID)
+		if err != nil {
+			s.log.Error("botfather: provision serverless", zap.Int64("bot_user_id", chosen.ID), zap.Error(err))
+			return internalReply()
+		}
+		head := fmt.Sprintf("Telegram Serverless is on for @%s. Use this CLI access token with the tgcloud CLI:\n", chosen.Username)
+		return tokenReply(head, token, "\n\nPoint the CLI at this server with TG_CLOUD_API_URL, then run \"npx tgcloud push\". Keep the token secret.")
 	case botFatherCmdRevoke:
 		defer s.clearState(ctx, state.UserID)
 		token, err := s.RevokeBotToken(ctx, state.UserID, chosen.ID)
 		switch {
 		case errors.Is(err, domain.ErrBotSessionsNotRevoked):
-			// token 已换（旧 token 不可再登录），但未能终止已建立的 session——
-			// 诚实告知用户重试，不谎称已止血。
+			// The token has been changed (the old token can no longer log in), but established sessions could not
+			// be terminated -- honestly tell the user to retry, rather than falsely claiming the bleeding has stopped.
 			head := fmt.Sprintf("Token for @%s has been changed, so the old token can no longer log in. But I couldn't terminate sessions that are already logged in — please run /revoke again to make sure they're cut off. New token:\n", chosen.Username)
 			return tokenReply(head, token, "\n\nKeep your token secure and store it safely, it can be used by anyone to control your bot.")
 		case err != nil:
@@ -565,7 +735,7 @@ func (s *Service) handleChooseBot(ctx context.Context, state domain.BotChatState
 	case botFatherCmdSetName, botFatherCmdSetDescription, botFatherCmdSetAbout,
 		botFatherCmdSetCommands, botFatherCmdSetInline, botFatherCmdSetInlineGeo,
 		botFatherCmdSetJoinGroups, botFatherCmdSetPrivacy:
-		// 选中 bot 后进入收值 step，把目标 bot 暂存进 Draft。
+		// After selecting a bot, enter the value step and stash the target bot in Draft.
 		state.Step = botFatherStepValue
 		if state.Draft == nil {
 			state.Draft = map[string]string{}
@@ -576,14 +746,117 @@ func (s *Service) handleChooseBot(ctx context.Context, state domain.BotChatState
 			s.log.Error("botfather: save chat state", zap.Int64("user_id", state.UserID), zap.Error(err))
 			return internalReply()
 		}
-		return botReply{Text: valuePrompt(state.Command, chosen.Username)}
+		switch state.Command {
+		case botFatherCmdSetInlineGeo, botFatherCmdSetJoinGroups, botFatherCmdSetPrivacy:
+			profile, found, err := s.bots.GetBot(ctx, chosen.ID)
+			if err != nil {
+				s.log.Error("botfather: get bot settings", zap.Int64("bot_user_id", chosen.ID), zap.Error(err))
+				return internalReply()
+			}
+			if !found {
+				s.clearState(ctx, state.UserID)
+				return botReply{Text: "That bot is no longer available."}
+			}
+			reply := botReply{ReplyMarkup: botFatherToggleKeyboard()}
+			switch state.Command {
+			case botFatherCmdSetInlineGeo:
+				reply.Text = inlineGeoPrompt(chosen.Username, profile.InlineGeo)
+			case botFatherCmdSetJoinGroups:
+				reply.Text = joinGroupsPrompt(!profile.Nochats)
+			default:
+				// When privacy mode is on, the bot only sees commands/replies, i.e. profile.ChatHistory=false.
+				reply.Text = privacyPrompt(!profile.ChatHistory)
+			}
+			return reply
+		default:
+			return botReply{Text: valuePrompt(state.Command, chosen.Username)}
+		}
+	case botFatherCmdDeleteBot:
+		// Deleting a bot is irreversible and terminates all its sessions, so stop at the confirm step first: only an
+		// explicit confirmation word proceeds; an accidentally triggered username/empty message returns to the same
+		// confirmation prompt.
+		state.Step = botFatherStepConfirm
+		if state.Draft == nil {
+			state.Draft = map[string]string{}
+		}
+		state.Draft[botFatherDraftBotID] = strconv.FormatInt(chosen.ID, 10)
+		state.Draft[botFatherDraftBotUsername] = chosen.Username
+		if err := s.bots.UpsertBotChatState(ctx, state); err != nil {
+			s.log.Error("botfather: save chat state", zap.Int64("user_id", state.UserID), zap.Error(err))
+			return internalReply()
+		}
+		return botReply{Text: botDeleteConfirmPrompt(chosen.Username)}
 	default:
 		s.clearState(ctx, state.UserID)
 		return internalReply()
 	}
 }
 
-// handleSetValue 处理选中 bot 后的收值步骤（/setname 等）。
+// handleBotFatherConfirmCommand handles an explicit /confirm (it does not guess when there is no active confirm step).
+func (s *Service) handleBotFatherConfirmCommand(ctx context.Context, userID int64) botReply {
+	state, found, err := s.bots.GetBotChatState(ctx, domain.BotFatherUserID, userID)
+	if err != nil {
+		s.log.Error("botfather: get chat state", zap.Int64("user_id", userID), zap.Error(err))
+		return internalReply()
+	}
+	if !found || state.Step != botFatherStepConfirm {
+		return botReply{Text: "There is nothing to confirm right now. Send /help for a list of commands."}
+	}
+	return s.handleBotConfirm(ctx, state, "confirm")
+}
+
+func botDeleteConfirmPrompt(username string) string {
+	return fmt.Sprintf("Are you sure you want to delete @%s? This cannot be undone: the token stops working and every session of the bot is terminated.\n\nSend `confirm` to proceed, or /cancel.", username)
+}
+
+// handleBotConfirm handles the confirmation step of an irreversible operation (currently only /deletebot). Only an
+// explicit confirmation word acts: any other input returns to the same confirmation prompt, so accidentally touched
+// messages are not treated as confirmation.
+func (s *Service) handleBotConfirm(ctx context.Context, state domain.BotChatState, text string) botReply {
+	if state.Command != botFatherCmdDeleteBot {
+		s.clearState(ctx, state.UserID)
+		return internalReply()
+	}
+	username := state.Draft[botFatherDraftBotUsername]
+	switch strings.ToLower(strings.TrimSpace(text)) {
+	case "confirm", "yes", "delete":
+	default:
+		return botReply{Text: botDeleteConfirmPrompt(username)}
+	}
+	botID, _ := strconv.ParseInt(state.Draft[botFatherDraftBotID], 10, 64)
+	if botID == 0 || username == "" {
+		s.clearState(ctx, state.UserID)
+		return botReply{Text: "Something went wrong, I forgot which bot we were deleting. Send /deletebot to start again."}
+	}
+	// Defensive owner re-check (the state is server-stored; normally it is already an owned bot).
+	if owns, err := s.OwnsBot(ctx, state.UserID, botID); err != nil {
+		s.log.Error("botfather: owns bot", zap.Int64("bot_user_id", botID), zap.Error(err))
+		return internalReply()
+	} else if !owns {
+		s.clearState(ctx, state.UserID)
+		return botReply{Text: "That bot is no longer available."}
+	}
+	// DeleteBot first revokes sessions and then deletes the account: if revocation fails nothing was deleted, so be honest about it and keep the state for the user to retry.
+	if _, err := s.DeleteBot(ctx, botID); err != nil {
+		switch {
+		case errors.Is(err, domain.ErrBotSessionsNotRevoked):
+			return botReply{Text: fmt.Sprintf("I couldn't delete @%s because I couldn't terminate the sessions it is already logged into. Nothing was deleted — please run /deletebot again in a moment.", username)}
+		case errors.Is(err, domain.ErrBotDeletionUnsupported):
+			s.clearState(ctx, state.UserID)
+			return botReply{Text: "Sorry, deleting bots is not supported on this server."}
+		case errors.Is(err, domain.ErrBotNotFound):
+			s.clearState(ctx, state.UserID)
+			return botReply{Text: "That bot is no longer available."}
+		default:
+			s.log.Error("botfather: delete bot", zap.Int64("bot_user_id", botID), zap.Error(err))
+			return internalReply()
+		}
+	}
+	s.clearState(ctx, state.UserID)
+	return botReply{Text: fmt.Sprintf("Success! @%s has been deleted. Its token no longer works and all of its sessions have been terminated.", username)}
+}
+
+// handleSetValue handles the value-collection step after a bot is selected (/setname etc.).
 func (s *Service) handleSetValue(ctx context.Context, state domain.BotChatState, text string) botReply {
 	botID, _ := strconv.ParseInt(state.Draft[botFatherDraftBotID], 10, 64)
 	username := state.Draft[botFatherDraftBotUsername]
@@ -591,7 +864,7 @@ func (s *Service) handleSetValue(ctx context.Context, state domain.BotChatState,
 		s.clearState(ctx, state.UserID)
 		return botReply{Text: "Something went wrong, I forgot which bot we were editing. Send /help."}
 	}
-	// 防御性复核 owner（状态是服务端存的，正常已是 owned bot）。
+	// Defensive owner re-check (the state is server-stored; normally it is already an owned bot).
 	if owns, err := s.OwnsBot(ctx, state.UserID, botID); err != nil {
 		s.log.Error("botfather: owns bot", zap.Int64("bot_user_id", botID), zap.Error(err))
 		return internalReply()
@@ -607,13 +880,13 @@ func (s *Service) handleSetValue(ctx context.Context, state domain.BotChatState,
 	switch state.Command {
 	case botFatherCmdSetName:
 		_, err = s.SetBotInfo(ctx, botID, domain.BotInfoUpdate{SetName: true, Name: text})
-		reply = okReply(err, fmt.Sprintf("Success! Name updated for @%s.", username), "Sorry, that name is invalid. Please try a different one.")
+		reply = okReply(err, "Success! Name updated. /help", "Sorry, that name is invalid. Please try a different one.")
 	case botFatherCmdSetDescription:
 		_, err = s.SetBotInfo(ctx, botID, domain.BotInfoUpdate{SetDescription: true, Description: text})
-		reply = okReply(err, "Success! Description updated.", "Sorry, that description is too long.")
+		reply = okReply(err, "Success! Description updated. You will be able to see the changes within a few minutes. /help", "Sorry, that description is too long.")
 	case botFatherCmdSetAbout:
 		_, err = s.SetBotInfo(ctx, botID, domain.BotInfoUpdate{SetAbout: true, About: text})
-		reply = okReply(err, "Success! About section updated.", "Sorry, that about text is too long.")
+		reply = okReply(err, "Success! About section updated. /help", "Sorry, that about text is too long.")
 	case botFatherCmdSetCommands:
 		reply, err = s.applySetCommands(ctx, botID, text)
 	case botFatherCmdSetInline:
@@ -631,7 +904,7 @@ func (s *Service) handleSetValue(ctx context.Context, state domain.BotChatState,
 		return internalReply()
 	}
 	if err != nil {
-		// 校验类错误已转成提示文案；非校验错误内部已记日志。保留 state 让用户重试。
+		// Validation errors have already been turned into prompt text; non-validation errors are logged internally. Keep the state so the user can retry.
 		if reply.Text == "" {
 			return internalReply()
 		}
@@ -641,7 +914,18 @@ func (s *Service) handleSetValue(ctx context.Context, state domain.BotChatState,
 	return reply
 }
 
-// applySetCommands 解析多行 "command - Description"（/empty 清空）并写入。
+// botFatherCommandListInvalidText is /setcommands' unified rejection text: format errors and invalid content
+// (non-compliant command names/descriptions) are the same thing to the user -- resend a compliant list or /empty.
+func botFatherCommandListInvalidText() string {
+	return `Sorry, the list of commands is invalid. Please use this format:
+
+command1 - Description
+command2 - Another description
+
+You can also send /empty to clear the list or keep it empty.`
+}
+
+// applySetCommands parses multi-line "command - Description" (/empty clears) and writes it.
 func (s *Service) applySetCommands(ctx context.Context, botID int64, text string) (botReply, error) {
 	var commands []domain.BotCommand
 	if strings.TrimSpace(text) != "/empty" {
@@ -652,7 +936,7 @@ func (s *Service) applySetCommands(ctx context.Context, botID int64, text string
 			}
 			cmd, desc, ok := strings.Cut(line, "-")
 			if !ok {
-				return botReply{Text: "Invalid format. Each line must be: command - Description. Try again or /cancel."}, domain.ErrBotCommandInvalid
+				return botReply{Text: botFatherCommandListInvalidText()}, domain.ErrBotCommandInvalid
 			}
 			commands = append(commands, domain.BotCommand{
 				Command:     strings.TrimSpace(cmd),
@@ -661,12 +945,12 @@ func (s *Service) applySetCommands(ctx context.Context, botID int64, text string
 		}
 	}
 	if _, err := s.SetBotCommands(ctx, botID, commands); err != nil {
-		return botReply{Text: "Invalid command list. Each command must be 1-32 chars (letters, digits, underscores) with a non-empty description. Try again or /cancel."}, err
+		return botReply{Text: botFatherCommandListInvalidText()}, err
 	}
 	return botReply{Text: "Success! Command list updated. /help"}, nil
 }
 
-// applySetInline 写入 inline placeholder；/empty 清空并关闭 inline mode。
+// applySetInline writes the inline placeholder; /empty clears it and disables inline mode.
 func (s *Service) applySetInline(ctx context.Context, botID int64, text string) (botReply, error) {
 	placeholder := strings.TrimSpace(text)
 	if placeholder == "/empty" {
@@ -695,11 +979,11 @@ func (s *Service) applySetInlineGeo(ctx context.Context, botID int64, text strin
 		s.log.Error("botfather: set inline geo", zap.Int64("bot_user_id", botID), zap.Error(err))
 		return botReply{}, err
 	}
-	state := "disabled"
+	state := "DISABLED"
 	if enabled {
-		state = "enabled"
+		state = "ENABLED"
 	}
-	return botReply{Text: fmt.Sprintf("Success! Inline location requests are now %s.", state)}, nil
+	return botReply{Text: fmt.Sprintf("Success! Inline location request settings updated. New status is %s /help", state)}, nil
 }
 
 func telegramLoginConfigurationPrompt(username string) string {
@@ -962,7 +1246,7 @@ func (s *Service) applyTelegramLoginConfiguration(ctx context.Context, botID int
 	return botReply{Text: telegramLoginConfigurationPrompt(username)}, domain.ErrTelegramLoginRequestInvalid
 }
 
-// applyToggle 解析 enable/disable 并设置 joingroups（join=true）或 privacy（join=false）。
+// applyToggle parses enable/disable and sets joingroups (join=true) or privacy (join=false).
 func (s *Service) applyToggle(ctx context.Context, botID int64, text string, join bool) (botReply, error) {
 	var on bool
 	switch strings.ToLower(strings.TrimSpace(text)) {
@@ -983,18 +1267,14 @@ func (s *Service) applyToggle(ctx context.Context, botID int64, text string, joi
 		s.log.Error("botfather: apply toggle", zap.Int64("bot_user_id", botID), zap.Bool("join", join), zap.Error(err))
 		return botReply{}, err
 	}
-	what := "Group privacy"
-	if join {
-		what = "Group joining"
-	}
 	state := "disabled"
 	if on {
 		state = "enabled"
 	}
-	return botReply{Text: fmt.Sprintf("Success! %s is now %s.", what, state)}, nil
+	return botReply{Text: fmt.Sprintf("Success! The new status is: %s. /help", strings.ToUpper(state))}, nil
 }
 
-// okReply 把 service 调用结果转成提示：err==nil 回成功，否则回校验失败提示。
+// okReply turns a service call result into a prompt: err==nil returns success, otherwise returns the validation-failure prompt.
 func okReply(err error, ok, fail string) botReply {
 	if err != nil {
 		return botReply{Text: fail}
@@ -1002,7 +1282,7 @@ func okReply(err error, ok, fail string) botReply {
 	return botReply{Text: ok}
 }
 
-// clearState 删除 BotFather 对话状态（忽略错误，仅记日志）。
+// clearState deletes the BotFather dialog state (errors ignored, only logged).
 func (s *Service) clearState(ctx context.Context, userID int64) {
 	if err := s.bots.DeleteBotChatState(ctx, domain.BotFatherUserID, userID); err != nil {
 		s.log.Error("botfather: delete chat state", zap.Int64("user_id", userID), zap.Error(err))
@@ -1060,8 +1340,8 @@ func (s *Service) ownedBotUsernames(ctx context.Context, ownerUserID int64) ([]s
 	return out, nil
 }
 
-// tokenReply 拼装带 code entity 的 token 消息（全 ASCII 文本，offset 按字节即按
-// UTF-16 code unit 成立）。
+// tokenReply assembles a token message with a code entity (all-ASCII text, so the offset equals both the byte
+// and UTF-16 code unit offset).
 func tokenReply(head, token, tail string) botReply {
 	return botReply{
 		Text: head + token + tail,
@@ -1075,7 +1355,7 @@ func internalReply() botReply {
 	return botReply{Text: "Something went wrong on my side. Please try again later."}
 }
 
-// parseBotCommand 解析行首 "/cmd"（容忍 "/cmd@BotFather" 与尾随参数），返回小写命令名。
+// parseBotCommand parses a leading "/cmd" (tolerating "/cmd@BotFather" and trailing arguments) and returns the lowercased command name.
 func parseBotCommand(text string) (string, bool) {
 	if !strings.HasPrefix(text, "/") {
 		return "", false

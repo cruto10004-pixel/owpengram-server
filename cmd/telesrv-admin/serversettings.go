@@ -1,20 +1,11 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"io"
-	"net"
 	"net/http"
-	"os"
 	"path/filepath"
-	"runtime"
-	"strconv"
 	"strings"
-	"time"
-
-	"github.com/redis/go-redis/v9"
 
 	"telesrv/internal/admin"
 	"telesrv/internal/domain"
@@ -44,11 +35,11 @@ func (s *server) serverSecretsWrite(handler http.HandlerFunc) http.Handler {
 
 // serverCommandResult builds the same admin.CommandResult shape every other
 // action returns, without going through internal/admin's runCommand +
-// Postgres audit log: everything in this file operates on local files (the
-// identity.json store and .env) or probes local services, so there is no
-// admin_commands row to write. The actor/reason are still in meta for
-// structured logging if that's ever added; today they are simply not
-// persisted anywhere.
+// Postgres audit log: everything in this file operates on local files/
+// processes directly (see routes() in server.go for why), so there is no
+// owpengram-server-side admin_commands row to write. The actor/reason are
+// still in meta for structured logging if that's ever added; today they are
+// simply not persisted anywhere.
 func serverCommandResult(meta admin.CommandMeta, action string, err error, message string, details map[string]any) admin.CommandResult {
 	status := "completed"
 	errText := ""
@@ -72,17 +63,16 @@ func serverCommandResult(meta admin.CommandMeta, action string, err error, messa
 
 // --- identity (name/description/icon) ---------------------------------
 
-// serverIdentityAPIResponse extends identity.Info's raw fields with the three
-// *effective* fallback templates -- s.cfg's WelcomeMessage{Phone,Email}Default
-// and LoginCodeMessageDefault, i.e. this admin process's own reading of the
-// TELESRV_WELCOME_MESSAGE_*_TEMPLATE / TELESRV_LOGIN_CODE_MESSAGE_TEMPLATE
-// env vars (themselves defaulting to the compiled-in copies), which matches
-// what the telesrv server falls back to whenever the panel override is unset,
-// as long as both processes share the same .env (see
-// uiConfig.WelcomeMessagePhoneDefault's doc comment). The panel needs both:
-// the raw override (possibly empty) to know whether a field is "explicitly
-// set", and the default text to show as "(using default: ...)" / to restore
-// on Reset.
+// serverIdentityAPIResponse extends identity.Info's raw fields with the two
+// *effective* fallback welcome-message templates -- s.cfg's
+// WelcomeMessage{Phone,Email}Default, i.e. this admin process's own reading
+// of TELESRV_WELCOME_MESSAGE_*_TEMPLATE (env var, itself defaulting to the
+// compiled-in copy), which matches what owpengram-server falls back to
+// whenever the panel override is unset, as long as both processes share the
+// same .env (see uiConfig.WelcomeMessagePhoneDefault's doc comment). The
+// panel needs both: the raw override (possibly empty) to know whether a
+// field is "explicitly set", and the default text to show as "(using
+// default: ...)" / to restore on Reset.
 type serverIdentityAPIResponse struct {
 	identity.Info
 	DefaultWelcomeMessagePhoneTemplate string `json:"default_welcome_message_phone_template"`
@@ -253,8 +243,6 @@ func (s *server) handleSetLoginCodeMessageTemplateAPI(w http.ResponseWriter, r *
 	writeJSON(w, http.StatusOK, serverCommandResult(meta, "server.set_login_code_message_template", err, "login-code message template updated", details))
 }
 
-// --- server icon upload/remove -------------------------------------------
-
 var allowedServerIconExts = map[string]bool{
 	".png": true, ".jpg": true, ".jpeg": true, ".webp": true, ".gif": true,
 }
@@ -338,6 +326,35 @@ func (s *server) handleRemoveServerIconAPI(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, serverCommandResult(meta, "server.remove_icon", err, "server icon removed", nil))
 }
 
+// --- first-run setup wizard ----------------------------------------------
+
+type completeSetupAPIRequest struct {
+	CommandID string `json:"command_id"`
+	Reason    string `json:"reason"`
+	Confirm   bool   `json:"confirm"`
+}
+
+// handleCompleteSetupAPI is the wizard's last step: removes the
+// identity.Store setup-pending marker so /api/session stops telling the
+// frontend to show it. Everything the wizard actually configures (identity,
+// .env, the operator account) is already saved as the operator moves
+// through it via the same actions Server Settings/Operators use outside the
+// wizard -- this action only marks that the walkthrough happened, so it
+// never fails partway through something worth retrying.
+func (s *server) handleCompleteSetupAPI(w http.ResponseWriter, r *http.Request) {
+	var body completeSetupAPIRequest
+	if !decodeAction(w, r, &body) {
+		return
+	}
+	meta := s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "complete-setup")
+	if meta.DryRun {
+		writeJSON(w, http.StatusOK, serverCommandResult(meta, "server.complete_setup", nil, "setup completion validated", nil))
+		return
+	}
+	err := s.identity.MarkSetupComplete()
+	writeJSON(w, http.StatusOK, serverCommandResult(meta, "server.complete_setup", err, "setup marked complete", nil))
+}
+
 // --- .env editing --------------------------------------------------------
 
 func (s *server) handleServerEnvAPI(w http.ResponseWriter, r *http.Request) {
@@ -367,9 +384,6 @@ type updateServerEnvAPIRequest struct {
 	Values    map[string]string `json:"values"`
 }
 
-// handleUpdateServerEnvAPI writes only the keys handed over (preserving every
-// untouched .env value), then tells the operator the server needs a restart
-// to pick them up -- telesrv loads its config once at startup.
 func (s *server) handleUpdateServerEnvAPI(w http.ResponseWriter, r *http.Request) {
 	if s.productionMode() {
 		writeAPIError(w, http.StatusForbidden, "the .env editor is disabled in production mode")
@@ -382,145 +396,90 @@ func (s *server) handleUpdateServerEnvAPI(w http.ResponseWriter, r *http.Request
 	meta := s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "update-server-env")
 	details := map[string]any{"keys_changed": len(body.Values)}
 	if meta.DryRun {
-		writeJSON(w, http.StatusOK, serverCommandResult(meta, "server.update_env", nil, "would update .env -- takes effect on telesrv restart", details))
+		writeJSON(w, http.StatusOK, serverCommandResult(meta, "server.update_env", nil, "would update .env -- takes effect on the next restart", details))
 		return
 	}
-	err := s.envCtl.WriteEnvValues(body.Values)
-	writeJSON(w, http.StatusOK, serverCommandResult(meta, "server.update_env", err, ".env updated -- restart telesrv for changes to take effect", details))
+	err := s.serverCtl.WriteEnvValues(body.Values)
+	writeJSON(w, http.StatusOK, serverCommandResult(meta, "server.update_env", err, ".env updated -- restart the server for changes to take effect", details))
 }
 
-// --- status --------------------------------------------------------------
-
-// serverStatusAPIResponse is the Services tab's read-only view: how this
-// machine's telesrv deployment is doing right now. Unlike owpengram's restart
-// machinery there is no process control here -- gramsrv ships restart/update
-// as deploy scripts -- so the page reports reachability of the pieces the
-// server depends on: the database, the optional ephemeral Redis store, and
-// the MTProto listener itself.
-type serverStatusAPIResponse struct {
-	Host serverHostInfo `json:"host"`
-	// Postgres is the store every feature reads and writes through.
-	Postgres serviceHealth `json:"postgres"`
-	// Redis is optional in telesrv: when TELESRV_REDIS_ADDR is empty the
-	// server runs without it and the panel says so instead of reporting a
-	// false alarm.
-	Redis serviceHealth `json:"redis"`
-	// MTProto is the core server's TCP listener (config.ListenAddr), probed
-	// from 127.0.0.1.
-	MTProto serviceHealth `json:"mtproto"`
-	// Docker is the live Compose container list, best-effort -- see
-	// dockerStatusBestEffort.
-	Docker serverDockerStatus `json:"docker"`
-}
-
-type serverHostInfo struct {
-	Hostname string `json:"hostname"`
-	// Distro is the human-readable OS name ("Ubuntu 24.04.1 LTS"), which is
-	// what an operator wants on the card; Hostname stays for diagnostics.
-	Distro    string `json:"distro"`
-	OS        string `json:"os"`
-	Arch      string `json:"arch"`
-	GoVersion string `json:"go_version"`
-}
-
-type serviceHealth struct {
-	// Configured reports whether this deployment should expect the service
-	// at all. An unconfigured service is reported separately from a
-	// configured-but-down one.
-	Configured bool   `json:"configured"`
-	OK         bool   `json:"ok"`
-	Error      string `json:"error,omitempty"`
-}
+// --- status / restart / update -------------------------------------------
 
 func (s *server) handleServerStatusAPI(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-	defer cancel()
-
-	hostname, _ := os.Hostname()
-	status := serverStatusAPIResponse{
-		Host: serverHostInfo{
-			Hostname:  hostname,
-			Distro:    hostDistro(),
-			OS:        runtime.GOOS,
-			Arch:      runtime.GOARCH,
-			GoVersion: runtime.Version(),
-		},
-		Postgres: s.probe(ctx, statusProbe(s.read.Ping)),
-		Redis:    s.probe(ctx, s.probeRedis),
-		MTProto:  s.probe(ctx, s.probeMTProto),
-		Docker:   dockerStatusBestEffort(ctx, s.cfg.RepoRoot),
-	}
-	writeJSON(w, http.StatusOK, status)
+	writeJSON(w, http.StatusOK, s.serverCtl.Status())
 }
 
-// hostDistro is the display name of the host OS, preferring /etc/os-release's
-// PRETTY_NAME on Linux and falling back to the bare GOOS elsewhere (Windows and
-// macOS dev hosts, where os-release does not exist).
-func hostDistro() string {
-	if runtime.GOOS != "linux" {
-		return runtime.GOOS
-	}
-	data, err := os.ReadFile("/etc/os-release")
+// handleCheckServerUpdatesAPI backs the Update button's "Check updates"
+// state -- a plain git fetch + rev-list count, no pull/build/restart. See
+// procctl.Manager.CheckUpdates.
+func (s *server) handleCheckServerUpdatesAPI(w http.ResponseWriter, r *http.Request) {
+	behind, err := s.serverCtl.CheckUpdates(r.Context())
 	if err != nil {
-		return "Linux"
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return
 	}
-	for _, line := range strings.Split(string(data), "\n") {
-		key, value, ok := strings.Cut(line, "=")
-		if !ok || key != "PRETTY_NAME" {
-			continue
-		}
-		if value = strings.Trim(strings.TrimSpace(value), `"`); value != "" {
-			return value
-		}
-	}
-	return "Linux"
+	writeJSON(w, http.StatusOK, map[string]any{"commits_behind": behind})
 }
 
-// probe wraps one connectivity check into a serviceHealth record.
-func (s *server) probe(ctx context.Context, fn func(context.Context) error) serviceHealth {
-	health := serviceHealth{Configured: true}
-	err := fn(ctx)
+// handleServerStartupLogAPI backs the restart overlay's live progress view:
+// while the frontend polls /api/session for a new boot_id, it polls this
+// alongside it to show what the newly launched owpengram-server is actually
+// doing (migrations, media seed phases, ...) instead of a plain spinner.
+func (s *server) handleServerStartupLogAPI(w http.ResponseWriter, r *http.Request) {
+	lines, err := s.serverCtl.StartupLogTail()
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"lines": lines})
+}
+
+type restartServerAPIRequest struct {
+	CommandID string `json:"command_id"`
+	Reason    string `json:"reason"`
+	Confirm   bool   `json:"confirm"`
+}
+
+func (s *server) handleRestartServerAPI(w http.ResponseWriter, r *http.Request) {
+	var body restartServerAPIRequest
+	if !decodeAction(w, r, &body) {
+		return
+	}
+	meta := s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "restart-server")
+	if meta.DryRun {
+		writeJSON(w, http.StatusOK, serverCommandResult(meta, "server.restart", nil, "restart validated -- stops owpengram-server and this panel; owpengram-ctl starts both again", nil))
+		return
+	}
+	err := s.serverCtl.RestartServer()
+	writeJSON(w, http.StatusOK, serverCommandResult(meta, "server.restart", err, "server restarting", nil))
 	if err == nil {
-		health.OK = true
-		return health
+		// The panel restarts with it, so a restart also reloads the .env.
+		exitSoon()
 	}
-	if errors.Is(err, errServiceUnconfigured) {
-		health.Configured = false
-		return health
-	}
-	health.Error = err.Error()
-	return health
 }
 
-// statusProbe adapts a plain func to the same signature the other probes
-// have, so all three collapse onto one code path.
-func statusProbe(fn func(context.Context) error) func(context.Context) error { return fn }
-
-func (s *server) probeRedis(ctx context.Context) error {
-	addr := strings.TrimSpace(s.cfg.RedisAddr)
-	if addr == "" {
-		return errServiceUnconfigured
-	}
-	client := redis.NewClient(&redis.Options{
-		Addr:     addr,
-		Password: s.cfg.RedisPassword,
-		DB:       s.cfg.RedisDB,
-	})
-	defer client.Close()
-	return client.Ping(ctx).Err()
+type updateServerAPIRequest struct {
+	CommandID string `json:"command_id"`
+	Reason    string `json:"reason"`
+	Confirm   bool   `json:"confirm"`
 }
 
-func (s *server) probeMTProto(ctx context.Context) error {
-	if s.cfg.ServerPort <= 0 {
-		return errServiceUnconfigured
+func (s *server) handleUpdateServerAPI(w http.ResponseWriter, r *http.Request) {
+	var body updateServerAPIRequest
+	if !decodeAction(w, r, &body) {
+		return
 	}
-	var dialer net.Dialer
-	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(s.cfg.ServerPort)))
-	if err != nil {
-		return err
+	meta := s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "update-server")
+	if meta.DryRun {
+		writeJSON(w, http.StatusOK, serverCommandResult(meta, "server.update", nil, "update validated -- git pull, rebuild both binaries; owpengram-ctl then starts the server and this panel again", nil))
+		return
 	}
-	_ = conn.Close()
-	return nil
+	log, err := s.serverCtl.Update(r.Context())
+	if err == nil {
+		err = s.serverCtl.RestartServer()
+	}
+	writeJSON(w, http.StatusOK, serverCommandResult(meta, "server.update", err, "server updated", map[string]any{"log": log}))
+	if err == nil {
+		exitSoon()
+	}
 }
-
-var errServiceUnconfigured = errors.New("not configured on this deployment")

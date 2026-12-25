@@ -36,14 +36,13 @@ func TestReadStoreSharedDeviceGroups(t *testing.T) {
 
 	for i, id := range []int64{userA, userB, userC} {
 		if _, err := pool.Exec(ctx, `
-INSERT INTO users (id, access_hash, phone, first_name, last_name, username, is_bot, created_at, updated_at)
-VALUES ($1, $2, $3, $4, '', $5, false, now(), now())`,
+INSERT INTO users (id, access_hash, phone, first_name, last_name, username, created_at, updated_at)
+VALUES ($1, $2, $3, $4, '', $5, now(), now())`,
 			id, id, fmt.Sprintf("+1890%s%d", suffix, i), fmt.Sprintf("Shared%d", i), fmt.Sprintf("shared%d%s", i, suffix)); err != nil {
 			t.Fatalf("seed user %d: %v", id, err)
 		}
 		if _, err := pool.Exec(ctx, `
-INSERT INTO auth_keys (auth_key_id, body, server_salt)
-VALUES ($1, decode(repeat('00', 256), 'hex'), 0)`, id); err != nil {
+INSERT INTO auth_keys (auth_key_id, body, server_salt) VALUES ($1, '\x00', 0)`, id); err != nil {
 			t.Fatalf("seed auth key %d: %v", id, err)
 		}
 	}

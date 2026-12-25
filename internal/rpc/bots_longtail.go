@@ -16,6 +16,7 @@ import (
 	"github.com/owpengram/owpengram-td/tg"
 
 	"telesrv/internal/domain"
+	"telesrv/internal/safehttp"
 )
 
 func (r *Router) resolveBotUserForViewer(ctx context.Context, viewerID int64, bot tg.InputUserClass) (domain.User, error) {
@@ -63,18 +64,30 @@ func (r *Router) onBotsAnswerWebhookJSONQuery(ctx context.Context, req *tg.BotsA
 	return false, queryIDInvalidErr()
 }
 
-func (r *Router) onBotsSetBotBroadcastDefaultAdminRights(ctx context.Context, _ tg.ChatAdminRights) (bool, error) {
-	if _, err := r.callerBotID(ctx); err != nil {
-		return false, err
-	}
-	return false, rightsNotModifiedErr()
+func (r *Router) onBotsSetBotBroadcastDefaultAdminRights(ctx context.Context, rights tg.ChatAdminRights) (bool, error) {
+	return r.setBotDefaultAdminRights(ctx, true, rights)
 }
 
-func (r *Router) onBotsSetBotGroupDefaultAdminRights(ctx context.Context, _ tg.ChatAdminRights) (bool, error) {
-	if _, err := r.callerBotID(ctx); err != nil {
+func (r *Router) onBotsSetBotGroupDefaultAdminRights(ctx context.Context, rights tg.ChatAdminRights) (bool, error) {
+	return r.setBotDefaultAdminRights(ctx, false, rights)
+}
+
+// setBotDefaultAdminRights persists the default administrator rights a bot
+// requests for channels (broadcast) or groups through the same service/store
+// as the Bot API setMyDefaultAdministratorRights method.
+func (r *Router) setBotDefaultAdminRights(ctx context.Context, forChannels bool, rights tg.ChatAdminRights) (bool, error) {
+	botID, err := r.callerBotID(ctx)
+	if err != nil {
 		return false, err
 	}
-	return false, rightsNotModifiedErr()
+	service, ok := r.deps.Bots.(BotDefaultAdminRightsService)
+	if !ok {
+		return false, rightsNotModifiedErr()
+	}
+	if err := service.SetBotDefaultAdminRights(ctx, botID, forChannels, domainChannelAdminRights(rights)); err != nil {
+		return false, internalErr()
+	}
+	return true, nil
 }
 
 // onBotsReorderUsernames reorders a bot's collectible usernames. A bot is a user
@@ -842,7 +855,8 @@ func checkBotDownloadFileParams(ctx context.Context, fileName, rawURL string) bo
 		return false
 	}
 	client := &http.Client{
-		Timeout: 3 * time.Second,
+		Timeout:   3 * time.Second,
+		Transport: &http.Transport{Proxy: nil, DialContext: safehttp.DialContext, DisableKeepAlives: true},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 3 || req.URL == nil || req.URL.Scheme != "https" || !downloadURLHostAllowed(req.Context(), req.URL) {
 				return http.ErrUseLastResponse
@@ -855,7 +869,9 @@ func checkBotDownloadFileParams(ctx context.Context, fileName, rawURL string) bo
 		return false
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+	// A redirect we refused (ErrUseLastResponse) or any non-2xx is not proof
+	// that the extension is downloadable.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return false
 	}
 	if resp.ContentLength > maxBotDownloadBytes {
@@ -890,10 +906,7 @@ func downloadURLHostAllowed(ctx context.Context, u *url.URL) bool {
 }
 
 func publicDownloadIP(ip net.IP) bool {
-	if ip == nil {
-		return false
-	}
-	return !(ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalMulticast() || ip.IsLinkLocalUnicast())
+	return safehttp.PublicIP(ip)
 }
 
 func downloadExtensionAllowed(fileName, urlPath string) bool {

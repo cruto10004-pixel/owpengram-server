@@ -1,4 +1,4 @@
-import { ImageOff, Loader2, Plus, RefreshCw, Upload, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, ImageOff, Loader2, Plus, RefreshCw, Search, Upload, X } from "../components/icons";
 import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, errorMessage } from "../api";
@@ -8,33 +8,87 @@ import { useI18n } from "../i18n";
 import type { Navigate } from "../routing";
 import type { GifCatalogRow } from "../types";
 
-const gifCategories = ["reaction", "humor", "animals", "sports", "celebration", "other"] as const;
+type GifPageSize = 10 | 20 | 50 | 100 | "all";
 
-function GifPreview({ documentID }: { documentID: string }) {
+// One list-row preview cell. The backend always stores a plain H.264 MP4 (see
+// files.Service.AdminUploadGifMaterial), so this is just a small looping
+// <video> -- no Lottie/canvas work needed the way StickerDocumentPreview
+// needs for TGS. onError falls back to a placeholder rather than a broken
+// player if the document is somehow missing.
+function GifPreviewThumb({ documentID }: { documentID: string }) {
   const [broken, setBroken] = useState(false);
-  if (broken) return <div className="sticker-list-thumb-empty"><ImageOff size={14} /></div>;
-  return <video className="gif-catalog-thumb" src={api.gifCatalogDocumentPreviewURL(documentID)} muted loop autoPlay playsInline onError={() => setBroken(true)} />;
+  if (broken) {
+    return (
+      <div className="sticker-list-thumb-empty">
+        <ImageOff size={14} />
+      </div>
+    );
+  }
+  return (
+    <video
+      className="gif-catalog-thumb"
+      src={api.gifCatalogDocumentPreviewURL(documentID)}
+      muted
+      loop
+      autoPlay
+      playsInline
+      onError={() => setBroken(true)}
+    />
+  );
 }
 
-export function GifCatalogPage({ navigate }: { navigate: Navigate }) {
-  const { t } = useI18n();
+// Manage view for the admin-curated GIF catalog the built-in @gif inline bot
+// serves for the client's GIF picker trending/search panel.
+export function GifCatalogPage() {
   const [rows, setRows] = useState<GifCatalogRow[]>([]);
+  const [query, setQuery] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [createOpen, setCreateOpen] = useState(false);
+  const [pageSize, setPageSize] = useState<GifPageSize>(10);
+  const [page, setPage] = useState(1);
   const [orderDrafts, setOrderDrafts] = useState<Record<string, string>>({});
   const [categoryDrafts, setCategoryDrafts] = useState<Record<string, string>>({});
-  const [categoryFilter, setCategoryFilter] = useState("");
+  const [createOpen, setCreateOpen] = useState(false);
 
   async function load() {
-    setBusy(true); setError("");
-    try { setRows((await api.gifCatalog()).rows ?? []); }
-    catch (err) { setError(errorMessage(err)); }
-    finally { setBusy(false); }
+    setBusy(true);
+    setError("");
+    try {
+      setRows((await api.gifCatalog()).rows ?? []);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
   }
+
   useEffect(() => { void load(); }, []);
-  const enabled = useMemo(() => rows.filter((row) => row.Enabled).length, [rows]);
-  const visibleRows = useMemo(() => rows.filter((row) => !categoryFilter || row.Category === categoryFilter), [rows, categoryFilter]);
+
+  const visible = useMemo(() => {
+    const normalized = query.trim().toLowerCase();
+    if (!normalized) return rows;
+    return rows.filter((row) =>
+      row.ID.includes(normalized) || row.Title.toLowerCase().includes(normalized)
+    );
+  }, [rows, query]);
+
+  useEffect(() => { setPage(1); }, [query, pageSize]);
+
+  const totalPages = pageSize === "all" ? 1 : Math.max(1, Math.ceil(visible.length / pageSize));
+  const currentPage = Math.min(page, totalPages);
+  const paged = useMemo(() => {
+    if (pageSize === "all") return visible;
+    const start = (currentPage - 1) * pageSize;
+    return visible.slice(start, start + pageSize);
+  }, [visible, currentPage, pageSize]);
+  const rangeStart = paged.length === 0 ? 0 : pageSize === "all" ? 1 : (currentPage - 1) * pageSize + 1;
+  const rangeEnd = rangeStart === 0 ? 0 : rangeStart + paged.length - 1;
+
+  const counts = useMemo(() => ({
+    total: rows.length,
+    enabled: rows.filter((row) => row.Enabled).length,
+    uncategorized: rows.filter((row) => !row.Category).length
+  }), [rows]);
 
   return (
     <PageFrame title={t("gifCatalog.title")} eyebrow={t("gifCatalog.eyebrow")}
@@ -56,37 +110,106 @@ export function GifCatalogPage({ navigate }: { navigate: Navigate }) {
           </tr>)}{visibleRows.length === 0 && <EmptyRow colSpan={8} />}</tbody>
         </table>
       </div>
+      {pageSize !== "all" && visible.length > 0 && (
+        <div className="gift-pager">
+          <span className="gift-pager-range">{`Showing ${rangeStart}-${rangeEnd} of ${visible.length}`}</span>
+          <div className="gift-pager-controls">
+            <button className="btn compact-btn" type="button" onClick={() => setPage((p) => Math.max(1, p - 1))} disabled={currentPage <= 1}>
+              <ChevronLeft size={14} /> {"Previous"}
+            </button>
+            <span className="gift-pager-page">{`Page ${currentPage} of ${totalPages}`}</span>
+            <button className="btn compact-btn" type="button" onClick={() => setPage((p) => Math.min(totalPages, p + 1))} disabled={currentPage >= totalPages}>
+              {"Next"} <ChevronRight size={14} />
+            </button>
+          </div>
+        </div>
+      )}
       {createOpen && <AddGifModal onClose={() => setCreateOpen(false)} onCreated={() => void load()} />}
     </PageFrame>
   );
 }
 
 function AddGifModal({ onClose, onCreated }: { onClose: () => void; onCreated: () => void }) {
-  const { t } = useI18n();
   const [title, setTitle] = useState("");
-  const [reason, setReason] = useState("");
   const [file, setFile] = useState<File | null>(null);
-  const [previewURL, setPreviewURL] = useState("");
+  const [previewURL, setPreviewURL] = useState<string | null>(null);
+  const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  function choose(next: File | null) {
-    if (previewURL) URL.revokeObjectURL(previewURL);
-    setFile(next); setPreviewURL(next ? URL.createObjectURL(next) : "");
+
+  function pickFile(picked: File | null) {
+    setFile(picked);
+    setPreviewURL((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return picked ? URL.createObjectURL(picked) : null;
+    });
   }
+
   async function submit() {
-    if (!title.trim() || !reason.trim() || !file) { setError(t("gifCatalog.required")); return; }
-    setBusy(true); setError("");
+    if (!title.trim() || !file) {
+      setError("Title and a GIF/MP4 file are required.");
+      return;
+    }
+    if (!reason.trim()) {
+      setError("Please enter an operation reason");
+      return;
+    }
+    setBusy(true);
+    setError("");
     try {
-      const form = new FormData(); form.set("metadata", JSON.stringify({ command_id: "", reason: reason.trim(), confirm: true, title: title.trim() })); form.set("file", file, file.name);
-      await api.createGifCatalogEntry(form); onCreated(); onClose();
-    } catch (err) { setError(errorMessage(err)); } finally { setBusy(false); }
+      const form = new FormData();
+      form.set("metadata", JSON.stringify({ command_id: "", reason: reason.trim(), confirm: true, title: title.trim() }));
+      form.set("file", file, file.name);
+      await api.createGifCatalogEntry(form);
+      onCreated();
+      onClose();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
   }
-  return createPortal(<div className="modal-backdrop" role="presentation"><section className="modal command-modal" role="dialog" aria-modal="true">
-    <div className="modal-head"><div><div className="eyebrow">{t("gifCatalog.newMaterial")}</div><h2>{t("gifCatalog.add")}</h2></div><button className="icon-btn" type="button" onClick={onClose} disabled={busy} aria-label={t("common.close")}><X size={15} /></button></div>
-    <div className="command-body"><label><span>{t("common.title")}</span><input value={title} maxLength={128} onChange={(event) => setTitle(event.target.value)} /></label>
-      <label className={`gift-file-picker ${file ? "has-file" : ""}`}><input type="file" accept=".gif,.mp4,image/gif,video/mp4" onChange={(event) => choose(event.target.files?.[0] ?? null)} /><span className="gift-file-copy"><strong>{file?.name ?? t("gifCatalog.chooseMedia")}</strong></span><span className="gift-file-action">{t("common.choose")}</span></label>
-      {previewURL && <div className="gif-catalog-preview">{file?.type === "video/mp4" ? <video src={previewURL} autoPlay loop muted playsInline /> : <img src={previewURL} alt="" />}</div>}
-      <label><span>{t("action.reason")}</span><input value={reason} onChange={(event) => setReason(event.target.value)} /></label>{error && <Alert>{error}</Alert>}
-    </div><div className="modal-actions"><button className="btn" type="button" onClick={onClose} disabled={busy}>{t("common.close")}</button><button className="btn primary" type="button" onClick={() => void submit()} disabled={busy}>{busy ? <Loader2 className="spin" size={15} /> : <Upload size={15} />}{t("gifCatalog.add")}</button></div>
-  </section></div>, document.body);
+
+  return createPortal(
+    <div className="modal-backdrop" role="presentation">
+      <section className="modal command-modal" role="dialog" aria-modal="true" aria-label={"Add a GIF"}>
+        <div className="modal-head">
+          <div>
+            <div className="eyebrow">{"New catalog entry"}</div>
+            <h2>{"Add a GIF"}</h2>
+          </div>
+          <button className="icon-btn" type="button" onClick={onClose} disabled={busy} aria-label={"Close"}><X size={15} /></button>
+        </div>
+        <div className="command-body">
+          <div className="gift-fields-grid">
+            <label><span>{"Title"}</span><input value={title} maxLength={128} onChange={(event) => setTitle(event.target.value)} /></label>
+          </div>
+          <label className={`gift-file-picker ${file ? "has-file" : ""}`}>
+            <input type="file" accept=".gif,.mp4,image/gif,video/mp4" onChange={(event) => pickFile(event.target.files?.[0] ?? null)} />
+            <span className="gift-file-copy"><span className="gift-field-label">{"File"}</span><strong>{file ? file.name : "Choose a GIF or MP4 file"}</strong></span>
+            <span className="gift-file-action">{file ? "Change file" : "Choose file"}</span>
+          </label>
+          {previewURL && (
+            <div className="gif-catalog-preview">
+              {file?.type === "video/mp4" ? (
+                <video src={previewURL} autoPlay loop muted playsInline />
+              ) : (
+                <img src={previewURL} alt="" />
+              )}
+            </div>
+          )}
+          <label className="gift-reason-field"><span>{"Audit reason"}</span><input value={reason} placeholder={"Briefly describe why this GIF is being added"} onChange={(event) => setReason(event.target.value)} /></label>
+          {error && <Alert>{error}</Alert>}
+        </div>
+        <div className="modal-actions">
+          <button className="btn" type="button" onClick={onClose} disabled={busy}>{"Close"}</button>
+          <button className="btn primary" type="button" onClick={submit} disabled={busy}>
+            {busy ? <Loader2 className="spin" size={15} /> : <Upload size={15} />}
+            {"Add GIF"}
+          </button>
+        </div>
+      </section>
+    </div>,
+    document.body
+  );
 }

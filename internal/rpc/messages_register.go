@@ -11,7 +11,7 @@ import (
 	"telesrv/internal/domain"
 )
 
-// registerMessages 注册 messages.* RPC handler。
+// registerMessages registers the messages.* RPC handlers.
 func (r *Router) registerMessages(d *tlprofile.Dispatcher) {
 	registerRPC[*tg.MessagesRequestURLAuthRequest](d, tlprofile.SemanticMethodMessagesRequestURLAuth, func(ctx context.Context, req *tg.MessagesRequestURLAuthRequest) (any, error) {
 		return r.onMessagesRequestURLAuth(ctx, req)
@@ -345,11 +345,7 @@ func (r *Router) registerMessages(d *tlprofile.Dispatcher) {
 		return r.onMessagesGetEmojiKeywordsDifference(ctx, layerRequest)
 	})
 	registerRPC[*tg.MessagesGetEmojiKeywordsLanguagesRequest](d, tlprofile.SemanticMethodMessagesGetEmojiKeywordsLanguages, func(ctx context.Context, layerRequest *tg.MessagesGetEmojiKeywordsLanguagesRequest) (any, error) {
-		langcodes := layerRequest.
-			LangCodes
-		_ = langcodes
-
-		return []tg.EmojiLanguage{}, nil
+		return r.onMessagesGetEmojiKeywordsLanguages(ctx, layerRequest.LangCodes)
 	})
 	registerRPC[*tg.MessagesGetCustomEmojiDocumentsRequest](d, tlprofile.SemanticMethodMessagesGetCustomEmojiDocuments, func(ctx context.Context, layerRequest *tg.MessagesGetCustomEmojiDocumentsRequest) (any, error) {
 		return r.onMessagesGetCustomEmojiDocuments(ctx, layerRequest.
@@ -361,6 +357,9 @@ func (r *Router) registerMessages(d *tlprofile.Dispatcher) {
 	})
 	registerRPC[*tg.MessagesSearchStickerSetsRequest](d, tlprofile.SemanticMethodMessagesSearchStickerSets, func(ctx context.Context, layerRequest *tg.MessagesSearchStickerSetsRequest) (any, error) {
 		return r.onMessagesSearchStickerSets(ctx, layerRequest)
+	})
+	registerRPC[*tg.MessagesSearchEmojiStickerSetsRequest](d, tlprofile.SemanticMethodMessagesSearchEmojiStickerSets, func(ctx context.Context, layerRequest *tg.MessagesSearchEmojiStickerSetsRequest) (any, error) {
+		return r.onMessagesSearchEmojiStickerSets(ctx, layerRequest)
 	})
 	registerRPC[*tg.MessagesSearchStickersRequest](d, tlprofile.SemanticMethodMessagesSearchStickers, func(ctx context.Context, layerRequest *tg.MessagesSearchStickersRequest) (any, error) {
 		return r.onMessagesSearchStickers(ctx, layerRequest)
@@ -512,10 +511,12 @@ func (r *Router) registerMessages(d *tlprofile.Dispatcher) {
 		if err := r.checkFrozenChannelParticipants(ctx, userID, channelIDs...); err != nil {
 			return nil, err
 		}
-		// difference 类 catch-up FLOOD_WAIT（设计 Phase 2 / §10.3）：DrKLO 收 nudge 对未加载频道
-		// 走 loadUnknownChannel→getPeerDialogs，限速须同时覆盖它（不止 getChannelDifference）。
-		// 冻结账号的 guest/non-member 必须先返回 FROZEN_PARTICIPANT_MISSING，拒绝路径不能
-		// 消耗限流额度或产生其它可变状态。
+		// difference-class catch-up FLOOD_WAIT (design Phase 2 / §10.3): when DrKLO
+		// receives a nudge for an unloaded channel it goes through
+		// loadUnknownChannel -> getPeerDialogs, so rate limiting must cover that
+		// too (not just getChannelDifference). A frozen account's guest/non-member
+		// must return FROZEN_PARTICIPANT_MISSING first; the rejection path must not
+		// consume rate-limit quota or produce other mutable state.
 		if err := r.checkCatchupRateLimit(ctx, userID, peerDialogsRateLimitKeyPrefix); err != nil {
 			return nil, err
 		}
@@ -577,6 +578,15 @@ func (r *Router) registerMessages(d *tlprofile.Dispatcher) {
 	registerRPC[*tg.MessagesEditMessageRequest](d, tlprofile.SemanticMethodMessagesEditMessage, func(ctx context.Context, layerRequest *tg.MessagesEditMessageRequest) (any, error) {
 		return r.onMessagesEditMessage(ctx, layerRequest)
 	})
+	registerRPC[*tg.MessagesEditFactCheckRequest](d, tlprofile.SemanticMethodMessagesEditFactCheck, func(ctx context.Context, layerRequest *tg.MessagesEditFactCheckRequest) (any, error) {
+		return r.onMessagesEditFactCheck(ctx, layerRequest)
+	})
+	registerRPC[*tg.MessagesDeleteFactCheckRequest](d, tlprofile.SemanticMethodMessagesDeleteFactCheck, func(ctx context.Context, layerRequest *tg.MessagesDeleteFactCheckRequest) (any, error) {
+		return r.onMessagesDeleteFactCheck(ctx, layerRequest)
+	})
+	registerRPC[*tg.MessagesGetFactCheckRequest](d, tlprofile.SemanticMethodMessagesGetFactCheck, func(ctx context.Context, layerRequest *tg.MessagesGetFactCheckRequest) (any, error) {
+		return r.onMessagesGetFactCheck(ctx, layerRequest)
+	})
 	registerRPC[*tg.MessagesGetOutboxReadDateRequest](d, tlprofile.SemanticMethodMessagesGetOutboxReadDate, func(ctx context.Context, layerRequest *tg.MessagesGetOutboxReadDateRequest) (any, error) {
 		return r.onMessagesGetOutboxReadDate(ctx, layerRequest)
 	})
@@ -615,9 +625,9 @@ func (r *Router) registerMessages(d *tlprofile.Dispatcher) {
 			if err := r.checkFrozenChannelParticipants(ctx, userID, filter.Peer.ID); err != nil {
 				return nil, err
 			}
-			// legacy inputPeerChat 与 inputPeerChannel 指向同一个 channel id,历史读取口径一致;
-			// 旧实现直接返回空列表,导致任何以 legacy chat 寻址的客户端(以及收到 migrated
-			// legacy chat 对象的 TDesktop)打开频道时恒为空。
+			if isLegacyInputPeerChat(req.Peer) {
+				return &tg.MessagesMessages{}, nil
+			}
 			history, err := r.deps.Channels.GetHistory(ctx, userID, domain.ChannelHistoryFilter{
 				ChannelID:                 filter.Peer.ID,
 				OffsetID:                  filter.OffsetID,
@@ -654,6 +664,12 @@ func (r *Router) registerMessages(d *tlprofile.Dispatcher) {
 	})
 	registerRPC[*tg.MessagesGetRecentLocationsRequest](d, tlprofile.SemanticMethodMessagesGetRecentLocations, func(ctx context.Context, layerRequest *tg.MessagesGetRecentLocationsRequest) (any, error) {
 		return r.onMessagesGetRecentLocations(ctx, layerRequest)
+	})
+	registerRPC[*tg.MessagesSearchSentMediaRequest](d, tlprofile.SemanticMethodMessagesSearchSentMedia, func(ctx context.Context, layerRequest *tg.MessagesSearchSentMediaRequest) (any, error) {
+		return r.onMessagesSearchSentMedia(ctx, layerRequest)
+	})
+	registerRPC[*tg.MessagesGetPersonalChannelHistoryRequest](d, tlprofile.SemanticMethodMessagesGetPersonalChannelHistory, func(ctx context.Context, layerRequest *tg.MessagesGetPersonalChannelHistoryRequest) (any, error) {
+		return r.onMessagesGetPersonalChannelHistory(ctx, layerRequest)
 	})
 	registerRPC[*tg.MessagesReadHistoryRequest](d, tlprofile.SemanticMethodMessagesReadHistory, func(ctx context.Context, req *tg.MessagesReadHistoryRequest) (any, error) {
 		id, _ := AuthKeyIDFrom(ctx)
@@ -726,7 +742,9 @@ func (r *Router) registerMessages(d *tlprofile.Dispatcher) {
 			if r.deps.Channels == nil {
 				return messagesNotModifiedOrEmpty(req.Hash), nil
 			}
-			// legacy inputPeerChat 与 inputPeerChannel 同 id,搜索口径一致(见 getHistory 同处注释)。
+			if isLegacyInputPeerChat(req.Peer) {
+				return &tg.MessagesMessages{}, nil
+			}
 			// P2P calls are stored exclusively in private message boxes. Returning
 			// an empty result is important here: falling through to channel history
 			// would make ordinary channel posts appear in the Calls tab.
@@ -734,19 +752,28 @@ func (r *Router) registerMessages(d *tlprofile.Dispatcher) {
 				return &tg.MessagesMessages{}, nil
 			}
 			if messagesSearchFilterChatPhotos(req.Filter) {
-				view, err := r.resolveInputPeerChannelView(ctx, userID, req.Peer, filter.Peer.ID)
+				if err := r.validateInputPeerChannelAccess(ctx, userID, req.Peer, filter.Peer.ID); err != nil {
+					return nil, err
+				}
+				chFilter, ok := r.channelHistoryFilterFromSearchRequest(userID, req, filter.Peer.ID)
+				if !ok {
+					return nil, peerIDInvalidErr()
+				}
+				chFilter.ChatPhotosOnly = true
+				// Return the exact total for every chat-photo page: the old branch
+				// filtered one history page after the query and undercounted whenever
+				// non-photo messages were interleaved.
+				chFilter.NeedTotalCount = true
+				history, err := r.deps.Channels.GetHistory(ctx, userID, chFilter)
 				if err != nil {
 					return nil, channelInvalidErr(err)
 				}
-				out := &tg.MessagesChannelMessages{
-					Pts:      view.Channel.Pts,
-					Count:    0,
-					Messages: []tg.MessageClass{},
-					Chats:    []tg.ChatClass{tgChannelChatForView(userID, view)},
-					Users:    []tg.UserClass{},
+				history = r.enrichChannelHistory(ctx, userID, history)
+				r.trackChannelInterest(ctx, userID, filter.Peer.ID)
+				if chFilter.Hash != 0 && history.Hash == chFilter.Hash {
+					return &tg.MessagesMessagesNotModified{Count: history.Count}, nil
 				}
-				r.applyPeerReadModelsToMessages(ctx, userID, out)
-				return out, nil
+				return r.tgChannelHistoryMessages(ctx, userID, history), nil
 			}
 			if searchFilterNeedsMediaStore(req.Filter) {
 				if mediaSearchCountOnlyRequest(req) {
@@ -815,8 +842,9 @@ func (r *Router) registerMessages(d *tlprofile.Dispatcher) {
 			if r.deps.Messages == nil || !filter.HasPeer || filter.Peer.Type != domain.PeerTypeUser {
 				return &tg.MessagesMessages{}, nil
 			}
-			// 私聊置顶列表：客户端置顶栏经 filterPinned 分页拉取，必须
-			// 带总数（NotModified 哈希不参与该过滤器）。
+			// Private pinned list: the client's pinned bar pages via filterPinned
+			// and must carry the total count (the NotModified hash does not apply to
+			// this filter).
 			filter.PinnedOnly = true
 			filter.NeedTotalCount = true
 			filter.Hash = 0
@@ -890,19 +918,13 @@ func (r *Router) registerMessages(d *tlprofile.Dispatcher) {
 		return r.onMessagesGetSearchResultsPositions(ctx, layerRequest)
 	})
 	registerRPC[*tg.MessagesSendReactionRequest](d, tlprofile.SemanticMethodMessagesSendReaction, func(ctx context.Context, layerRequest *tg.MessagesSendReactionRequest) (any, error) {
-
-		// 语音转文字无识别后端：注册为显式失败（TRANSCRIPTION_FAILED），premium
-		// 客户端点击转录按钮得到优雅失败提示，而不是 NOT_IMPLEMENTED trace。
 		return r.onMessagesSendReaction(ctx, layerRequest)
 	})
 	registerRPC[*tg.MessagesComposeMessageWithAIRequest](d, tlprofile.SemanticMethodMessagesComposeMessageWithAI, func(ctx context.Context, layerRequest *tg.MessagesComposeMessageWithAIRequest) (any, error) {
 		return r.onMessagesComposeMessageWithAI(ctx, layerRequest)
 	})
 	registerRPC[*tg.MessagesTranscribeAudioRequest](d, tlprofile.SemanticMethodMessagesTranscribeAudio, func(ctx context.Context, req *tg.MessagesTranscribeAudioRequest) (any, error) {
-		if _, _, err := r.currentUserID(ctx); err != nil {
-			return nil, internalErr()
-		}
-		return nil, tgerr400("TRANSCRIPTION_FAILED")
+		return r.onMessagesTranscribeAudio(ctx, req)
 	})
 	registerRPC[*tg.MessagesGetMessagesReactionsRequest](d, tlprofile.SemanticMethodMessagesGetMessagesReactions, func(ctx context.Context, layerRequest *tg.MessagesGetMessagesReactionsRequest) (any, error) {
 		return r.onMessagesGetMessagesReactions(ctx, layerRequest)

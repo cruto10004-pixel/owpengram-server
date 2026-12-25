@@ -58,8 +58,9 @@ func (s *ChannelStore) EditChannelTitle(ctx context.Context, req domain.EditChan
 	}
 	channel.TopMessageID = msg.ID
 	channel.Pts = event.Pts
-	// read_outbox 由公共已读水位派生；服务消息只自读（inbox），不能把
-	// actor 的 outbox 水位顶到自己刚发的消息上造成虚假双勾。
+	// read_outbox is derived from the shared read watermark; a service message is self-read only
+	// (inbox), and the actor's outbox watermark must not be pushed up to its own just-sent
+	// message, which would produce a spurious double check.
 	if err := upsertChannelDialogTx(ctx, tx, req.UserID, channel, msg, msg.ID, 0); err != nil {
 		return domain.EditChannelTitleResult{}, err
 	}
@@ -290,7 +291,7 @@ func (s *ChannelStore) SetChannelVerified(ctx context.Context, channelID int64, 
 	return channel, nil
 }
 
-// SetChannelScamFake 设置/取消频道的 scam 与 fake 标记。
+// SetChannelScamFake sets/clears the channel's scam and fake flags.
 func (s *ChannelStore) SetChannelScamFake(ctx context.Context, channelID int64, scam, fake bool) (domain.Channel, error) {
 	if channelID == 0 {
 		return domain.Channel{}, domain.ErrChannelInvalid
@@ -570,8 +571,8 @@ func (s *ChannelStore) ResolvePublicChannelUsername(ctx context.Context, viewerU
 	return ch, true, nil
 }
 
-func (s *ChannelStore) SetSignatures(ctx context.Context, userID, channelID int64, enabled bool) (domain.Channel, error) {
-	if userID == 0 || channelID == 0 {
+func (s *ChannelStore) SetSignatures(ctx context.Context, userID, channelID int64, enabled, profiles bool) (domain.Channel, error) {
+	if userID == 0 || channelID == 0 || profiles && !enabled {
 		return domain.Channel{}, domain.ErrChannelInvalid
 	}
 	beginner, ok := s.db.(txBeginner)
@@ -588,6 +589,17 @@ func (s *ChannelStore) SetSignatures(ctx context.Context, userID, channelID int6
 			_ = tx.Rollback(ctx)
 		}
 	}()
+	// Serialize flag changes and their audit events, following membership -> channel lock order.
+	var lockedID int64
+	if err := tx.QueryRow(ctx, `SELECT user_id FROM channel_members WHERE channel_id=$1 AND user_id=$2 FOR UPDATE`, channelID, userID).Scan(&lockedID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.Channel{}, domain.ErrChannelPrivate
+		}
+		return domain.Channel{}, err
+	}
+	if err := tx.QueryRow(ctx, `SELECT id FROM channels WHERE id=$1 FOR UPDATE`, channelID).Scan(&lockedID); err != nil {
+		return domain.Channel{}, err
+	}
 	channel, member, err := s.getChannelForMember(ctx, tx, userID, channelID)
 	if err != nil {
 		return domain.Channel{}, err
@@ -595,11 +607,16 @@ func (s *ChannelStore) SetSignatures(ctx context.Context, userID, channelID int6
 	if !canChangeChannelInfo(member) {
 		return domain.Channel{}, domain.ErrChannelAdminRequired
 	}
+	if profiles && (!channel.Broadcast || channel.Megagroup) {
+		return domain.Channel{}, domain.ErrChannelInvalid
+	}
+	prevProfiles := channel.SignatureProfiles
 	prev := channel.Signatures
-	if _, err := tx.Exec(ctx, `UPDATE channels SET signatures = $2, updated_at = now() WHERE id = $1`, channelID, enabled); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE channels SET signatures = $2, signature_profiles = $3, updated_at = now() WHERE id = $1`, channelID, enabled, profiles); err != nil {
 		return domain.Channel{}, fmt.Errorf("update channel signatures: %w", err)
 	}
 	channel.Signatures = enabled
+	channel.SignatureProfiles = profiles
 	if prev != enabled {
 		if err := s.insertChannelAdminLogTx(ctx, tx, domain.ChannelAdminLogEvent{
 			ChannelID: channelID,
@@ -612,14 +629,25 @@ func (s *ChannelStore) SetSignatures(ctx context.Context, userID, channelID int6
 			return domain.Channel{}, err
 		}
 	}
+	if prevProfiles != profiles {
+		if err := s.insertChannelAdminLogTx(ctx, tx, domain.ChannelAdminLogEvent{
+			ChannelID: channelID, UserID: userID, Date: nowUnix(),
+			Type: domain.ChannelAdminLogToggleSignatureProfiles, PrevBool: prevProfiles, NewBool: profiles,
+		}); err != nil {
+			return domain.Channel{}, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return domain.Channel{}, fmt.Errorf("commit toggle channel signatures: %w", err)
 	}
 	committed = true
+	if s.rowCache != nil {
+		s.rowCache.delete(channelID)
+	}
 	return channel, nil
 }
 
-// SetChannelPhoto 设置/清除频道头像，并生成对应频道服务消息。photo==nil 表示清除。
+// SetChannelPhoto sets/clears the channel photo and generates the corresponding channel service message. photo==nil means clear.
 func (s *ChannelStore) SetChannelPhoto(ctx context.Context, userID, channelID int64, photo *domain.Photo, date int) (domain.SetChannelPhotoResult, error) {
 	if userID == 0 || channelID == 0 {
 		return domain.SetChannelPhotoResult{}, domain.ErrChannelInvalid
@@ -751,6 +779,48 @@ func (s *ChannelStore) SetAutotranslation(ctx context.Context, userID, channelID
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return domain.Channel{}, fmt.Errorf("commit toggle channel autotranslation: %w", err)
+	}
+	committed = true
+	return channel, nil
+}
+
+// SetChannelNews toggles channel.in_news (Layer 235 channels.editChannelNews).
+// Any member who may change channel info can flip it.
+func (s *ChannelStore) SetChannelNews(ctx context.Context, userID, channelID int64, enabled bool) (domain.Channel, error) {
+	if userID == 0 || channelID == 0 {
+		return domain.Channel{}, domain.ErrChannelInvalid
+	}
+	beginner, ok := s.db.(txBeginner)
+	if !ok {
+		return domain.Channel{}, fmt.Errorf("toggle channel news: db does not support transactions")
+	}
+	tx, err := beginner.Begin(ctx)
+	if err != nil {
+		return domain.Channel{}, fmt.Errorf("begin toggle channel news: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback(ctx)
+		}
+	}()
+	channel, member, err := s.getChannelForMember(ctx, tx, userID, channelID)
+	if err != nil {
+		return domain.Channel{}, err
+	}
+	if !canChangeChannelInfo(member) {
+		return domain.Channel{}, domain.ErrChannelAdminRequired
+	}
+	// in_news is a broadcast news-source flag; a megagroup has no news surface.
+	if !channel.Broadcast {
+		return domain.Channel{}, domain.ErrChannelNotModified
+	}
+	if _, err := tx.Exec(ctx, `UPDATE channels SET in_news = $2, updated_at = now() WHERE id = $1`, channelID, enabled); err != nil {
+		return domain.Channel{}, fmt.Errorf("update channel news: %w", err)
+	}
+	channel.InNews = enabled
+	if err := tx.Commit(ctx); err != nil {
+		return domain.Channel{}, fmt.Errorf("commit toggle channel news: %w", err)
 	}
 	committed = true
 	return channel, nil

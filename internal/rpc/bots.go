@@ -10,19 +10,30 @@ import (
 	"telesrv/internal/domain"
 )
 
-// registerBots 注册 bots.* RPC handler。
+// registerBots registers the bots.* RPC handlers.
 //
-// 权限语义（官方访问矩阵）：
-//   - setBotCommands/getBotCommands/resetBotCommands/setBotMenuButton/getBotMenuButton：
-//     仅 bot 自己（调用者必须是 bot 账号）。
-//   - setBotInfo/getBotInfo：owner 经 bot:InputUser 代设，或 bot 自己（不带 bot 参数）。
+// Permission semantics (official access matrix):
+//   - setBotCommands/getBotCommands/resetBotCommands/setBotMenuButton/getBotMenuButton:
+//     only the bot itself (the caller must be a bot account).
+//   - setBotInfo/getBotInfo: the owner sets it on the bot's behalf via bot:InputUser, or the bot
+//     itself (without the bot parameter).
 //
-// P2 范围：仅 default scope、单语言（非 default scope 与非空 lang_code 一律接受
-// 但不存储，避免覆盖全局——见各 handler 的 isDefaultBotCommandScope/lang_code 闸门）；
-// menu button 为 per-bot 全局（per-user 维度记 todo）。元数据写入由 service 在事务内
-// bump bot_info_version；命令变更后 bots_hooks.PushBotCommandsChanged 给在线相关用户
-// 推 updateBotCommands（扇出封顶 100，无 pts），离线/超界用户靠 version bump 在下次
-// getFullUser 重拉兜底。
+// Scoped commands/language buckets and per-user menu button overrides are persisted via
+// the optional extension interfaces below (app/bots.Service implements them). Metadata
+// writes bump bot_info_version inside the service's transaction; after a command change
+// bots_hooks.PushBotScopedCommandsChanged pushes updateBotCommands to the relevant online
+// users (fan-out capped at 100, no pts), and offline/over-cap users recover via the version
+// bump / next fetch as a fallback.
+type botScopedCommandsService interface {
+	SetBotCommandsForScope(ctx context.Context, botUserID int64, scope domain.BotCommandScope, commands []domain.BotCommand) (int, error)
+	GetBotCommandsForScope(ctx context.Context, botUserID int64, scope domain.BotCommandScope) ([]domain.BotCommand, error)
+}
+
+type botMenuButtonForUserService interface {
+	SetBotMenuButtonForUser(ctx context.Context, botUserID, userID int64, button domain.BotMenuButton) (int, error)
+	GetBotMenuButtonForUser(ctx context.Context, botUserID, userID int64) (domain.BotMenuButton, error)
+}
+
 func (r *Router) registerBots(d *tlprofile.Dispatcher) {
 	registerRPC[*tg.BotsSendCustomRequestRequest](d, tlprofile.SemanticMethodBotsSendCustomRequest, func(ctx context.Context, layerRequest *tg.BotsSendCustomRequestRequest) (any, error) {
 		return r.onBotsSendCustomRequest(ctx, layerRequest)
@@ -138,7 +149,7 @@ func (r *Router) registerBots(d *tlprofile.Dispatcher) {
 	})
 	registerRPC[*tg.BotsGetAccessSettingsRequest](d, tlprofile.SemanticMethodBotsGetAccessSettings, func(ctx context.Context, layerRequest *tg.BotsGetAccessSettingsRequest) (
 
-		// P3：startBot 深链 + inline callback 闭环。
+		// P3: startBot deep link + inline callback loop.
 		any, error) {
 		return r.onBotsGetAccessSettings(ctx, layerRequest.
 			Bot)
@@ -175,7 +186,7 @@ func (r *Router) registerBots(d *tlprofile.Dispatcher) {
 	})
 	registerRPC[*tg.MessagesSetBotPrecheckoutResultsRequest](d, tlprofile.SemanticMethodMessagesSetBotPrecheckoutResults, func(ctx context.Context,
 
-		// callerBotID 校验调用者本身是 bot 账号，返回其 user_id（bot-only RPC 用）。
+		// callerBotID validates that the caller itself is a bot account and returns its user_id (for bot-only RPCs).
 		layerRequest *tg.MessagesSetBotPrecheckoutResultsRequest) (any, error) {
 		return r.onMessagesSetBotPrecheckoutResults(ctx, layerRequest)
 	})
@@ -291,11 +302,119 @@ func (r *Router) onBotsExportBotToken(ctx context.Context, req *tg.BotsExportBot
 	return &tg.BotsExportedBotToken{Token: token}, nil
 }
 
-// isDefaultCommandsTarget 报告请求是否落在 P2 唯一持久化的桶（default scope +
-// 空 lang_code）。非 default scope 或非空 lang_code 一律接受但不存储——否则会
-// 用某语言/某 scope 的命令覆盖唯一的全局 default 桶（reset 还会误清全局）。
-func isDefaultCommandsTarget(scope tg.BotCommandScopeClass, langCode string) bool {
-	return isDefaultBotCommandScope(scope) && langCode == ""
+func (r *Router) domainBotCommandScope(ctx context.Context, callerUserID int64, scope tg.BotCommandScopeClass, langCode string) (domain.BotCommandScope, error) {
+	out := domain.BotCommandScope{LangCode: langCode}
+	switch s := scope.(type) {
+	case nil, *tg.BotCommandScopeDefault:
+		out.Kind = domain.BotCommandScopeKindDefault
+	case *tg.BotCommandScopeUsers:
+		out.Kind = domain.BotCommandScopeKindUsers
+	case *tg.BotCommandScopeChats:
+		out.Kind = domain.BotCommandScopeKindChats
+	case *tg.BotCommandScopeChatAdmins:
+		out.Kind = domain.BotCommandScopeKindChatAdmins
+	case *tg.BotCommandScopePeer:
+		if s == nil {
+			return domain.BotCommandScope{}, peerIDInvalidErr()
+		}
+		peer, err := r.checkedDomainPeerFromInputPeer(ctx, callerUserID, s.Peer)
+		if err != nil {
+			return domain.BotCommandScope{}, err
+		}
+		if err := r.validateBotCommandScopePeer(ctx, callerUserID, peer); err != nil {
+			return domain.BotCommandScope{}, err
+		}
+		out.Kind, out.Peer = domain.BotCommandScopeKindPeer, peer
+	case *tg.BotCommandScopePeerAdmins:
+		if s == nil {
+			return domain.BotCommandScope{}, peerIDInvalidErr()
+		}
+		peer, err := r.checkedDomainPeerFromInputPeer(ctx, callerUserID, s.Peer)
+		if err != nil {
+			return domain.BotCommandScope{}, err
+		}
+		if err := r.validateBotCommandScopePeer(ctx, callerUserID, peer); err != nil {
+			return domain.BotCommandScope{}, err
+		}
+		out.Kind, out.Peer = domain.BotCommandScopeKindPeerAdmins, peer
+	case *tg.BotCommandScopePeerUser:
+		if s == nil {
+			return domain.BotCommandScope{}, peerIDInvalidErr()
+		}
+		peer, err := r.checkedDomainPeerFromInputPeer(ctx, callerUserID, s.Peer)
+		if err != nil {
+			return domain.BotCommandScope{}, err
+		}
+		if err := r.validateBotCommandScopePeer(ctx, callerUserID, peer); err != nil {
+			return domain.BotCommandScope{}, err
+		}
+		target, found, err := r.userFromInput(ctx, callerUserID, s.UserID)
+		if err != nil {
+			return domain.BotCommandScope{}, internalErr()
+		}
+		if !found {
+			return domain.BotCommandScope{}, userIDInvalidErr()
+		}
+		out.Kind, out.Peer, out.UserID = domain.BotCommandScopeKindPeerUser, peer, target.ID
+	default:
+		return domain.BotCommandScope{}, botCommandInvalidErr()
+	}
+	normalized, ok := domain.NormalizeBotCommandScope(out)
+	if !ok {
+		return domain.BotCommandScope{}, botCommandInvalidErr()
+	}
+	return normalized, nil
+}
+
+func (r *Router) validateBotCommandScopePeer(ctx context.Context, callerUserID int64, peer domain.Peer) error {
+	switch peer.Type {
+	case domain.PeerTypeUser:
+		if peer.ID <= 0 || r.deps.Users == nil {
+			return peerIDInvalidErr()
+		}
+		u, found, err := r.deps.Users.ByID(ctx, callerUserID, peer.ID)
+		if err != nil {
+			return internalErr()
+		}
+		if !found || u.ID == 0 || u.Deleted {
+			return peerIDInvalidErr()
+		}
+		return nil
+	case domain.PeerTypeChannel:
+		if peer.ID <= 0 || r.deps.Channels == nil {
+			return peerIDInvalidErr()
+		}
+		if _, err := r.deps.Channels.ResolveChannel(ctx, callerUserID, peer.ID); err != nil {
+			return peerIDInvalidErr()
+		}
+		return nil
+	default:
+		return peerIDInvalidErr()
+	}
+}
+
+func (r *Router) setBotCommandsForScope(ctx context.Context, botID int64, scope domain.BotCommandScope, commands []domain.BotCommand) error {
+	if scope.IsDefault() {
+		_, err := r.deps.Bots.SetBotCommands(ctx, botID, commands)
+		return err
+	}
+	svc, ok := r.deps.Bots.(botScopedCommandsService)
+	if !ok {
+		return botCommandInvalidErr()
+	}
+	_, err := svc.SetBotCommandsForScope(ctx, botID, scope, commands)
+	return err
+}
+
+func (r *Router) getBotCommandsForScope(ctx context.Context, botID int64, scope domain.BotCommandScope) ([]domain.BotCommand, error) {
+	if scope.IsDefault() {
+		return r.deps.Bots.GetBotCommands(ctx, botID)
+	}
+	svc, ok := r.deps.Bots.(botScopedCommandsService)
+	if !ok {
+		return nil, botCommandInvalidErr()
+	}
+	return svc.GetBotCommandsForScope(ctx, botID, scope)
 }
 
 func (r *Router) onBotsSetBotCommands(ctx context.Context, req *tg.BotsSetBotCommandsRequest) (bool, error) {
@@ -303,12 +422,11 @@ func (r *Router) onBotsSetBotCommands(ctx context.Context, req *tg.BotsSetBotCom
 	if err != nil {
 		return false, err
 	}
-	// P2 仅持久化 default scope + 空 lang_code；其它接受但不存储（记 todo），避免
-	// 覆盖全局桶，也避免客户端因 error 重试。
-	if !isDefaultCommandsTarget(req.Scope, req.LangCode) {
-		return true, nil
+	scope, err := r.domainBotCommandScope(ctx, botID, req.Scope, req.LangCode)
+	if err != nil {
+		return false, err
 	}
-	if _, err := r.deps.Bots.SetBotCommands(ctx, botID, domainBotCommands(req.Commands)); err != nil {
+	if err := r.setBotCommandsForScope(ctx, botID, scope, domainBotCommands(req.Commands)); err != nil {
 		return false, setBotCommandsErr(err)
 	}
 	r.invalidateChannelFullBotInfoCache()
@@ -321,10 +439,11 @@ func (r *Router) onBotsResetBotCommands(ctx context.Context, req *tg.BotsResetBo
 	if err != nil {
 		return false, err
 	}
-	if !isDefaultCommandsTarget(req.Scope, req.LangCode) {
-		return true, nil
+	scope, err := r.domainBotCommandScope(ctx, botID, req.Scope, req.LangCode)
+	if err != nil {
+		return false, err
 	}
-	if _, err := r.deps.Bots.SetBotCommands(ctx, botID, nil); err != nil {
+	if err := r.setBotCommandsForScope(ctx, botID, scope, nil); err != nil {
 		return false, setBotCommandsErr(err)
 	}
 	r.invalidateChannelFullBotInfoCache()
@@ -337,18 +456,19 @@ func (r *Router) onBotsGetBotCommands(ctx context.Context, req *tg.BotsGetBotCom
 	if err != nil {
 		return nil, err
 	}
-	if !isDefaultCommandsTarget(req.Scope, req.LangCode) {
-		return []tg.BotCommand{}, nil
-	}
-	commands, err := r.deps.Bots.GetBotCommands(ctx, botID)
+	scope, err := r.domainBotCommandScope(ctx, botID, req.Scope, req.LangCode)
 	if err != nil {
-		return nil, internalErr()
+		return nil, err
+	}
+	commands, err := r.getBotCommandsForScope(ctx, botID, scope)
+	if err != nil {
+		return nil, setBotCommandsErr(err)
 	}
 	return tgBotCommands(commands), nil
 }
 
-// resolveBotInfoTarget 解析 setBotInfo/getBotInfo 的目标 bot：带 bot 参数→owner 校验
-// 该 bot；不带→调用者本身须为 bot。
+// resolveBotInfoTarget resolves the target bot of setBotInfo/getBotInfo: with a bot parameter ->
+// the owner is validated against that bot; without -> the caller itself must be a bot.
 func (r *Router) resolveBotInfoTarget(ctx context.Context, bot tg.InputUserClass, hasBot bool) (int64, error) {
 	userID, _, err := r.currentUserID(ctx)
 	if err != nil {
@@ -371,7 +491,7 @@ func (r *Router) resolveBotInfoTarget(ctx context.Context, bot tg.InputUserClass
 		}
 		return target.ID, nil
 	}
-	// 无 bot 参数：调用者必须是 bot 自己。
+	// No bot parameter: the caller must be the bot itself.
 	if _, found, err := r.deps.Bots.BotInfo(ctx, userID); err != nil {
 		return 0, internalErr()
 	} else if !found {
@@ -386,7 +506,7 @@ func (r *Router) onBotsSetBotInfo(ctx context.Context, req *tg.BotsSetBotInfoReq
 	if err != nil {
 		return false, err
 	}
-	// 非空 lang_code：本地化 name/about/description 接受但不存储（否则写穿全局列）。
+	// Non-empty lang_code: the localized name/about/description is accepted but not stored (otherwise it would write through to the global columns).
 	if req.LangCode != "" {
 		return true, nil
 	}
@@ -424,6 +544,112 @@ func (r *Router) onBotsGetBotInfo(ctx context.Context, req *tg.BotsGetBotInfoReq
 	return &tg.BotsBotInfo{Name: name, About: about, Description: description}, nil
 }
 
+// onBotsSetBotSettings handles bots.setBotSettings (Layer 235): the capability/
+// profile flags are written to the bot's stored profile and projected onto the
+// returned User (and, on the next getUsers/getFullUser, user.flags2). The bot
+// may target itself (no bot parameter) or its owner may target a managed bot;
+// any other caller is rejected with BOT_INVALID (non-owner) or USER_BOT_INVALID
+// (caller not a bot and no target).
+func (r *Router) onBotsSetBotSettings(ctx context.Context, req *tg.BotsSetBotSettingsRequest) (tg.UserClass, error) {
+	if req == nil || r.deps.Bots == nil {
+		return nil, botInvalidErr()
+	}
+	bot, hasBot := req.GetBot()
+	botID, err := r.resolveBotInfoTarget(ctx, bot, hasBot)
+	if err != nil {
+		return nil, err
+	}
+	var upd domain.BotSettingsUpdate
+	if v, ok := req.GetInlineMode(); ok {
+		upd.SetInlineMode, upd.InlineMode = true, v
+	}
+	if v, ok := req.GetInlinePlaceholder(); ok {
+		upd.SetInlinePlaceholder, upd.InlinePlaceholder = true, v
+	}
+	if v, ok := req.GetInlineGeo(); ok {
+		upd.SetInlineGeo, upd.InlineGeo = true, v
+	}
+	if v, ok := req.GetInlineFeedback(); ok {
+		upd.SetInlineFeedback, upd.InlineFeedback = true, v
+	}
+	if v, ok := req.GetNochats(); ok {
+		upd.SetNochats, upd.Nochats = true, v
+	}
+	if v, ok := req.GetChatHistory(); ok {
+		upd.SetChatHistory, upd.ChatHistory = true, v
+	}
+	if v, ok := req.GetBusiness(); ok {
+		upd.SetBusiness, upd.Business = true, v
+	}
+	if v, ok := req.GetCanManageBots(); ok {
+		upd.SetCanManageBots, upd.CanManageBots = true, v
+	}
+	if v, ok := req.GetGuestchat(); ok {
+		upd.SetGuestchat, upd.Guestchat = true, v
+	}
+	if v, ok := req.GetGuard(); ok {
+		upd.SetGuard, upd.Guard = true, v
+	}
+	if v, ok := req.GetForumView(); ok {
+		upd.SetForumView, upd.ForumView = true, v
+	}
+	if v, ok := req.GetForumCanManageTopics(); ok {
+		upd.SetForumCanManageTopics, upd.ForumCanManageTopics = true, v
+	}
+	if v, ok := req.GetForumSidebar(); ok {
+		upd.SetForumSidebar, upd.ForumSidebar = true, v
+	}
+	if v, ok := req.GetBotToBotCommunicationMode(); ok {
+		upd.SetBotToBotCommunicationMode, upd.BotToBotCommunicationMode = true, v
+	}
+	if v, ok := req.GetCallbackMode(); ok {
+		upd.SetCallbackMode, upd.CallbackMode = true, v
+	}
+	if _, err := r.deps.Bots.SetBotSettings(ctx, botID, upd); err != nil {
+		return nil, setBotSettingsErr(err)
+	}
+	r.invalidateChannelFullBotInfoCache()
+	r.invalidateRPCProjectionForUser(botID)
+	currentUserID, _, _ := r.currentUserID(ctx)
+	u, found, err := r.deps.Users.ByID(ctx, currentUserID, botID)
+	if err != nil {
+		return nil, internalErr()
+	}
+	if !found {
+		return nil, botInvalidErr()
+	}
+	if currentUserID == botID {
+		return r.tgSelfUser(u), nil
+	}
+	return r.tgUser(u), nil
+}
+
+func (r *Router) botMenuButtonTargetUser(ctx context.Context, botID int64, input tg.InputUserClass) (int64, error) {
+	switch v := input.(type) {
+	case nil, *tg.InputUserEmpty:
+		return 0, nil
+	case *tg.InputUserSelf:
+		if v == nil {
+			return 0, userIDInvalidErr()
+		}
+		return botID, nil
+	case *tg.InputUser:
+		if v == nil || v.UserID <= 0 || v.AccessHash == 0 {
+			return 0, userIDInvalidErr()
+		}
+		u, found, err := r.userFromInput(ctx, botID, v)
+		if err != nil {
+			return 0, internalErr()
+		}
+		if !found {
+			return 0, userIDInvalidErr()
+		}
+		return u.ID, nil
+	default:
+		return 0, userIDInvalidErr()
+	}
+}
+
 func (r *Router) onBotsSetBotMenuButton(ctx context.Context, req *tg.BotsSetBotMenuButtonRequest) (bool, error) {
 	botID, err := r.callerBotID(ctx)
 	if err != nil {
@@ -433,7 +659,18 @@ func (r *Router) onBotsSetBotMenuButton(ctx context.Context, req *tg.BotsSetBotM
 	if err != nil {
 		return false, err
 	}
-	if _, err := r.deps.Bots.SetBotMenuButton(ctx, botID, button); err != nil {
+	targetUserID, err := r.botMenuButtonTargetUser(ctx, botID, req.UserID)
+	if err != nil {
+		return false, err
+	}
+	if targetUserID == 0 {
+		_, err = r.deps.Bots.SetBotMenuButton(ctx, botID, button)
+	} else if svc, ok := r.deps.Bots.(botMenuButtonForUserService); ok {
+		_, err = svc.SetBotMenuButtonForUser(ctx, botID, targetUserID, button)
+	} else {
+		err = domain.ErrBotMenuButtonInvalid
+	}
+	if err != nil {
 		return false, setBotMenuButtonErr(err)
 	}
 	r.invalidateChannelFullBotInfoCache()
@@ -446,22 +683,25 @@ func (r *Router) onBotsGetBotMenuButton(ctx context.Context, userid tg.InputUser
 	if err != nil {
 		return nil, err
 	}
-	button, err := r.deps.Bots.GetBotMenuButton(ctx, botID)
+	targetUserID, err := r.botMenuButtonTargetUser(ctx, botID, userid)
 	if err != nil {
-		return nil, internalErr()
+		return nil, err
+	}
+	var button domain.BotMenuButton
+	if targetUserID == 0 {
+		button, err = r.deps.Bots.GetBotMenuButton(ctx, botID)
+	} else if svc, ok := r.deps.Bots.(botMenuButtonForUserService); ok {
+		button, err = svc.GetBotMenuButtonForUser(ctx, botID, targetUserID)
+	} else {
+		err = domain.ErrBotMenuButtonInvalid
+	}
+	if err != nil {
+		return nil, setBotMenuButtonErr(err)
 	}
 	return tgBotMenuButton(button), nil
 }
 
-// --- tg ↔ domain 转换 ---
-
-func isDefaultBotCommandScope(scope tg.BotCommandScopeClass) bool {
-	if scope == nil {
-		return true
-	}
-	_, ok := scope.(*tg.BotCommandScopeDefault)
-	return ok
-}
+// --- tg <-> domain conversion ---
 
 func domainBotCommands(in []tg.BotCommand) []domain.BotCommand {
 	out := make([]domain.BotCommand, 0, len(in))

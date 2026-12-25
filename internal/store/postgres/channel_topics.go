@@ -105,8 +105,9 @@ updated_dialog AS (
 SELECT EXISTS (SELECT 1 FROM updated_dialog)::boolean`, userID, channelID, enabled).Scan(&changed); err != nil {
 		return false, fmt.Errorf("set channel view forum as messages: %w", err)
 	}
-	// 连接池写后同步失效本进程 dialog 缓存，保证同实例 read-your-write；
-	// 跨实例由 dialog_light NOTIFY 异步兜底。
+	// After the pool write, synchronously invalidate this process's dialog cache, guaranteeing
+	// same-instance read-your-write; cross-instance is eventually covered asynchronously by
+	// dialog_light NOTIFY.
 	if changed && s.dialogCacheActive(s.db) {
 		s.dialogCache.delete(userID, channelID)
 	}
@@ -203,8 +204,22 @@ func (s *ChannelStore) EditForumTopic(ctx context.Context, req domain.EditChanne
 		return domain.EditChannelForumTopicResult{}, domain.ErrChannelForumMissing
 	}
 	topic, err := s.getForumTopic(ctx, s.db, req.ChannelID, req.TopicID)
+	generalMissing := false
 	if err != nil {
-		return domain.EditChannelForumTopicResult{}, err
+		// The General topic (id=1) is computed on the fly rather than seeded;
+		// materialize its row on the first close/hide/title edit.
+		if req.TopicID != domain.ForumGeneralTopicID || !errors.Is(err, domain.ErrMessageIDInvalid) {
+			return domain.EditChannelForumTopicResult{}, err
+		}
+		generalMissing = true
+		topic = domain.ChannelForumTopic{
+			ChannelID:     req.ChannelID,
+			TopicID:       domain.ForumGeneralTopicID,
+			Title:         "General",
+			CreatorUserID: channel.CreatorUserID,
+			Date:          channel.Date,
+			TopMessageID:  channel.TopMessageID,
+		}
 	}
 	selfBoostsApplied := 0
 	if channel.Megagroup {
@@ -267,7 +282,24 @@ func (s *ChannelStore) EditForumTopic(ctx context.Context, req domain.EditChanne
 	if err != nil {
 		return domain.EditChannelForumTopicResult{}, err
 	}
-	if _, err := s.db.Exec(ctx, `
+	if generalMissing {
+		if _, err := s.db.Exec(ctx, `
+INSERT INTO channel_forum_topics (
+    channel_id, topic_id, creator_user_id, title, icon_color, icon_emoji_id,
+    closed, hidden, date, top_message_id, read_inbox_max_id, read_outbox_max_id
+) VALUES ($1, $2, $3, $4, 0, $5, $6, $7, $8, $9, $2, $2)
+ON CONFLICT (channel_id, topic_id) DO UPDATE
+SET title = EXCLUDED.title,
+    icon_emoji_id = EXCLUDED.icon_emoji_id,
+    closed = EXCLUDED.closed,
+    hidden = EXCLUDED.hidden,
+    top_message_id = GREATEST(channel_forum_topics.top_message_id, EXCLUDED.top_message_id),
+    deleted = false,
+    updated_at = now()`,
+			req.ChannelID, req.TopicID, next.CreatorUserID, next.Title, next.IconEmojiID, next.Closed, next.Hidden, next.Date, res.Message.ID); err != nil {
+			return domain.EditChannelForumTopicResult{}, fmt.Errorf("insert general forum topic: %w", err)
+		}
+	} else if _, err := s.db.Exec(ctx, `
 UPDATE channel_forum_topics
 SET title = $3,
     icon_emoji_id = $4,
@@ -482,18 +514,28 @@ func (s *ChannelStore) ListForumTopics(ctx context.Context, viewerUserID int64, 
 		limit = domain.MaxChannelForumTopicsLimit
 	}
 	query := strings.TrimSpace(strings.ToLower(filter.Query))
-	countArgs := []any{filter.ChannelID, member.AvailableMinID, query}
-	countSQL := `
+	// baseArgs/baseWhere carry the shared predicates (member visibility, title
+	// search and the optional Layer 234 closed/icon filters) so the count and the
+	// page always agree.
+	baseArgs := []any{filter.ChannelID, member.AvailableMinID, query}
+	baseWhere := `channel_id = $1 AND NOT deleted AND topic_id > $2 AND ($3 = '' OR POSITION($3 IN LOWER(title)) > 0)`
+	if filter.Closed != nil {
+		baseArgs = append(baseArgs, *filter.Closed)
+		baseWhere += fmt.Sprintf(" AND closed = $%d", len(baseArgs))
+	}
+	if filter.IconEmojiID != nil {
+		baseArgs = append(baseArgs, *filter.IconEmojiID)
+		baseWhere += fmt.Sprintf(" AND icon_emoji_id = $%d", len(baseArgs))
+	}
+	var total int
+	if err := s.db.QueryRow(ctx, `
 SELECT COUNT(*)::int
 FROM channel_forum_topics
-WHERE channel_id = $1 AND NOT deleted AND topic_id > $2
-  AND ($3 = '' OR POSITION($3 IN LOWER(title)) > 0)`
-	var total int
-	if err := s.db.QueryRow(ctx, countSQL, countArgs...).Scan(&total); err != nil {
+WHERE `+baseWhere, baseArgs...).Scan(&total); err != nil {
 		return domain.ChannelForumTopicList{}, fmt.Errorf("count forum topics: %w", err)
 	}
-	args := []any{filter.ChannelID, member.AvailableMinID, query}
-	where := `channel_id = $1 AND NOT deleted AND topic_id > $2 AND ($3 = '' OR POSITION($3 IN LOWER(title)) > 0)`
+	args := append([]any(nil), baseArgs...)
+	where := baseWhere
 	offsetID := filter.OffsetTopic
 	if offsetID == 0 {
 		offsetID = filter.OffsetID
@@ -762,8 +804,10 @@ GROUP BY reply_to_top_id`, channelID, roots)
 		if err != nil {
 			return fmt.Errorf("load channel reply stats: %w", err)
 		}
-		// 只为「确有回复」的 root 再查最近回复者:普通频道/群历史页里绝大多数消息没有 thread
-		// 回复,rootsWithReplies 为空则跳过第二条查询,热读路径(getHistory/getDialogs)零额外往返。
+		// Only query recent repliers for roots that actually have replies: in ordinary channel/
+		// group history pages the vast majority of messages have no thread replies, so an empty
+		// rootsWithReplies skips the second query, giving the hot read paths (getHistory/
+		// getDialogs) zero extra round trips.
 		var rootsWithReplies []int32
 		for rows.Next() {
 			var rootID, count, maxID, repliesPts int
@@ -791,8 +835,9 @@ GROUP BY reply_to_top_id`, channelID, roots)
 		}
 		rows.Close()
 
-		// 与 memory store 的 channelMessageRepliesLocked 对齐:补齐每个 root 的最近回复者。
-		// 此前只算了 count/max/pts,RecentRepliers 恒为 nil,导致频道帖评论入口不显示最近回复者头像。
+		// Align with the memory store's channelMessageRepliesLocked: fill in each root's recent
+		// repliers. Previously only count/max/pts were computed and RecentRepliers was always nil,
+		// so the channel post comment entry did not show recent replier avatars.
 		repliers, err := s.channelRecentRepliers(ctx, db, channelID, rootsWithReplies)
 		if err != nil {
 			return err
@@ -811,9 +856,10 @@ GROUP BY reply_to_top_id`, channelID, roots)
 	return nil
 }
 
-// channelRecentRepliers 返回每个 root 最近 3 个去重回复者(newest-first),与 memory store 的
-// channelMessageRepliesLocked 一致:发送者优先取 from_peer(send-as/匿名管理员),为空时回退
-// sender_user_id;按各回复者最新一条回复的 id 倒序取前 3 个。
+// channelRecentRepliers returns each root's 3 most recent distinct repliers (newest-first),
+// consistent with the memory store's channelMessageRepliesLocked: the sender is taken from
+// from_peer (send-as/anonymous admin) when present, otherwise falling back to sender_user_id;
+// the top 3 are taken by each replier's latest reply id, descending.
 func (s *ChannelStore) channelRecentRepliers(ctx context.Context, db sqlcgen.DBTX, channelID int64, roots []int32) (map[int][]domain.Peer, error) {
 	if len(roots) == 0 {
 		return nil, nil

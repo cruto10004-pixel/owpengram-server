@@ -637,7 +637,11 @@ func TestLayerAdmissionUploadFieldsCoverEveryProfile(t *testing.T) {
 			if _, err := r.AdmitLayer(profile, &atCap, tlprofile.Limits{}); err != nil {
 				t.Fatal(err)
 			}
-			for _, totalParts := range []int{0, -1, appfiles.MaxUploadParts + 1} {
+			unknown := encodeExactLayerRPC(t, profile, &tg.UploadSaveBigFilePartRequest{FileTotalParts: -1, Bytes: []byte{1}})
+			if _, err := r.AdmitLayer(profile, &unknown, tlprofile.Limits{}); err != nil {
+				t.Fatalf("generated upload with unknown total: %v", err)
+			}
+			for _, totalParts := range []int{0, -2, appfiles.MaxUploadParts + 1} {
 				body := encodeExactLayerRPC(t, profile, &tg.UploadSaveBigFilePartRequest{FileTotalParts: totalParts})
 				original := body.Copy()
 				if _, err := r.AdmitLayer(profile, &body, tlprofile.Limits{}); !tgerr.Is(err, "FILE_PART_INVALID") {
@@ -691,6 +695,81 @@ func TestLayerDispatchRejectsUnsupportedWrapperBeforeHandler(t *testing.T) {
 	}
 	if _, method, err := r.DispatchAdmitted(context.Background(), [8]byte{1}, 10, 0, 0, admitted); method != "help.getConfig" || !tgerr.Is(err, "NOT_IMPLEMENTED") {
 		t.Fatalf("dispatch = method:%q err:%v", method, err)
+	}
+}
+
+func TestLayerDispatchAcceptsMessagesRangeWrapper(t *testing.T) {
+	r := New(Config{DC: 2, IP: "127.0.0.1", Port: 2398}, Deps{}, zaptest.NewLogger(t), clock.System)
+	request := &tg.InvokeWithLayerRequest{
+		Layer: int(tlprofile.Profile227),
+		Query: &tg.InvokeWithMessagesRangeRequest{
+			Range: tg.MessageRange{MinID: 10, MaxID: 20},
+			Query: &tg.HelpGetConfigRequest{},
+		},
+	}
+	var body bin.Buffer
+	if err := request.Encode(&body); err != nil {
+		t.Fatal(err)
+	}
+	admitted, err := r.AdmitUnprofiled(&body, tlprofile.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, method, err := r.DispatchAdmitted(context.Background(), [8]byte{1}, 10, 0, 0, admitted)
+	if method != "help.getConfig" || err != nil {
+		t.Fatalf("dispatch = method:%q err:%v", method, err)
+	}
+	if _, ok := dispatchCanonicalValue(result).(*tg.Config); !ok {
+		t.Fatalf("result = %T, want *tg.Config", dispatchCanonicalValue(result))
+	}
+}
+
+func TestLayerDispatchAcceptsApnsSecretWrapper(t *testing.T) {
+	r := New(Config{DC: 2, IP: "127.0.0.1", Port: 2398}, Deps{}, zaptest.NewLogger(t), clock.System)
+	request := &tg.InvokeWithLayerRequest{
+		Layer: int(tlprofile.Profile227),
+		Query: &tg.InvokeWithApnsSecretRequest{
+			Nonce:  "nonce",
+			Secret: "secret",
+			Query:  &tg.HelpGetConfigRequest{},
+		},
+	}
+	var body bin.Buffer
+	if err := request.Encode(&body); err != nil {
+		t.Fatal(err)
+	}
+	admitted, err := r.AdmitUnprofiled(&body, tlprofile.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, method, err := r.DispatchAdmitted(context.Background(), [8]byte{1}, 10, 0, 0, admitted)
+	if method != "help.getConfig" || err != nil {
+		t.Fatalf("dispatch = method:%q err:%v", method, err)
+	}
+	if _, ok := dispatchCanonicalValue(result).(*tg.Config); !ok {
+		t.Fatalf("result = %T, want *tg.Config", dispatchCanonicalValue(result))
+	}
+}
+
+func TestLayerDispatchRejectsInvalidApnsSecretWrapper(t *testing.T) {
+	r := New(Config{DC: 2, IP: "127.0.0.1", Port: 2398}, Deps{}, zaptest.NewLogger(t), clock.System)
+	var body bin.Buffer
+	body.PutID(tg.InvokeWithApnsSecretRequestTypeID)
+	body.PutString("nonce")
+	body.PutInt(10) // truncated secret string
+	if _, err := r.AdmitUnprofiled(&body, tlprofile.Limits{}); err == nil {
+		t.Fatalf("truncated invokeWithApnsSecret was admitted")
+	}
+}
+
+func TestLayerDispatchRejectsInvalidMessagesRangeWrapper(t *testing.T) {
+	r := New(Config{DC: 2, IP: "127.0.0.1", Port: 2398}, Deps{}, zaptest.NewLogger(t), clock.System)
+	var body bin.Buffer
+	body.PutID(tg.InvokeWithMessagesRangeRequestTypeID)
+	body.PutID(tg.MessageRangeTypeID)
+	body.PutInt(10)
+	if _, err := r.AdmitUnprofiled(&body, tlprofile.Limits{}); err == nil {
+		t.Fatalf("truncated invokeWithMessagesRange was admitted")
 	}
 }
 

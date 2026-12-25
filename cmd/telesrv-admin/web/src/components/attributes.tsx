@@ -1,7 +1,6 @@
-import { AtSign, LifeBuoy, Mail, Palette, Phone, Settings2, Smile, UserRoundPen } from "lucide-react";
+import { AtSign, LifeBuoy, Mail, Palette, Phone, Settings2, Smile, UserRound } from "./icons";
 import { useEffect, useState } from "react";
 import { ActionButton } from "./ActionButton";
-import { useI18n } from "../i18n";
 import { toInt } from "../lib/format";
 import type { ChannelRow } from "../types";
 
@@ -9,10 +8,9 @@ type IDKey = "user_id" | "channel_id";
 
 // SupportAction toggles the official-support flag (users/bots only).
 export function SupportAction({ id, support, onDone }: { id: number; support: boolean; onDone: () => void }) {
-  const { t } = useI18n();
   return (
     <ActionButton
-      label={support ? t("attr.clearSupport") : t("attr.setSupport")}
+      label={support ? "Clear support" : "Mark as support"}
       icon={<LifeBuoy size={15} />}
       tone="neutral"
       path="/api/actions/set-support"
@@ -30,16 +28,15 @@ export function UsernameAction({ idKey, id, path, current, onDone }: {
   current: string;
   onDone: () => void;
 }) {
-  const { t } = useI18n();
   const [username, setUsername] = useState(current.replace(/^@/, ""));
   return (
     <div className="attr-block">
       <label className="duration-field">
-        <span>{t("attr.username")}</span>
+        <span>{"Username"}</span>
         <input value={username} onChange={(e) => setUsername(e.target.value)} placeholder="username" />
       </label>
       <ActionButton
-        label={t("attr.setUsername")}
+        label={"Set username"}
         icon={<AtSign size={15} />}
         tone="neutral"
         path={path}
@@ -50,45 +47,88 @@ export function UsernameAction({ idKey, id, path, current, onDone }: {
   );
 }
 
-export function ProfileAction({ id, firstName, lastName, onDone }: {
+// ProfileNameAction force-sets a user's first and last name.
+export function ProfileNameAction({ id, path, currentFirstName, currentLastName, onDone }: {
   id: number;
-  firstName: string;
-  lastName: string;
+  path: string;
+  currentFirstName: string;
+  currentLastName: string;
   onDone: () => void;
 }) {
-  const { t } = useI18n();
-  const [first, setFirst] = useState(firstName);
-  const [last, setLast] = useState(lastName);
-  useEffect(() => { setFirst(firstName); setLast(lastName); }, [firstName, lastName]);
+  const [firstName, setFirstName] = useState(currentFirstName);
+  const [lastName, setLastName] = useState(currentLastName);
   return (
     <div className="attr-block">
-      <label className="duration-field"><span>{t("attr.firstName")}</span><input value={first} onChange={(event) => setFirst(event.target.value)} maxLength={64} /></label>
-      <label className="duration-field"><span>{t("attr.lastName")}</span><input value={last} onChange={(event) => setLast(event.target.value)} maxLength={64} /></label>
-      <ActionButton label={t("attr.setProfileName")} icon={<UserRoundPen size={15} />} tone="neutral" path="/api/actions/set-account-profile" payload={() => ({ user_id: id, first_name: first.trim(), last_name: last.trim() })} onDone={onDone} />
+      <label className="duration-field">
+        <span>{"First name"}</span>
+        <input value={firstName} onChange={(e) => setFirstName(e.target.value)} placeholder="First name" />
+      </label>
+      <label className="duration-field">
+        <span>{"Last name"}</span>
+        <input value={lastName} onChange={(e) => setLastName(e.target.value)} placeholder="Last name" />
+      </label>
+      <ActionButton
+        label={"Set name"}
+        icon={<UserRound size={15} />}
+        tone="neutral"
+        path={path}
+        payload={() => ({ user_id: id, first_name: firstName.trim(), last_name: lastName.trim() })}
+        onDone={onDone}
+      />
     </div>
   );
 }
 
-export function PhoneAction({ id, current, onDone }: { id: number; current: string; onDone: () => void }) {
-  const { t } = useI18n();
+// PhoneAction force-sets a user's phone number. The backend rejects a value
+// already tied to another account.
+export function PhoneAction({ id, path, current, onDone }: {
+  id: number;
+  path: string;
+  current: string;
+  onDone: () => void;
+}) {
   const [phone, setPhone] = useState(current);
-  useEffect(() => setPhone(current), [current]);
   return (
     <div className="attr-block">
-      <label className="duration-field"><span>{t("attr.phoneNumber")}</span><input value={phone} onChange={(event) => setPhone(event.target.value)} inputMode="tel" /></label>
-      <ActionButton label={t("attr.setPhone")} icon={<Phone size={15} />} tone="warn" path="/api/actions/set-account-phone" payload={() => ({ user_id: id, phone: phone.trim() })} onDone={onDone} />
+      <label className="duration-field">
+        <span>{"Phone number"}</span>
+        <input value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="15551234567" />
+      </label>
+      <ActionButton
+        label={"Set phone"}
+        icon={<Phone size={15} />}
+        tone="warn"
+        path={path}
+        payload={() => ({ user_id: id, phone: phone.trim() })}
+        onDone={onDone}
+      />
     </div>
   );
 }
 
-export function LoginEmailAction({ id, current, onDone }: { id: number; current: string; onDone: () => void }) {
-  const { t } = useI18n();
+// LoginEmailAction sets, or (left empty) clears, the login/signup email
+// factor. The backend rejects an email already tied to another account.
+export function LoginEmailAction({ id, path, current, onDone }: {
+  id: number;
+  path: string;
+  current: string;
+  onDone: () => void;
+}) {
   const [email, setEmail] = useState(current);
-  useEffect(() => setEmail(current), [current]);
   return (
     <div className="attr-block">
-      <label className="duration-field"><span>{t("attr.loginEmail")}</span><input value={email} onChange={(event) => setEmail(event.target.value)} type="email" placeholder={t("attr.loginEmailPlaceholder")} /></label>
-      <ActionButton label={t("attr.setLoginEmail")} icon={<Mail size={15} />} tone="neutral" path="/api/actions/set-account-login-email" payload={() => ({ user_id: id, email: email.trim() })} onDone={onDone} />
+      <label className="duration-field">
+        <span>{"Login email"}</span>
+        <input value={email} onChange={(e) => setEmail(e.target.value)} placeholder="name@example.com (empty clears it)" type="email" />
+      </label>
+      <ActionButton
+        label={email.trim() ? "Set login email" : "Clear login email"}
+        icon={<Mail size={15} />}
+        tone="warn"
+        path={path}
+        payload={() => ({ user_id: id, email: email.trim() })}
+        onDone={onDone}
+      />
     </div>
   );
 }
@@ -100,25 +140,24 @@ export function ColorAction({ idKey, id, path, onDone }: {
   path: string;
   onDone: () => void;
 }) {
-  const { t } = useI18n();
   const [forProfile, setForProfile] = useState(false);
   const [hasColor, setHasColor] = useState(true);
   const [color, setColor] = useState("0");
   const [bgEmoji, setBgEmoji] = useState("");
   return (
     <div className="attr-block">
-      <label className="checkline"><input type="checkbox" checked={forProfile} onChange={(e) => setForProfile(e.target.checked)} /> {t("attr.forProfile")}</label>
-      <label className="checkline"><input type="checkbox" checked={hasColor} onChange={(e) => setHasColor(e.target.checked)} /> {t("attr.hasColor")}</label>
+      <label className="checkline"><input type="checkbox" checked={forProfile} onChange={(e) => setForProfile(e.target.checked)} /> {"Profile color"}</label>
+      <label className="checkline"><input type="checkbox" checked={hasColor} onChange={(e) => setHasColor(e.target.checked)} /> {"Enable color"}</label>
       <label className="duration-field">
-        <span>{t("attr.colorIndex")}</span>
+        <span>{"Color index"}</span>
         <input type="number" min="0" max="20" value={color} onChange={(e) => setColor(e.target.value)} />
       </label>
       <label className="duration-field">
-        <span>{t("attr.bgEmojiID")}</span>
+        <span>{"Background emoji ID"}</span>
         <input value={bgEmoji} onChange={(e) => setBgEmoji(e.target.value)} placeholder="0" />
       </label>
       <ActionButton
-        label={t("attr.setColor")}
+        label={"Set color"}
         icon={<Palette size={15} />}
         tone="neutral"
         path={path}
@@ -142,21 +181,20 @@ export function EmojiStatusAction({ idKey, id, path, onDone }: {
   path: string;
   onDone: () => void;
 }) {
-  const { t } = useI18n();
   const [documentID, setDocumentID] = useState("");
   const [until, setUntil] = useState("0");
   return (
     <div className="attr-block">
       <label className="duration-field">
-        <span>{t("attr.emojiDocID")}</span>
+        <span>{"Emoji document ID"}</span>
         <input value={documentID} onChange={(e) => setDocumentID(e.target.value)} placeholder="0 = clear" />
       </label>
       <label className="duration-field">
-        <span>{t("attr.emojiUntil")}</span>
+        <span>{"Until (unix, 0 = permanent)"}</span>
         <input type="number" min="0" value={until} onChange={(e) => setUntil(e.target.value)} />
       </label>
       <ActionButton
-        label={t("attr.setEmojiStatus")}
+        label={"Set emoji status"}
         icon={<Smile size={15} />}
         tone="neutral"
         path={path}
@@ -169,7 +207,6 @@ export function EmojiStatusAction({ idKey, id, path, onDone }: {
 
 // ChannelSettingsAction force-applies moderation settings to a channel/supergroup.
 export function ChannelSettingsAction({ channel, onDone }: { channel: ChannelRow; onDone: () => void }) {
-  const { t } = useI18n();
   const [gigagroup, setGigagroup] = useState(channel.Gigagroup);
   const [antispam, setAntispam] = useState(channel.AntiSpam);
   const [hidden, setHidden] = useState(channel.ParticipantsHidden);
@@ -206,18 +243,18 @@ export function ChannelSettingsAction({ channel, onDone }: { channel: ChannelRow
   }
   return (
     <div className="attr-block">
-      <label className="checkline"><input type="checkbox" checked={gigagroup} onChange={(e) => setGigagroup(e.target.checked)} /> {t("attr.gigagroup")}</label>
-      <label className="checkline"><input type="checkbox" checked={antispam} onChange={(e) => setAntispam(e.target.checked)} /> {t("attr.antispam")}</label>
-      <label className="checkline"><input type="checkbox" checked={hidden} onChange={(e) => setHidden(e.target.checked)} /> {t("attr.participantsHidden")}</label>
-      <label className="checkline"><input type="checkbox" checked={noforwards} onChange={(e) => setNoforwards(e.target.checked)} /> {t("attr.noforwards")}</label>
-      <label className="checkline"><input type="checkbox" checked={joinToSend} onChange={(e) => setJoinToSend(e.target.checked)} /> {t("attr.joinToSend")}</label>
-      <label className="checkline"><input type="checkbox" checked={joinRequest} onChange={(e) => setJoinRequest(e.target.checked)} /> {t("attr.joinRequest")}</label>
+      <label className="checkline"><input type="checkbox" checked={gigagroup} onChange={(e) => setGigagroup(e.target.checked)} /> {"Gigagroup"}</label>
+      <label className="checkline"><input type="checkbox" checked={antispam} onChange={(e) => setAntispam(e.target.checked)} /> {"Aggressive anti-spam"}</label>
+      <label className="checkline"><input type="checkbox" checked={hidden} onChange={(e) => setHidden(e.target.checked)} /> {"Hide members"}</label>
+      <label className="checkline"><input type="checkbox" checked={noforwards} onChange={(e) => setNoforwards(e.target.checked)} /> {"Restrict forwarding"}</label>
+      <label className="checkline"><input type="checkbox" checked={joinToSend} onChange={(e) => setJoinToSend(e.target.checked)} /> {"Join to send messages"}</label>
+      <label className="checkline"><input type="checkbox" checked={joinRequest} onChange={(e) => setJoinRequest(e.target.checked)} /> {"Join by request"}</label>
       <label className="duration-field">
-        <span>{t("attr.slowmode")}</span>
+        <span>{"Slowmode (seconds)"}</span>
         <input type="number" min="0" max="86400" value={slowmode} onChange={(e) => setSlowmode(e.target.value)} />
       </label>
       <ActionButton
-        label={t("attr.applySettings")}
+        label={"Apply settings"}
         icon={<Settings2 size={15} />}
         tone="warn"
         path="/api/actions/set-channel-settings"

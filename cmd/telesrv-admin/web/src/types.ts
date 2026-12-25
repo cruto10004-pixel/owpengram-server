@@ -24,6 +24,7 @@ export type AccountRow = {
   PremiumUntil: number;
   LastActiveAt: string;
   DeviceCount: number;
+  LoginEmail: string;
 };
 
 export type RestrictionRow = {
@@ -52,39 +53,6 @@ export type AuthorizationRow = {
   ActiveAt: string;
 };
 
-// SharedDeviceAccount is one account whose authorizations matched a
-// SharedDeviceGroup's device fingerprint.
-export type SharedDeviceAccount = {
-  UserID: number;
-  Phone: string;
-  Username: string;
-  FirstName: string;
-  LastName: string;
-  ActiveAt: string;
-};
-
-// SharedDeviceGroup is a device fingerprint (device model + OS + platform +
-// IP) shared by more than one distinct account -- a heuristic multi-account
-// signal, not proof (device_model/system_version are client-reported and
-// spoofable, and IP alone collides behind NAT/shared wifi/carrier CGNAT).
-export type SharedDeviceGroup = {
-  DeviceModel: string;
-  SystemVersion: string;
-  Platform: string;
-  IP: string;
-  AccountCount: number;
-  LastActiveAt: string;
-  Accounts: SharedDeviceAccount[];
-};
-
-export type SharedDeviceGroupListResponse = {
-  limit: number;
-  offset: number;
-  rows: SharedDeviceGroup[];
-  has_more: boolean;
-  next_offset: number;
-};
-
 export type AuditLogRow = {
   ID: number;
   CommandID: string;
@@ -96,6 +64,181 @@ export type AuditLogRow = {
   Error: string;
   Result: string;
   CreatedAt: string;
+  // Only populated by the global listing (GET /api/audit-logs) -- the
+  // per-account/channel/bot AuditLogs arrays already know their own target
+  // from the page they're embedded in.
+  TargetType?: string;
+  TargetID?: number;
+};
+
+export type PremiumPlan = {
+  Months: number;
+  DurationDays: number;
+  AmountStars: number;
+  Enabled: boolean;
+  SortOrder: number;
+  Label: string;
+  ManagedBy: string;
+  Version: number;
+  UpdatedAt: number;
+};
+
+export type PremiumPlanListResponse = {
+  rows: PremiumPlan[];
+};
+
+export type DonationChain = {
+  Key: string;
+  Name: string;
+  ChainID: number;
+  RPCURL: string;
+  WSURL: string;
+  NativeSymbol: string;
+  NativeDecimals: number;
+  ConfirmationsRequired: number;
+  PriceFeedAddress: string;
+  ManualUSDRateMicros: number;
+  Enabled: boolean;
+  ExplorerURL: string;
+  PriceSource: string;
+  PriceSourceID: string;
+  PriceUpdatedAt: string;
+};
+
+export type DonationSettings = {
+  star_price_micros: number;
+};
+
+export type DonationPricePreview = {
+  source_id: string;
+  usd_rate_micros: number;
+};
+
+export type DonationToken = {
+  ChainKey: string;
+  Symbol: string;
+  ContractAddress: string;
+  Decimals: number;
+};
+
+export type DonationChainsResponse = {
+  chains: DonationChain[];
+  tokens: DonationToken[];
+};
+
+export type DonationWalletStatus = {
+  HasWallet: boolean;
+  AddressCount: number;
+};
+
+export type DonationDepositStatus = "pending" | "confirmed" | "credited" | "orphaned";
+
+export type DonationDepositRow = {
+  ID: number;
+  UserID: number;
+  ChainKey: string;
+  TokenSymbol: string;
+  TxHash: string;
+  LogIndex: number;
+  BlockNumber: number;
+  AmountRaw: string;
+  USDValueMicros: number;
+  StarsCredited: number;
+  Status: DonationDepositStatus;
+  Confirmations: number;
+  DetectedAt: string;
+  CreditedAt: string;
+  UserPhone: string;
+  UserFirstName: string;
+};
+
+export type DonationDepositListResponse = {
+  rows: DonationDepositRow[];
+  has_more: boolean;
+  next_before_id: string;
+};
+
+export type DonationChainAssetBalance = {
+  Symbol: string;
+  Decimals: number;
+  TotalRaw: string;
+  AddressCount: number;
+  USDValueMicros: number;
+};
+
+export type DonationChainBalance = {
+  ChainKey: string;
+  Assets: DonationChainAssetBalance[];
+  TotalUSDValueMicros: number;
+};
+
+export type AccountRatingEventKind = "stars" | "activity" | "moderation" | "manual" | "recompute";
+
+export type AccountRatingRow = {
+  UserID: string;
+  Username: string;
+  FirstName: string;
+  Level: number;
+  Stars: string;
+  CurrentLevelStars: string;
+  NextLevelStars: string;
+  HasNextLevel: boolean;
+  StarsComponent: string;
+  ActivityComponent: string;
+  PenaltyComponent: string;
+  ManualComponent: string;
+  PendingStars: string;
+  PendingDate: string;
+  ComputedAt: string;
+  UpdatedAt: string;
+  Version: string;
+  Computed: boolean;
+};
+
+export type AccountRatingListResponse = {
+  rows: AccountRatingRow[];
+  has_more: boolean;
+  next_before_id: string;
+};
+
+export type AccountRatingEventRow = {
+  ID: string;
+  UserID: string;
+  Kind: AccountRatingEventKind;
+  Amount: string;
+  Reason: string;
+  Actor: string;
+  CommandKey: string;
+  CreatedAt: string;
+};
+
+export type AccountRatingDetail = {
+  rating: AccountRatingRow;
+  events: AccountRatingEventRow[];
+};
+
+export type PremiumPaymentIntent = {
+  ID: number;
+  FormID: number;
+  BuyerUserID: number;
+  Kind: "self" | "gift";
+  RecipientUserID: number;
+  Months: number;
+  DurationDays: number;
+  AmountStars: number;
+  PlanVersion: number;
+  Status: "pending" | "paid" | "expired" | "refunded";
+  IssuedAt: number;
+  ExpiresAt: number;
+  PaidAt: number;
+  RefundedAt: number;
+  StarsTransactionID: number;
+  CreatedAt: number;
+  UpdatedAt: number;
+};
+
+export type AuditLogListResponse = {
+  rows: AuditLogRow[];
 };
 
 export type DonationChain = {
@@ -184,33 +327,10 @@ export type AccountDetail = {
   Fake: boolean;
   Support: boolean;
   Bot: boolean;
-  LoginEmail: string;
-  StarsBalance: number;
-  StarsGranted: boolean;
   Restriction: RestrictionRow;
   HasRestriction: boolean;
   Authorizations: AuthorizationRow[];
   AuditLogs: AuditLogRow[];
-};
-
-export type PremiumPlan = {
-  Months: number;
-  DurationDays: number;
-  AmountStars: number;
-  FiatCurrency: string;
-  FiatAmount: number;
-  StoreProduct: string;
-  StoreQuantity: number;
-  Enabled: boolean;
-  SortOrder: number;
-  Label: string;
-  ManagedBy: "config" | "admin";
-  Version: number;
-  UpdatedAt: number;
-};
-
-export type PremiumPlansResponse = {
-  plans: PremiumPlan[] | null;
 };
 
 export type ChannelRow = {
@@ -257,7 +377,6 @@ export type BotRow = {
   ID: number;
   Username: string;
   FirstName: string;
-  LastName: string;
   Verified: boolean;
   Scam: boolean;
   Fake: boolean;
@@ -491,26 +610,6 @@ export type ModerationCaseDetail = {
   Appeals: ModerationAppeal[];
 };
 
-// One evidence reference plus its frozen snapshot. EvidenceSchemaVersion marks
-// the shape of Evidence; the admin console only ever displays it, never repairs
-// it, so Evidence stays `unknown` here.
-export type ModerationReportItem = {
-  Kind: string;
-  Peer: ModerationPeer;
-  ItemID: number;
-  SecondaryID: number;
-  AuthorUserID: number;
-  EvidenceSchemaVersion: number;
-  Evidence: unknown;
-  EvidenceHash: string;
-};
-
-export type ModerationMediaHold = {
-  ItemIndex: number;
-  Kind: string;
-  StorageKey: string;
-};
-
 export type ModerationReport = {
   ID: number;
   ReporterUserID: number;
@@ -519,40 +618,9 @@ export type ModerationReport = {
   Reason: string;
   Option: string;
   Comment: string;
-  Items: ModerationReportItem[];
-  MediaHolds: ModerationMediaHold[];
+  Items: Array<Record<string, unknown>>;
+  MediaHolds: Array<Record<string, unknown>>;
   CreatedAt: string;
-};
-
-export type StarGiftCollectibleAttributeRow = {
-  id: string;
-  kind: "model" | "pattern" | "backdrop";
-  name: string;
-  rarity_kind: "permille" | "uncommon" | "rare" | "epic" | "legendary";
-  rarity_permille: number;
-  crafted: boolean;
-  official_document_id: string;
-  sort_order: number;
-  source_name?: string;
-  source_format?: "tgs" | "lottie";
-  backdrop_id?: number;
-  center_color?: number;
-  edge_color?: number;
-  pattern_color?: number;
-  text_color?: number;
-};
-
-export type StarGiftCollectiblePreview = {
-  found: boolean;
-  gift_id: string;
-  revision?: number;
-  upgrade_stars?: string;
-  supply_total?: number;
-  issued?: number;
-  slug_prefix?: string;
-  models?: StarGiftCollectibleAttributeRow[];
-  patterns?: StarGiftCollectibleAttributeRow[];
-  backdrops?: StarGiftCollectibleAttributeRow[];
 };
 
 export type CollectibleUsernameStatus = "vault" | "owned" | "burned";
@@ -1026,60 +1094,65 @@ export type AdminSession = {
   actor: string;
   // The right set the signed session was issued with; ["*"] means everything.
   permissions?: string[] | null;
+  // Mirrors the server's TELESRV_HIDE_THIRD_PARTY_VERIFICATION (default true):
+  // while true, the panel drops the "Third-party marks" nav entry and its
+  // routes, regardless of what permissions the session carries -- the feature
+  // is not fully finished. The server also refuses the underlying routes with
+  // 404, so this is a UI convenience on top of a real enforcement, not the
+  // enforcement itself.
+  hide_third_party_verification?: boolean;
+  // Mirrors the server's TELESRV_DONATIONS_ENABLED (default true): while
+  // false, the panel drops the "Donations" nav entry and its route,
+  // regardless of what permissions the session carries -- the feature
+  // itself is switched off server-wide, so every action under it would just
+  // fail. The server also refuses the underlying routes with 404, so this
+  // is a UI convenience on top of a real enforcement, not the enforcement
+  // itself. Missing/undefined is treated as true (an admin binary older
+  // than this field never gates on it), matching the config default.
+  donations_enabled?: boolean;
+  // False until the first-run setup wizard has been finished -- see
+  // identity.Store.SetupPending. Missing/undefined is treated as true (an
+  // admin binary older than this field never gates on it), so only an
+  // explicit false shows the wizard.
+  setup_completed?: boolean;
+  // Whether the wizard's storage step is done (.env says where PostgreSQL
+  // lives), and whether owpengram-server is listening yet. Missing is read
+  // as true/true, like setup_completed.
+  storage_configured?: boolean;
+  server_ready?: boolean;
+  // Random per admin-process-start value -- see the Go handler's doc
+  // comment. Used by Server Settings' Restart/Update flow to detect a
+  // genuinely new admin process after asking it to bounce.
+  boot_id?: string;
+  // Every MTProto TL schema layer this server binary can admit and encode
+  // for (oldest first) -- the server is multi-layer, so this is the whole
+  // supported set, not just the newest one. Shown in the sidebar footer
+  // above the build/commit line.
+  api_layers?: number[];
+  // The release line this binary belongs to ("O8"), and what the daily
+  // GitHub check found. `update.available` is true when a newer release is
+  // published; `update.url` is its release page (the update itself is manual).
+  version?: string;
+  update?: {
+    enabled: boolean;
+    current: string;
+    latest?: string;
+    available: boolean;
+    url?: string;
+    notes?: string;
+  };
+  // This admin binary's own build -- shown under "Version" in the sidebar
+  // footer so an operator can tell which build is actually running.
+  build?: {
+    commit: string;
+    short_commit: string;
+    dirty: boolean;
+    build_time: string;
+  };
 };
 
 export type AdminLoginResult = AdminSession & {
   csrf_token: string;
-};
-
-// One admin console operator. Mirrors AdminConsoleUser in adminusers.go; the
-// password hash deliberately has no representation here.
-export type AdminConsoleUser = {
-  id: number;
-  username: string;
-  permissions: string[];
-  enabled: boolean;
-  token_epoch: number;
-  created_at: string;
-  updated_at: string;
-  last_login_at?: string | null;
-};
-
-// The built-in operator backed by TELESRV_ADMIN_UI_PASSWORD / _TOKEN. It has no
-// database row, so it carries no id and cannot be edited from the panel.
-export type AdminConsoleSystemOperator = {
-  username: string;
-  permissions: string[];
-  enabled: boolean;
-  system: true;
-};
-
-export type AdminConsoleUserList = {
-  system?: AdminConsoleSystemOperator;
-  rows: AdminConsoleUser[];
-  // The rights the server is willing to assign, so the editor cannot drift
-  // from what the routes actually enforce.
-  available_permissions: string[];
-};
-
-// One row of the global action trail served by GET /api/audit-logs (audit.go).
-export type AuditLogEntry = {
-  id: number;
-  command_id: string;
-  actor: string;
-  action: string;
-  dry_run: boolean;
-  reason: string;
-  status: string;
-  error?: string;
-  result?: string;
-  created_at: string;
-  target_type?: string;
-  target_id?: number;
-};
-
-export type AuditLogListResponse = {
-  rows: AuditLogEntry[];
 };
 
 export type MessageDetail = {
@@ -1111,22 +1184,197 @@ export type CommandResult = {
   error?: string;
 };
 
-export type StorageBackendRow = {
-  Backend: string;
-  PhysicalBytes: string;
-  LogicalBytes: string;
-  ObjectCount: string;
-  ReferenceCount: string;
+export type StickerSetRow = {
+  // String, not number: these are 18-19 digit snowflake ids, past JS's 2^53
+  // safe-integer limit.
+  ID: string;
+  ShortName: string;
+  Title: string;
+  Count: number;
+  Kind: string;
+  SystemKey: string;
+  Official: boolean;
+  Archived: boolean;
+  Installed: boolean;
+  SortOrder: number;
+  CreatedAt: string;
+  // Id of the set's first document, for a small list thumbnail — empty when
+  // the set has no documents. Same string-not-number reasoning as ID.
+  CoverDocumentID: string;
+};
+
+export type StickerSetListResponse = { rows: StickerSetRow[] };
+
+// GifCatalogCategories mirrors domain.GifCatalogCategories -- the titles
+// internal/seed/catalog/emoji_groups.json uses for the GIF picker's category
+// icons. "" (rendered as "Uncategorized") is always a valid value too.
+export const GIF_CATALOG_CATEGORIES = [
+  "Love", "Approval", "Disapproval", "Cheers", "Laughter",
+  "Astonishment", "Sadness", "Anger", "Neutral", "Doubt", "Silly",
+];
+
+export type GifCatalogRow = {
+  // String, not number: 18-19 digit snowflake ids, past JS's 2^53
+  // safe-integer limit.
+  ID: string;
+  Title: string;
+  DocumentID: string;
+  Enabled: boolean;
+  SortOrder: number;
+  Category: string;
+  CreatedBy: string;
+  CreatedAt: string;
+};
+
+export type GifCatalogListResponse = { rows: GifCatalogRow[] };
+
+// StarGiftCatalogRow is one entry of the admin-curated StarGift storefront.
+// Auction/collectible fields are deliberately absent -- see
+// cmd/telesrv-admin/readstore.go's StarGiftCatalogRow doc comment.
+export type StarGiftCatalogRow = {
+  GiftID: string;
+  Enabled: boolean;
+  SortOrder: number;
+  Revision: number;
+  Title: string;
+  Stars: string;
+  ConvertStars: string;
+  DocumentID: string;
+  SourceFormat: string;
+  Width: number;
+  Height: number;
+  Limited: boolean;
+  SoldOut: boolean;
+  Birthday: boolean;
+  RequirePremium: boolean;
+  AvailabilityTotal: number;
+  AvailabilityRemains: number;
+  Auction: boolean;
+  ReceivedCount: string;
+  CreatedAt: string;
+  UpdatedAt: string;
+};
+
+export type StarGiftCatalogListResponse = { rows: StarGiftCatalogRow[] };
+
+export type StarGiftCollectibleAttributeRow = {
+  id: string;
+  kind: "model" | "pattern" | "backdrop";
+  name: string;
+  rarity_kind: "permille" | "uncommon" | "rare" | "epic" | "legendary";
+  rarity_permille: number;
+  crafted: boolean;
+  official_document_id: string;
+  sort_order: number;
+  source_name?: string;
+  source_format?: "tgs" | "lottie";
+  backdrop_id?: number;
+  center_color?: number;
+  edge_color?: number;
+  pattern_color?: number;
+  text_color?: number;
+};
+
+export type StarGiftCollectiblePreview = {
+  found: boolean;
+  gift_id: string;
+  revision?: number;
+  upgrade_stars?: string;
+  supply_total?: number;
+  issued?: number;
+  slug_prefix?: string;
+  models?: StarGiftCollectibleAttributeRow[];
+  patterns?: StarGiftCollectibleAttributeRow[];
+  backdrops?: StarGiftCollectibleAttributeRow[];
+};
+
+// GiftPack is one archive on the operator's shelf, rendered from its own
+// manifest. Uploading a pack does not put anything in the catalog: these are
+// previewable, and importable whole or one gift at a time.
+export type GiftPack = {
+  id: string;
+  name: string;
+  author: string;
+  description: string;
+  icon: string;
+  gifts: GiftPackGift[];
+};
+
+export type GiftPackAttr = { id: string; name: string; permille: number; rarity?: string };
+
+export type GiftPackGift = {
+  slug: string;
+  title: string;
+  stars: number;
+  convert_stars: number;
+  flags: string[];
+  upgrade?: {
+    stars: number;
+    supply: number;
+    models: GiftPackAttr[];
+    patterns: GiftPackAttr[];
+    backdrops: { name: string; center: string; edge: string; pattern: string; text: string; permille: number }[];
+  };
+};
+
+export type AccountListResponse = {
+  query: string;
+  limit: number;
+  rows: AccountRow[];
+  has_more: boolean;
+  next_before_id: number;
+  next_before_active_us: number;
+  listing: boolean;
+};
+
+export type AccountStatsResponse = {
+  total: number;
+  online: number;
+  // How many accounts each list filter matches across the whole server.
+  filters?: { premium: number; verified: number; frozen: number; has_email: number };
+};
+
+// SharedDeviceAccount is one account whose authorizations matched a
+// SharedDeviceGroup's device fingerprint.
+export type SharedDeviceAccount = {
+  UserID: number;
+  Phone: string;
+  Username: string;
+  FirstName: string;
+  LastName: string;
+  ActiveAt: string;
+};
+
+// SharedDeviceGroup is a device fingerprint (device model + OS + platform +
+// IP) shared by more than one distinct account -- a heuristic multi-account
+// signal, not proof (device_model/system_version are client-reported and
+// spoofable, and IP alone collides behind NAT/shared wifi/carrier CGNAT).
+export type SharedDeviceGroup = {
+  DeviceModel: string;
+  SystemVersion: string;
+  Platform: string;
+  IP: string;
+  AccountCount: number;
+  LastActiveAt: string;
+  Accounts: SharedDeviceAccount[];
+};
+
+export type SharedDeviceGroupListResponse = {
+  limit: number;
+  offset: number;
+  rows: SharedDeviceGroup[];
+  has_more: boolean;
+  next_offset: number;
 };
 
 export type StorageStatsResponse = {
   PhysicalBytes: string;
   LogicalBytes: string;
-  ObjectCount: string;
-  ReferenceCount: string;
+  SystemBytes: string;
   DocumentCount: string;
   PhotoCount: string;
-  Backends: StorageBackendRow[] | null;
+  AccountCount: string;
+  BackendKind: string;
 };
 
 // One content-addressed object in the read-only storage inventory. SizeBytes and
@@ -1190,42 +1438,54 @@ export type HostStatsSnapshot = {
   MemTotalBytes: number;
   DiskFreeBytes: number;
   DiskTotalBytes: number;
+  // False when the disk-space sample itself failed (wrong path, not
+  // created yet, etc) -- DiskFreeBytes/DiskTotalBytes are stale/zero in
+  // that case, not "the disk is actually full". Independent of Ready,
+  // which only covers CPU/memory.
+  DiskReady: boolean;
   Ready: boolean;
+};
+
+export type HostSample = {
+  t: number;
+  cpu: number;
+  mem: number;
 };
 
 export type DashboardResponse = {
   counts: DashboardCounts;
   storage: StorageStatsResponse;
   host?: HostStatsSnapshot;
+  // The last ~15 minutes of host samples, oldest first; empty after a restart.
+  host_history?: HostSample[];
+  update?: { available: boolean; latest?: string; url?: string; notes?: string };
 };
 
-export type StickerSetRow = {
-  // Telegram snowflake ids exceed JavaScript's safe-integer range, so the BFF
-  // returns them as decimal strings.
-  ID: string;
-  ShortName: string;
-  Title: string;
-  Count: number;
-  Kind: string;
-  SystemKey: string;
-  Official: boolean;
-  Archived: boolean;
-  Installed: boolean;
-  SortOrder: number;
-  CreatedAt: string;
-  CoverDocumentID: string;
+export type DayActivity = {
+  date: string;
+  new_users: number;
+  messages: number;
 };
 
-export type StickerSetListResponse = { rows: StickerSetRow[]; max_items: number };
+export type DashboardActivity = {
+  days: DayActivity[];
+  active_day: number;
+  active_week: number;
+  active_month: number;
+};
 
-export type AccountListResponse = {
-  query: string;
-  limit: number;
-  rows: AccountRow[];
+export type AccountStorageRow = {
+  UserID: string;
+  Username: string;
+  FirstName: string;
+  Bytes: string;
+  FileCount: string;
+};
+
+export type AccountStorageListResponse = {
+  rows: AccountStorageRow[] | null;
   has_more: boolean;
-  next_before_id: number;
-  next_before_active_us: number;
-  listing: boolean;
+  next_offset: number;
 };
 
 export type ChannelListResponse = {
@@ -1236,6 +1496,8 @@ export type ChannelListResponse = {
   next_before_id: number;
   next_before_updated_us: number;
   listing: boolean;
+  // How many chats each list filter matches across the whole server.
+  filter_counts?: { channels: number; groups: number; verified: number };
 };
 
 export type BotListResponse = {
@@ -1245,16 +1507,18 @@ export type BotListResponse = {
   has_more: boolean;
   next_before_id: number;
   listing: boolean;
+  // How many bots each list filter matches across the whole server.
+  filter_counts?: { verified: number; system: number; user: number };
 };
 
 export type BroadcastRow = {
-  ID: string;
+  ID: number;
   Message: string;
-  TargetMode: "all" | "selected";
-  TargetCount: string;
-  MaterializedCount: string;
-  SentCount: string;
-  FailedCount: string;
+  TargetMode: string;
+  TargetCount: number;
+  MaterializedCount: number;
+  SentCount: number;
+  FailedCount: number;
   EnumerationDone: boolean;
   CreatedBy: string;
   CreatedAt: string;
@@ -1264,24 +1528,8 @@ export type BroadcastListResponse = {
   limit: number;
   rows: BroadcastRow[];
   has_more: boolean;
-  next_before_id: string;
+  next_before_id: number;
 };
-
-export type GifCatalogRow = {
-  ID: string;
-  Title: string;
-  FileName: string;
-  Category: string;
-  CategoryManual: boolean;
-  DocumentID: string;
-  Enabled: boolean;
-  SortOrder: number;
-  CreatedBy: string;
-  SourceFilename: string;
-  CreatedAt: string;
-};
-
-export type GifCatalogListResponse = { rows: GifCatalogRow[]; limit: number };
 
 export type EmojiRow = {
   DocumentID: string;
@@ -1317,20 +1565,29 @@ export type GroupMessageListResponse = {
   rows: GroupMessageRow[];
 };
 
-// Server Settings (cmd/telesrv-admin/serversettings.go):
-// identity + login-notification template overrides, .env groups, and the
-// read-only status probes. The optional fields come back omitted when the
-// override is unset (json:"...,omitempty"), so they are undefined rather than
-// "" in that case.
 export type ServerIdentity = {
   name: string;
   description: string;
   icon_ext?: string;
+  // welcome_message_*_template: raw admin-panel override for the 777000
+  // login-notification message, empty when unset (falls back to the
+  // TELESRV_WELCOME_MESSAGE_*_TEMPLATE env var, then a built-in default).
   welcome_message_phone_template?: string;
   welcome_message_email_template?: string;
-  login_code_message_template?: string;
+  // default_welcome_message_*_template: the effective fallback text this
+  // admin process currently reads (env var if set, else the compiled-in
+  // copy) -- shown when the override above is empty.
   default_welcome_message_phone_template: string;
   default_welcome_message_email_template: string;
+  // login_code_message_template: raw admin-panel override for the 777000
+  // login-code delivery message, empty when unset (falls back to the
+  // TELESRV_LOGIN_CODE_MESSAGE_TEMPLATE env var, then a built-in default).
+  // Unlike the welcome_message_* templates there is only one -- the
+  // message never varies by delivery channel. Must contain the {{code}}
+  // placeholder exactly once (enforced server-side on save).
+  login_code_message_template?: string;
+  // default_login_code_message_template: the effective fallback text this
+  // admin process currently reads -- shown when the override above is empty.
   default_login_code_message_template: string;
 };
 
@@ -1349,39 +1606,78 @@ export type EnvGroup = {
   fields: EnvField[];
 };
 
-export type ServiceHealth = {
-  configured: boolean;
-  ok: boolean;
-  error?: string;
-};
-
-export type DockerService = {
-  name: string;
-  state: string;
-  health: string;
-};
-
-// The Services tab's best-effort Compose view. `available: false` is a normal
-// state (the admin console runs without a Docker socket); `error` explains why.
-export type ServerDockerStatus = {
-  available: boolean;
-  error?: string;
-  compose?: string;
-  services: DockerService[] | null;
-};
-
 export type ServerStatus = {
-  host: {
-    hostname: string;
-    distro: string;
-    os: string;
-    arch: string;
-    go_version: string;
-  };
-  postgres: ServiceHealth;
-  redis: ServiceHealth;
-  mtproto: ServiceHealth;
-  docker: ServerDockerStatus;
+  CtlPID: number;
+  CtlAlive: boolean;
+  ServerPID: number;
+  ServerAlive: boolean;
+  AdminPID: number;
+  AdminAlive: boolean;
+};
+
+// Where PostgreSQL and uploaded media live -- the first-run wizard's storage
+// step. Mirrors storageSettings in cmd/telesrv-admin/serverstorage.go.
+export type StorageSettings = {
+  postgres_mode: "embedded" | "external";
+  // The stored connection string with its password shown as ****.
+  postgres_dsn: string;
+  embedded_dir: string;
+  blob_backend: "localfs" | "s3";
+  blob_dir: string;
+  s3_endpoint: string;
+  s3_bucket: string;
+  s3_region: string;
+  s3_access_key_id: string;
+  // Only ever sent to the server, never returned.
+  s3_secret_access_key?: string;
+  s3_secret_set: boolean;
+  s3_use_ssl: boolean;
+  s3_path_style: boolean;
+  s3_create_bucket: boolean;
+  configured: boolean;
+};
+
+export type ServerStartupLog = {
+  // The currently launching owpengram-server's own log lines, from its
+  // startup marker onward. Null/empty before the log file exists yet.
+  lines: string[] | null;
+};
+
+// One admin console operator. Mirrors AdminConsoleUser in adminusers.go; the
+// password hash deliberately has no representation here.
+export type AdminConsoleUser = {
+  id: number;
+  username: string;
+  permissions: string[];
+  enabled: boolean;
+  token_epoch: number;
+  created_at: string;
+  updated_at: string;
+  last_login_at?: string | null;
+};
+
+// The built-in operator backed by TELESRV_ADMIN_UI_PASSWORD / _TOKEN. It has no
+// database row, so it carries no id and cannot be edited from the panel.
+export type AdminConsoleSystemOperator = {
+  username: string;
+  permissions: string[];
+  enabled: boolean;
+  system: true;
+};
+
+export type AdminConsoleUserList = {
+  system?: AdminConsoleSystemOperator;
+  rows: AdminConsoleUser[];
+  // The rights the server is willing to assign, so the editor cannot drift
+  // from what the routes actually enforce.
+  available_permissions: string[];
+};
+
+
+// The two branding fields the login screen may read without a session.
+export type PublicBranding = {
+  name: string;
+  has_icon: boolean;
 };
 
 export type StatsDailyCountPoint = {

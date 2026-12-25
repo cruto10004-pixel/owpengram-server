@@ -8,7 +8,7 @@ import (
 	"telesrv/internal/domain"
 )
 
-// bots.* 管理 RPC 的错误码（与 errors.go 同惯例，独立成文件便于 bot 模块维护）。
+// Error codes for the bots.* management RPCs (same convention as errors.go, kept in a separate file for easier maintenance of the bot module).
 func userBotRequiredErr() error  { return tgerr.New(400, "USER_BOT_REQUIRED") }
 func userBotInvalidErr() error   { return tgerr.New(400, "USER_BOT_INVALID") }
 func botInvalidErr() error       { return tgerr.New(400, "BOT_INVALID") }
@@ -70,9 +70,28 @@ func setBotInfoErr(err error) error {
 	return internalErr()
 }
 
+// setBotSettingsErr maps the bots.setBotSettings domain errors onto TL.
+func setBotSettingsErr(err error) error {
+	switch {
+	case errors.Is(err, domain.ErrBotInlinePlaceholderInvalid):
+		return tgerr.New(400, "BOT_INLINE_PLACEHOLDER_INVALID")
+	case errors.Is(err, domain.ErrBotInlineFeedbackInvalid):
+		return tgerr.New(400, "BOT_INLINE_FEEDBACK_INVALID")
+	case errors.Is(err, domain.ErrBotCallbackModeInvalid):
+		return tgerr.New(400, "BOT_CALLBACK_MODE_INVALID")
+	case errors.Is(err, domain.ErrBotNotFound):
+		return botInvalidErr()
+	default:
+		return internalErr()
+	}
+}
+
 func setBotMenuButtonErr(err error) error {
 	if errors.Is(err, domain.ErrBotMenuButtonInvalid) {
 		return botMenuButtonInvalidErr()
+	}
+	if errors.Is(err, domain.ErrBotMenuButtonUserInvalid) {
+		return userIDInvalidErr()
 	}
 	if errors.Is(err, domain.ErrBotNotFound) {
 		return userBotRequiredErr()

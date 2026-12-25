@@ -315,7 +315,7 @@ func TestServiceUpdateBirthday(t *testing.T) {
 	}
 	svc := NewService(store)
 
-	// 设置带年份的生日。
+	// Set a birthday with a year.
 	u, err := svc.UpdateBirthday(ctx, owner.ID, domain.Birthday{Day: 14, Month: 2, Year: 1990})
 	if err != nil {
 		t.Fatalf("UpdateBirthday: %v", err)
@@ -323,11 +323,11 @@ func TestServiceUpdateBirthday(t *testing.T) {
 	if u.Birthday != (domain.Birthday{Day: 14, Month: 2, Year: 1990}) {
 		t.Fatalf("birthday = %+v, want 14/2/1990", u.Birthday)
 	}
-	// 非法月份被拒。
+	// An invalid month is refused.
 	if _, err := svc.UpdateBirthday(ctx, owner.ID, domain.Birthday{Day: 1, Month: 13}); !errors.Is(err, domain.ErrBirthdayInvalid) {
 		t.Fatalf("invalid month err = %v, want birthday invalid", err)
 	}
-	// 清除（零值）后 IsSet=false。
+	// After clearing (zero value), IsSet=false.
 	u, err = svc.UpdateBirthday(ctx, owner.ID, domain.Birthday{})
 	if err != nil {
 		t.Fatalf("clear birthday: %v", err)
@@ -435,6 +435,33 @@ func TestServiceUpdatePersonalChannel(t *testing.T) {
 	}
 	if u.PersonalChannelID != 0 {
 		t.Fatalf("personal channel after clear = %d, want 0", u.PersonalChannelID)
+	}
+}
+
+func TestServiceObserveUserLanguageNormalizesAndIgnoresInvalid(t *testing.T) {
+	ctx := context.Background()
+	users := memory.NewUserStore()
+	owner, err := users.Create(ctx, domain.User{AccessHash: 1, Phone: "15550000021", FirstName: "Owner"})
+	if err != nil {
+		t.Fatalf("create owner: %v", err)
+	}
+	svc := NewService(users)
+	if err := svc.ObserveUserLanguage(ctx, owner.ID, "PT-br"); err != nil {
+		t.Fatalf("observe language: %v", err)
+	}
+	got, found, err := users.ByID(ctx, owner.ID)
+	if err != nil || !found || got.LanguageCode != "pt" {
+		t.Fatalf("stored language = %q found=%v err=%v, want pt", got.LanguageCode, found, err)
+	}
+	if err := svc.ObserveUserLanguage(ctx, owner.ID, "not a language!"); err != nil {
+		t.Fatalf("observe invalid language: %v", err)
+	}
+	if err := svc.ObserveUserLanguage(ctx, owner.ID, ""); err != nil {
+		t.Fatalf("observe empty language: %v", err)
+	}
+	got, _, err = users.ByID(ctx, owner.ID)
+	if err != nil || got.LanguageCode != "pt" {
+		t.Fatalf("language after invalid/empty = %q err=%v, want pt preserved", got.LanguageCode, err)
 	}
 }
 
@@ -673,6 +700,59 @@ func TestServiceRefreshesBaseCacheAfterColorUpdate(t *testing.T) {
 	}
 }
 
+func TestServiceNeverCachesCollectiblePeerColor(t *testing.T) {
+	ctx := context.Background()
+	base := memory.NewUserStore()
+	owner, err := base.Create(ctx, domain.User{AccessHash: 1, Phone: "15550000031", FirstName: "Owner"})
+	if err != nil {
+		t.Fatalf("create owner: %v", err)
+	}
+	store := &countingUserStore{UserStore: base}
+	cache := newMemoryBaseUserCache()
+	svc := NewService(store, WithBaseUserCache(cache))
+	collectible := domain.PeerColor{Collectible: domain.CollectiblePeerColor{
+		ID: 77, GiftEmojiID: 1, BackgroundEmojiID: 2, AccentColor: 3, StripeColors: [3]int{4, 5, 6},
+	}}
+	updated, err := svc.UpdateColor(ctx, owner.ID, false, collectible)
+	if err != nil {
+		t.Fatalf("UpdateColor collectible: %v", err)
+	}
+	if updated.Color.Collectible != collectible.Collectible {
+		t.Fatalf("updated color palette = %+v, want %+v", updated.Color.Collectible, collectible.Collectible)
+	}
+	if _, cached := cache.users[owner.ID]; cached {
+		t.Fatal("collectible peer color user was cached")
+	}
+	baseline := store.byIDsCalls
+	if _, found, err := svc.ByID(ctx, owner.ID, owner.ID); err != nil || !found {
+		t.Fatalf("ByID after collectible update found=%v err=%v", found, err)
+	}
+	if store.byIDsCalls != baseline+1 {
+		t.Fatalf("store ByIDs calls = %d, want %d", store.byIDsCalls, baseline+1)
+	}
+
+	// A stale cache entry written by an older build (or another process) must
+	// not mask a lifecycle trigger that cleared the collectible in the store.
+	if _, err := base.UpdateColor(ctx, owner.ID, false, domain.PeerColor{}); err != nil {
+		t.Fatalf("clear base color: %v", err)
+	}
+	stale := updated
+	stale.Color = collectible
+	if err := cache.PutMany(ctx, []domain.User{stale}); err != nil {
+		t.Fatalf("prime stale cache: %v", err)
+	}
+	got, found, err := svc.ByID(ctx, owner.ID, owner.ID)
+	if err != nil || !found {
+		t.Fatalf("ByID with stale cache found=%v err=%v", found, err)
+	}
+	if got.Color.Collectible.ID != 0 {
+		t.Fatalf("stale cached collectible color = %+v, want cleared", got.Color.Collectible)
+	}
+	if store.byIDsCalls != baseline+2 {
+		t.Fatalf("store ByIDs calls after stale cache = %d, want %d", store.byIDsCalls, baseline+2)
+	}
+}
+
 func TestServiceProjectsUsersForViewerContacts(t *testing.T) {
 	ctx := context.Background()
 	userStore := memory.NewUserStore()
@@ -822,14 +902,14 @@ func TestFrozenAccountUsernamesHiddenFromResolutionButStayOccupied(t *testing.T)
 	}}
 	svc := NewService(store, WithAccountFreezeProvider(freeze))
 
-	// 冻结期：常规 + NFT 都不再解析。
+	// During the freeze: both the regular and NFT usernames stop resolving.
 	if _, found, err := svc.ResolveUsername(ctx, claimer.ID, "frozen_name"); err != nil || found {
 		t.Fatalf("frozen editable resolve found=%v err=%v, want hidden", found, err)
 	}
 	if _, found, err := svc.ResolveUsername(ctx, claimer.ID, "frozen_nft"); err != nil || found {
 		t.Fatalf("frozen NFT resolve found=%v err=%v, want hidden", found, err)
 	}
-	// 冻结期：占用检查保持占住（不是被释放成可用）。
+	// During the freeze: the occupancy check stays occupied (not released as available).
 	if ok, err := svc.CheckUsername(ctx, claimer.ID, "frozen_name"); err != nil || ok {
 		t.Fatalf("frozen editable check ok=%v err=%v, want occupied", ok, err)
 	}
@@ -837,7 +917,7 @@ func TestFrozenAccountUsernamesHiddenFromResolutionButStayOccupied(t *testing.T)
 		t.Fatalf("claim frozen editable err=%v, want username occupied", err)
 	}
 
-	// 解冻即恢复：无数据回写，全部 username 重新可解析。
+	// Unfreezing restores it: no data write-back, and all usernames resolve again.
 	delete(freeze.items, owner.ID)
 	resolved, found, err := svc.ResolveUsername(ctx, claimer.ID, "frozen_name")
 	if err != nil || !found || resolved.ID != owner.ID {

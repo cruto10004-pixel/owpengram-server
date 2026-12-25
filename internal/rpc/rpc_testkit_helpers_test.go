@@ -39,15 +39,19 @@ func newRPCChannelFixture(t *testing.T) *rpcChannelFixture {
 	t.Helper()
 	ctx := context.Background()
 	userStore := memory.NewUserStore()
-	channelStore := memory.NewChannelStore()
+	channelStore := memory.NewChannelStore(userStore)
 	return &rpcChannelFixture{
 		t:        t,
 		ctx:      ctx,
 		users:    userStore,
 		channels: channelStore,
 		router: New(Config{}, Deps{
+			Account:  newForumNotifyTestAccount(),
 			Users:    appusers.NewService(userStore),
 			Channels: appchannels.NewService(channelStore),
+			// The News gate fails closed on an unset mode, so tests that exercise
+			// feed.* / for_news opt into the enabled mode explicitly.
+			NewsFeed: domain.NewsFeedEnabled,
 		}, zaptest.NewLogger(t), clock.System),
 	}
 }

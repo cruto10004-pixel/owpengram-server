@@ -19,7 +19,7 @@ const (
 	gifTranscodeMaxConcurrent  = 2
 )
 
-// GIFVideo 是服务端把真实 GIF 规范化为 Telegram GIFv 后的结果。
+// GIFVideo is the server's result after normalizing a real GIF into Telegram GIFv.
 type GIFVideo struct {
 	Data     []byte
 	Width    int
@@ -27,7 +27,7 @@ type GIFVideo struct {
 	Duration float64
 }
 
-// GIFTranscoder 必须输出无声、faststart 的 H.264 MP4，并返回可持久化的视频元数据。
+// GIFTranscoder must output a silent, faststart H.264 MP4 and return persistable video metadata.
 type GIFTranscoder interface {
 	Transcode(ctx context.Context, data []byte) (GIFVideo, error)
 }
@@ -98,12 +98,7 @@ func (t *FFmpegGIFTranscoder) Transcode(ctx context.Context, data []byte) (GIFVi
 	output.Close()
 	defer os.Remove(outputPath)
 
-	cmd := exec.CommandContext(runCtx, t.ffmpeg,
-		"-hide_banner", "-loglevel", "error", "-y",
-		"-i", inputPath, "-map", "0:v:0", "-an",
-		"-vf", "scale=ceil(iw/2)*2:ceil(ih/2)*2:flags=lanczos",
-		"-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-		"-pix_fmt", "yuv420p", "-movflags", "+faststart", outputPath)
+	cmd := exec.CommandContext(runCtx, t.ffmpeg, gifTranscodeArgs(inputPath, outputPath)...)
 	stderr, err := cmd.CombinedOutput()
 	if runCtx.Err() != nil {
 		return GIFVideo{}, runCtx.Err()
@@ -127,9 +122,27 @@ func (t *FFmpegGIFTranscoder) Transcode(ctx context.Context, data []byte) (GIFVi
 	return meta, nil
 }
 
+func gifTranscodeArgs(inputPath, outputPath string) []string {
+	return []string{
+		"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+		"-protocol_whitelist", "file,crypto", "-f", "gif",
+		"-i", inputPath, "-map", "0:v:0", "-an",
+		"-vf", "scale=ceil(iw/2)*2:ceil(ih/2)*2:flags=lanczos",
+		"-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+		"-pix_fmt", "yuv420p", "-movflags", "+faststart", outputPath,
+	}
+}
+
+func gifProbeArgs(path string) []string {
+	return []string{
+		"-v", "error", "-protocol_whitelist", "file",
+		"-select_streams", "v:0",
+		"-show_entries", "stream=width,height,duration:format=duration", "-of", "json", path,
+	}
+}
+
 func (t *FFmpegGIFTranscoder) probe(ctx context.Context, path string) (GIFVideo, error) {
-	cmd := exec.CommandContext(ctx, t.ffprobe, "-v", "error", "-select_streams", "v:0",
-		"-show_entries", "stream=width,height,duration:format=duration", "-of", "json", path)
+	cmd := exec.CommandContext(ctx, t.ffprobe, gifProbeArgs(path)...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return GIFVideo{}, commandError("ffprobe gif output", err, out)

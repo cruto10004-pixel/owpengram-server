@@ -3,6 +3,8 @@ package postgres
 import (
 	"go.uber.org/zap"
 
+	"telesrv/internal/domain"
+	"telesrv/internal/startinggrant"
 	"telesrv/internal/store"
 	"telesrv/internal/store/postgres/sqlcgen"
 )
@@ -15,7 +17,7 @@ const channelMemberFilterBatch = 1000
 
 const retryableChannelTxAttempts = 3
 
-// ChannelStore 用 PostgreSQL 实现 store.ChannelStore。
+// ChannelStore implements store.ChannelStore with PostgreSQL.
 type ChannelStore struct {
 	db              sqlcgen.DBTX
 	ids             store.ChannelIDAllocator
@@ -27,12 +29,18 @@ type ChannelStore struct {
 	dialogCache     *ChannelDialogCache
 	boostCache      *ChannelBoostCache
 	differenceCache *ChannelDifferenceBaseCache
+	// paidReactionStartingGrant mirrors app/stars lazy grant policy inside the
+	// paid reaction settlement transaction.
+	paidReactionStartingGrant int64
+	// startingGrantLock locks the paid-reaction starting grant to a per-address
+	// budget, shared with the regular stars grant path.
+	startingGrantLock *startinggrant.Lock
 }
 
-// ChannelStoreOption 调整 PostgreSQL ChannelStore 依赖。
+// ChannelStoreOption adjusts a PostgreSQL ChannelStore dependency.
 type ChannelStoreOption func(*ChannelStore)
 
-// WithChannelAllocators 注入 Redis-backed channel id / message id allocator。
+// WithChannelAllocators injects the Redis-backed channel id / message id allocators.
 func WithChannelAllocators(ids store.ChannelIDAllocator, msgIDs store.ChannelMessageIDAllocator) ChannelStoreOption {
 	return func(s *ChannelStore) {
 		s.ids = ids
@@ -40,15 +48,16 @@ func WithChannelAllocators(ids store.ChannelIDAllocator, msgIDs store.ChannelMes
 	}
 }
 
-// WithChannelLogger 注入频道 store 日志器，用于追踪 channel pts 分配。
+// WithChannelLogger injects the channel store logger, used to trace channel pts allocation.
 func WithChannelLogger(log *zap.Logger) ChannelStoreOption {
 	return func(s *ChannelStore) {
 		s.log = log
 	}
 }
 
-// WithChannelRowCache 注入「共享频道行」进程内缓存(由 ReadModelChangeListener 实时失效)。
-// 传 nil 等于禁用，不影响任何读路径行为。
+// WithChannelRowCache injects the "shared channel row" in-process cache (invalidated in real
+// time by ReadModelChangeListener). Passing nil is equivalent to disabling it and does not
+// affect any read-path behavior.
 func WithChannelRowCache(cache *ChannelRowCache) ChannelStoreOption {
 	return func(s *ChannelStore) {
 		s.rowCache = cache
@@ -63,24 +72,26 @@ func WithChannelTopMessageCache(cache *ChannelTopMessageCache) ChannelStoreOptio
 	}
 }
 
-// WithChannelMemberCache 注入「频道成员/访问态」进程内缓存。
-// 传 nil 等于禁用；事务内仍绕过，提交后由 read model listener 失效。
+// WithChannelMemberCache injects the "channel member/access state" in-process cache.
+// Passing nil is equivalent to disabling it; transactions still bypass it, and the read model
+// listener invalidates it on commit.
 func WithChannelMemberCache(cache *ChannelMemberCache) ChannelStoreOption {
 	return func(s *ChannelStore) {
 		s.memberCache = cache
 	}
 }
 
-// WithChannelDialogCache 注入 viewer-scoped 频道 dialog 投影缓存。
-// 传 nil 等于禁用；事务内仍绕过，避免写后读旧 dialog/read boundary。
+// WithChannelDialogCache injects the viewer-scoped channel dialog projection cache.
+// Passing nil is equivalent to disabling it; transactions still bypass it, avoiding reading a
+// stale dialog/read boundary after a write.
 func WithChannelDialogCache(cache *ChannelDialogCache) ChannelStoreOption {
 	return func(s *ChannelStore) {
 		s.dialogCache = cache
 	}
 }
 
-// WithChannelBoostCache 注入频道 boost 读投影缓存(SelfBoostsApplied + peer total)。
-// 传 nil 等于禁用；事务内仍绕过，避免 send 权限判断读到旧值。
+// WithChannelBoostCache injects the channel boost read-model projection cache (SelfBoostsApplied + peer total).
+// Passing nil is equivalent to disabling it; transactions still bypass it, avoiding the send-permission check reading a stale value.
 func WithChannelBoostCache(cache *ChannelBoostCache) ChannelStoreOption {
 	return func(s *ChannelStore) {
 		s.boostCache = cache
@@ -96,8 +107,29 @@ func WithChannelDifferenceBaseCache(cache *ChannelDifferenceBaseCache) ChannelSt
 	}
 }
 
-// cacheActive 报告当前句柄是否可用频道行缓存：仅启用缓存且走连接池(非事务)时。
-// 事务内(db != s.db)一律绕过缓存实时读，保证事务读己写。
+// WithChannelStarsStartingGrant keeps paid reaction's atomic debit aligned
+// with the configured app/stars lazy first-use grant.
+func WithChannelStarsStartingGrant(amount int64) ChannelStoreOption {
+	return func(s *ChannelStore) {
+		if amount > 0 {
+			s.paidReactionStartingGrant = amount
+		} else {
+			s.paidReactionStartingGrant = 0
+		}
+	}
+}
+
+// WithChannelStartingGrantLock supplies the per-address lock (pepper + rolling
+// budget) that bounds the paid-reaction starting grant. A nil or disabled lock
+// imposes no restriction (used by narrow tests).
+func WithChannelStartingGrantLock(lock *startinggrant.Lock) ChannelStoreOption {
+	return func(s *ChannelStore) { s.startingGrantLock = lock }
+}
+
+// cacheActive reports whether the channel row cache is usable for the current handle: only when
+// the cache is enabled and the pool (not a transaction) is used. Inside a transaction
+// (db != s.db) the cache is always bypassed for live reads, guaranteeing transactional
+// read-your-write.
 func (s *ChannelStore) cacheActive(db sqlcgen.DBTX) bool {
 	return s.rowCache != nil && db == s.db
 }
@@ -118,7 +150,7 @@ func (s *ChannelStore) boostCacheActive(db sqlcgen.DBTX) bool {
 	return s.boostCache != nil && db == s.db
 }
 
-// NewChannelStore 基于 pgx 连接池（或事务）创建 ChannelStore。
+// NewChannelStore creates a ChannelStore backed by a pgx pool (or transaction).
 func NewChannelStore(db sqlcgen.DBTX, opts ...ChannelStoreOption) *ChannelStore {
 	s := &ChannelStore{db: db}
 	for _, opt := range opts {
@@ -137,7 +169,7 @@ func NewChannelStore(db sqlcgen.DBTX, opts ...ChannelStoreOption) *ChannelStore 
 }
 
 const channelColumns = `c.id, c.access_hash, c.creator_user_id, c.title, c.about, COALESCE(c.username, ''), c.verified, c.scam, c.fake, c.gigagroup,
-c.broadcast, c.megagroup, c.forum, c.forum_tabs, c.autotranslation, c.restricted_sponsored, c.broadcast_messages_allowed, c.send_paid_messages_stars, c.noforwards, c.join_to_send, c.join_request, c.signatures, c.pre_history_hidden, c.participants_hidden, c.antispam,
+c.broadcast, c.megagroup, c.forum, c.forum_tabs, c.autotranslation, c.restricted_sponsored, c.broadcast_messages_allowed, c.send_paid_messages_stars, c.noforwards, c.join_to_send, c.join_request, c.signatures, c.signature_profiles, c.pre_history_hidden, c.participants_hidden, c.antispam, c.in_news,
 EXISTS (SELECT 1 FROM channel_invites ci WHERE ci.channel_id = c.id AND NOT ci.revoked) AS has_link,
 c.linked_chat_id, c.linked_community_id, c.monoforum, c.linked_monoforum_id, c.slowmode_seconds, c.boosts_unrestrict, c.default_banned_rights::text,
 c.available_reactions::text, c.color_set, c.color, c.color_background_emoji_id, c.profile_color_set, c.profile_color, c.profile_color_background_emoji_id, c.emoji_status_document_id, c.emoji_status_until,
@@ -149,7 +181,7 @@ const channelMessageColumns = `channel_id, id, random_id, sender_user_id, from_p
 send_as_peer_type, send_as_peer_id, message_date, edit_date, post, silent, noforwards, body,
 entities::text, reply_to::text, reply_to_msg_id, reply_to_peer_type, reply_to_peer_id, reply_to_top_id,
 fwd_from::text, discussion_channel_id, discussion_message_id, action::text, pts, deleted, media::text,
-reply_markup::text, rich_message::text, ttl_period, expires_at, views_count, post_author, pinned, via_bot_id, grouped_id, from_boosts_applied, saved_peer_type, saved_peer_id, paid_message_stars, suggested_post::text`
+reply_markup::text, rich_message::text, ttl_period, expires_at, views_count, post_author, pinned, via_bot_id, grouped_id, from_boosts_applied, saved_peer_type, saved_peer_id, paid_message_stars, suggested_post::text, show_message_sender, factcheck::text`
 
 const channelForumTopicColumns = `channel_id, topic_id, creator_user_id, title, icon_color, icon_emoji_id,
 title_missing, closed, hidden, pinned, pinned_order, date, top_message_id, read_inbox_max_id,

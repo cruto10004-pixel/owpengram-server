@@ -11,8 +11,9 @@ VALUES ($1, $2, $3);
 SELECT * FROM bots WHERE bot_user_id = $1;
 
 -- name: ListBotsByOwner :many
--- 排除 self-owner 种子行（内置 BotFather 自有），与 memory 实现一致：/mybots 与
--- 创建上限只统计用户经 /newbot 创建的 bot。
+-- Exclude the self-owner seed row (owned by the built-in BotFather), consistent
+-- with the memory implementation: /mybots and the creation cap count only bots
+-- users created via /newbot.
 SELECT * FROM bots WHERE owner_user_id = $1 AND bot_user_id <> owner_user_id ORDER BY bot_user_id;
 
 -- name: CountBotsByOwner :one
@@ -43,6 +44,27 @@ UPDATE bots SET bot_nochats = $2, updated_at = now() WHERE bot_user_id = $1;
 
 -- name: SetBotChatHistoryRow :execrows
 UPDATE bots SET bot_chat_history = $2, updated_at = now() WHERE bot_user_id = $1;
+
+-- name: UpdateBotSettingsRow :execrows
+-- Partial bots.setBotSettings update: a NULL narg leaves that setting untouched.
+UPDATE bots
+SET inline_mode = COALESCE(sqlc.narg(inline_mode), inline_mode),
+    inline_placeholder = COALESCE(sqlc.narg(inline_placeholder), inline_placeholder),
+    bot_inline_geo = COALESCE(sqlc.narg(bot_inline_geo), bot_inline_geo),
+    inline_feedback = COALESCE(sqlc.narg(inline_feedback), inline_feedback),
+    bot_nochats = COALESCE(sqlc.narg(bot_nochats), bot_nochats),
+    bot_chat_history = COALESCE(sqlc.narg(bot_chat_history), bot_chat_history),
+    bot_business = COALESCE(sqlc.narg(bot_business), bot_business),
+    bot_can_manage_bots = COALESCE(sqlc.narg(bot_can_manage_bots), bot_can_manage_bots),
+    bot_guestchat = COALESCE(sqlc.narg(bot_guestchat), bot_guestchat),
+    bot_guard = COALESCE(sqlc.narg(bot_guard), bot_guard),
+    bot_forum_view = COALESCE(sqlc.narg(bot_forum_view), bot_forum_view),
+    bot_forum_can_manage_topics = COALESCE(sqlc.narg(bot_forum_can_manage_topics), bot_forum_can_manage_topics),
+    bot_forum_sidebar = COALESCE(sqlc.narg(bot_forum_sidebar), bot_forum_sidebar),
+    bot_to_bot_communication_mode = COALESCE(sqlc.narg(bot_to_bot_communication_mode), bot_to_bot_communication_mode),
+    callback_mode = COALESCE(sqlc.narg(callback_mode), callback_mode),
+    updated_at = now()
+WHERE bot_user_id = $1;
 
 -- name: CanBotSendMessage :one
 SELECT EXISTS (
@@ -77,7 +99,7 @@ WHERE id = $1 AND is_bot
 RETURNING bot_info_version;
 
 -- name: UpdateBotProfileFields :one
--- 部分更新 bot 的 users 行（setBotInfo 的 name/about）；NULL 参数表示不动该字段。
+-- Partially update a bot's users row (setBotInfo's name/about); a NULL parameter means leave that field unchanged.
 UPDATE users
 SET first_name = COALESCE(sqlc.narg(first_name), first_name),
     about      = COALESCE(sqlc.narg(about), about),
@@ -95,3 +117,52 @@ ON CONFLICT (bot_user_id, user_id) DO UPDATE SET state = EXCLUDED.state, updated
 
 -- name: DeleteBotChatState :exec
 DELETE FROM bot_chat_states WHERE bot_user_id = $1 AND user_id = $2;
+
+-- name: UpsertBotCommandScopeRow :execrows
+INSERT INTO bot_command_scopes (
+    bot_user_id, scope_type, peer_type, peer_id, viewer_user_id, lang_code, commands, updated_at
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+ON CONFLICT (bot_user_id, scope_type, peer_type, peer_id, viewer_user_id, lang_code)
+DO UPDATE SET commands = EXCLUDED.commands, updated_at = now();
+
+-- name: DeleteBotCommandScopeRow :execrows
+DELETE FROM bot_command_scopes
+WHERE bot_user_id = $1
+  AND scope_type = $2
+  AND peer_type = $3
+  AND peer_id = $4
+  AND viewer_user_id = $5
+  AND lang_code = $6;
+
+-- name: GetBotCommandScopeRow :one
+SELECT commands
+FROM bot_command_scopes
+WHERE bot_user_id = $1
+  AND scope_type = $2
+  AND peer_type = $3
+  AND peer_id = $4
+  AND viewer_user_id = $5
+  AND lang_code = $6;
+
+-- name: CountBotCommandScopes :one
+SELECT count(*)::int FROM bot_command_scopes WHERE bot_user_id = $1;
+
+-- name: UpsertBotMenuButtonOverrideRow :execrows
+INSERT INTO bot_menu_button_overrides (
+    bot_user_id, user_id, menu_button_type, menu_button_text, menu_button_url, updated_at
+)
+VALUES ($1, $2, $3, $4, $5, now())
+ON CONFLICT (bot_user_id, user_id) DO UPDATE SET
+    menu_button_type = EXCLUDED.menu_button_type,
+    menu_button_text = EXCLUDED.menu_button_text,
+    menu_button_url = EXCLUDED.menu_button_url,
+    updated_at = now();
+
+-- name: GetBotMenuButtonOverrideRow :one
+SELECT menu_button_type, menu_button_text, menu_button_url
+FROM bot_menu_button_overrides
+WHERE bot_user_id = $1 AND user_id = $2;
+
+-- name: CountBotMenuButtonOverrides :one
+SELECT count(*)::int FROM bot_menu_button_overrides WHERE bot_user_id = $1;

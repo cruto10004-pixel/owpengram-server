@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"io"
 	"math"
 	"net/http"
@@ -19,12 +18,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"telesrv/internal/app/giftpack"
 	nameauctionapp "telesrv/internal/app/nameauction"
 	"telesrv/internal/domain"
-	"telesrv/internal/officialgifts"
 )
 
 const (
@@ -86,14 +83,6 @@ const (
 	ActionTransferCollectibleUsername = "usernames.collectible.transfer"
 	ActionRevokeCollectibleUsername   = "usernames.collectible.revoke"
 	ActionDeleteCollectibleUsername   = "usernames.collectible.delete"
-	ActionMintCollectiblePhone        = "phones.collectible.mint"
-	ActionUpdateCollectiblePhonePrice = "phones.collectible.update_price"
-	ActionTransferCollectiblePhone    = "phones.collectible.transfer"
-	ActionRevokeCollectiblePhone      = "phones.collectible.revoke"
-	ActionDeleteCollectiblePhone      = "phones.collectible.delete"
-	// Composite account rating.
-	ActionRecomputeAccountRating = "rating.recompute"
-	ActionAdjustAccountRating    = "rating.adjust"
 	// Official platform verification review. Claim/approve/reject act on one
 	// application; revoke acts on a target, because clearing a badge is not a
 	// decision on the application that granted it.
@@ -120,16 +109,22 @@ const (
 	ActionUpdateItemPrice = "prices.update_item"
 	ActionSetStarsRate    = "prices.set_stars_rate"
 
+	// Composite account rating (see account_rating.go).
+	ActionRecomputeAccountRating = "rating.recompute"
+	ActionAdjustAccountRating    = "rating.adjust"
+
 	maxCommandIDLength       = 128
 	maxActorLength           = 128
 	maxReasonLength          = 1000
 	maxHistoryBatches        = 100
 	maxPremiumMonths         = 120
-	maxStarsGrant            = 1_000_000_000
 	maxFreezeAppealURLLength = 2048
-	// maxAccountRatingAdjustment bounds one manual rating adjustment in either
-	// direction. The domain only rejects a zero delta, so the operator-facing
-	// bound lives here next to the other grant limits.
+	// maxStarsGrant bounds one admin Stars credit, so a fat-fingered amount
+	// cannot mint an absurd balance.
+	maxStarsGrant = 1_000_000_000
+	// maxAccountRatingAdjustment bounds one manual rating adjustment in
+	// either direction, so a fat-fingered admin amount cannot overflow the
+	// composite score.
 	maxAccountRatingAdjustment = 1_000_000_000
 )
 
@@ -147,9 +142,6 @@ const (
 	CodeCollectiblePeerLimit       = "COLLECTIBLE_PEER_LIMIT"
 	CodeCollectibleCurrencyInvalid = "COLLECTIBLE_CURRENCY_INVALID"
 	CodeCollectibleStateInvalid    = "COLLECTIBLE_STATE_INVALID"
-	CodeRatingNotFound             = "RATING_NOT_FOUND"
-	CodeRatingAdjustmentInvalid    = "RATING_ADJUSTMENT_INVALID"
-	CodeRatingWeightsInvalid       = "RATING_WEIGHTS_INVALID"
 	// Official platform verification review. CodeVerificationConflict is the lost
 	// optimistic-locking race -- two reviewers deciding at once -- and is the one
 	// the panel must render as "reload and look again" rather than as a bad
@@ -167,6 +159,10 @@ const (
 	CodeVerificationNotOwner            = "VERIFICATION_NOT_OWNER"
 	CodeVerificationUserTargetsDisabled = "VERIFICATION_USER_TARGETS_DISABLED"
 	CodeVerificationInvalid             = "VERIFICATION_INVALID"
+
+	CodeRatingNotFound          = "RATING_NOT_FOUND"
+	CodeRatingAdjustmentInvalid = "RATING_ADJUSTMENT_INVALID"
+	CodeRatingWeightsInvalid    = "RATING_WEIGHTS_INVALID"
 )
 
 // Stable admin error codes for third-party bot verification (see
@@ -205,7 +201,6 @@ const (
 type CommandRepository interface {
 	BeginCommand(ctx context.Context, cmd domain.AdminCommand) (domain.AdminCommand, bool, error)
 	FinishCommand(ctx context.Context, commandID string, status domain.AdminCommandStatus, resultJSON []byte, errorText string) (domain.AdminCommand, error)
-	ListRecentCommands(ctx context.Context, limit int, actor string) ([]domain.AdminCommand, error)
 }
 
 type RestrictionStore interface {
@@ -242,20 +237,30 @@ type UsersService interface {
 	UpdateColor(ctx context.Context, userID int64, forProfile bool, color domain.PeerColor) (domain.User, error)
 	UpdateEmojiStatus(ctx context.Context, userID int64, status domain.UserEmojiStatus) (domain.User, error)
 	UpdateProfile(ctx context.Context, userID int64, update domain.UserProfileUpdate) (domain.User, error)
+	// SetPhone force-sets a user's phone number (no code verification).
 	SetPhone(ctx context.Context, userID int64, phone string) (domain.User, error)
 }
 
+// AccountService carries the login-email factor (account_passwords table),
+// a separate concern from UsersService's users-table fields.
 type AccountService interface {
+	// ValidLoginEmail reports whether email is an acceptable login/signup
+	// email address.
 	ValidLoginEmail(email string) bool
+	// SetLoginEmail force-sets a user's login/signup email, no OTP required.
 	SetLoginEmail(ctx context.Context, userID int64, email string) error
+	// ClearLoginEmail removes the login email factor entirely.
 	ClearLoginEmail(ctx context.Context, userID int64) error
+	// LoginEmail returns a user's current login/signup email, if any.
 	LoginEmail(ctx context.Context, userID int64) (string, bool, error)
 }
 
-// UserLookup resolves an account by its phone number without viewer privacy
-// projection. The grammystore bot uses it to discover an existing account's
-// numeric ID from the phone the user already bound to the bot, so the operator
-// flagging "fetch my ID" never needs to type it by hand.
+// BroadcastService creates and lists system broadcast campaigns (a message
+// from domain.OfficialSystemUserID to all or a hand-picked list of users).
+// Both recipient enumeration and delivery happen out-of-band via a worker
+// draining the durable outbox created here -- this interface only enqueues
+// and reads back, so CreateBroadcast never blocks on however many
+// recipients there are.
 //
 // ByUsername backs the "Released by" field of an imported star gift: the
 // operator authoring a gift can name the releasing peer as @username instead
@@ -275,23 +280,10 @@ type StarsService interface {
 }
 
 type BroadcastService interface {
-	Preview(ctx context.Context, message string, mode domain.BroadcastTargetMode, selectedUserIDs []int64) (int64, error)
-	Create(ctx context.Context, message string, mode domain.BroadcastTargetMode, selectedUserIDs []int64, createdBy string) (domain.Broadcast, error)
-}
-
-type PremiumService interface {
-	Plan(ctx context.Context, months int) (domain.PremiumPlan, error)
-	Catalog(ctx context.Context) ([]domain.PremiumPlan, error)
-	UpsertPlan(ctx context.Context, req domain.PremiumPlanUpsertRequest) (domain.PremiumPlan, error)
-	Entitlements(ctx context.Context, userID int64, limit int) ([]domain.PremiumEntitlement, error)
-	Payment(ctx context.Context, paymentIntentID int64) (domain.PremiumPaymentDetails, bool, error)
-	Grant(ctx context.Context, req domain.PremiumAdminGrantRequest) (domain.PremiumEntitlement, domain.User, error)
-	Revoke(ctx context.Context, req domain.PremiumAdminRevokeRequest) (domain.User, error)
-	Refund(ctx context.Context, req domain.PremiumRefundRequest) (domain.PremiumPurchaseResult, error)
-}
-
-type StarsNotifier interface {
-	NotifyStarsBalanceChanged(ctx context.Context, balance domain.StarsBalance) error
+	Create(ctx context.Context, message string, targetMode domain.BroadcastTargetMode, recipientUserIDs []int64, createdBy string) (domain.Broadcast, error)
+	List(ctx context.Context, beforeID int64, limit int) ([]domain.Broadcast, bool, error)
+	Get(ctx context.Context, id int64) (domain.Broadcast, bool, error)
+	SendSystemNotice(ctx context.Context, userID int64, text string, randomID int64) error
 }
 
 type UserNotifier interface {
@@ -304,20 +296,6 @@ type UserModerationNotifier interface {
 
 type AccountFreezeNotifier interface {
 	NotifyAccountFreezeChanged(ctx context.Context, freeze domain.AccountFreeze) error
-}
-
-// AccountDeletionService is the same account lifecycle boundary the moderation
-// executor drives: one transaction writes the tombstone, retires the username,
-// returns NFT usernames to storage and deactivates the avatar.
-type AccountDeletionService interface {
-	ExecuteAccountDeletion(ctx context.Context, userID int64, source domain.AccountDeletionSource, reason string, now time.Time) (domain.AccountDeletionResult, error)
-}
-
-// AccountDeletionNotifier finishes an operator-driven deletion the same way the
-// moderation path does: revoke the live sessions the tombstone invalidated and
-// drop the projection caches that still describe the old account.
-type AccountDeletionNotifier interface {
-	NotifyModerationAccountDeletion(ctx context.Context, result domain.AccountDeletionResult)
 }
 
 type ChannelsService interface {
@@ -374,11 +352,19 @@ type OfficialGiftsSource interface {
 
 type AvatarResolver interface {
 	CurrentProfilePhotoKind(ctx context.Context, ownerType domain.PeerType, ownerID int64, kind domain.ProfilePhotoKind) (domain.Photo, bool, error)
-	GetPhoto(ctx context.Context, id int64) (domain.Photo, bool, error)
 	GetFile(ctx context.Context, req domain.FileDownloadRequest) (domain.FileChunk, bool, error)
+	// ValidateAvatarUpload is a pure check (no store writes), used by a dry-run
+	// preview before CreateAvatarFromBytes actually materializes the avatar.
 	ValidateAvatarUpload(data []byte) bool
-	CreateAvatarFromBytes(ctx context.Context, data []byte) (domain.Photo, error)
+	CreateAvatarFromBytes(ctx context.Context, data []byte, ownerUserID int64) (domain.Photo, error)
+	// CreateAvatarVideoFromBytes is CreateAvatarFromBytes's video counterpart,
+	// for the admin console's animated-avatar upload.
+	CreateAvatarVideoFromBytes(ctx context.Context, data []byte, ownerUserID int64, videoStartTs float64) (domain.Photo, error)
 	SetCurrentProfilePhotoKind(ctx context.Context, ownerType domain.PeerType, ownerID int64, kind domain.ProfilePhotoKind, photoID int64, date int) (domain.Photo, bool, error)
+	// GetPhoto looks up a photo by id directly -- used to read a channel's
+	// current avatar, which is denormalized on the channel row as a bare
+	// photo_id rather than tracked through CurrentProfilePhotoKind.
+	GetPhoto(ctx context.Context, id int64) (domain.Photo, bool, error)
 }
 
 // StorageMaintenance reconciles the on-disk blob tree against file_blobs and
@@ -427,7 +413,12 @@ type StickerSetsService interface {
 	AdminSetStickerSetSortOrder(ctx context.Context, setID int64, order int) (bool, error)
 	AdminRenameStickerSet(ctx context.Context, setID int64, title string) (domain.StickerSet, error)
 	AdminDeleteStickerSet(ctx context.Context, setID int64) (domain.StickerSetKind, error)
+	// ValidateStickerMaterialUpload is a pure check (no store writes) so a dry-run
+	// preview can validate an uploaded file's shape without materializing it.
 	ValidateStickerMaterialUpload(fileName string, data []byte) (mimeType string, ok bool)
+	// ValidateAdminCreateStickerSet and ValidateAdminAddStickerToSet are pure
+	// checks (no store writes), used by a dry-run preview before the
+	// corresponding Admin* call actually mutates the pack.
 	ValidateAdminCreateStickerSet(ctx context.Context, title, shortName, emoji string, kind domain.StickerSetKind) error
 	ValidateAdminAddStickerToSet(ctx context.Context, setID int64, emoji string) error
 	AdminUploadStickerMaterial(ctx context.Context, fileName string, data []byte) (domain.Document, error)
@@ -436,16 +427,181 @@ type StickerSetsService interface {
 	AdminRemoveStickerFromSet(ctx context.Context, setID int64, documentID int64) (domain.StickerSet, []domain.Document, error)
 }
 
+// GifCatalogService is the admin-console management surface over the
+// admin-curated GIF catalog the built-in @gif inline bot serves for the
+// client's GIF picker.
+// PremiumService is the admin-facing view of app/premium.Service: catalog
+// management and refunds. Grants and revokes stay on UsersService.GrantPremium
+// (months=0 clears it) -- Premium's own store has nothing to add there.
+type PremiumService interface {
+	Catalog(ctx context.Context) ([]domain.PremiumPlan, error)
+	UpsertPlan(ctx context.Context, req domain.PremiumPlanUpsertRequest) (domain.PremiumPlan, error)
+	Payment(ctx context.Context, paymentIntentID int64) (domain.PremiumPaymentDetails, bool, error)
+	Refund(ctx context.Context, req domain.PremiumRefundRequest) (domain.PremiumPurchaseResult, error)
+}
+
+// DonationsService is the operator-facing slice of crypto donations
+// (app/donations.Service satisfies it as-is): the write side of chain
+// config (RPC/WS endpoint, enabled flag, confirmation depth, price feed or
+// manual USD rate), adding/removing a chain, and sweeping accumulated
+// funds. Everything read-only -- wallet status, chain list, deposit
+// history -- is served straight out of Postgres by cmd/telesrv-admin's own
+// readStore, the same split premium plans use.
+type DonationsService interface {
+	UpdateChainConfig(ctx context.Context, upd domain.DonationChainConfigUpdate) (domain.DonationChain, error)
+	CreateChain(ctx context.Context, chain domain.DonationChain) (domain.DonationChain, error)
+	DeleteChain(ctx context.Context, chainKey string) error
+	UpsertToken(ctx context.Context, token domain.DonationToken) (domain.DonationToken, error)
+	DeleteToken(ctx context.Context, chainKey, symbol string) error
+	// The Preview* half of each write above: the same validation, including
+	// "does this key already exist", with nothing written. Every one of
+	// these actions is behind the panel's dry-run step, and before these
+	// existed the dry run performed the write for real -- adding a network
+	// reported "chain already exists" on the confirm, for a chain the
+	// operator had just created by pressing "Dry-run check".
+	PreviewCreateChain(ctx context.Context, chain domain.DonationChain) error
+	PreviewUpdateChainConfig(ctx context.Context, upd domain.DonationChainConfigUpdate) error
+	PreviewDeleteChain(ctx context.Context, chainKey string) error
+	PreviewUpsertToken(ctx context.Context, token domain.DonationToken) error
+	// PreviewSweep computes exactly what Sweep would do (balances found,
+	// amounts after gas, addresses skipped for insufficient gas) without
+	// signing or broadcasting anything -- the dry-run half of
+	// Service.SweepDonationChain's confirm flow.
+	PreviewSweep(ctx context.Context, chainKey, destination string) (domain.DonationSweepResult, error)
+	// Sweep actually signs and broadcasts every transfer PreviewSweep would
+	// have reported -- only ever called from the confirm half of
+	// Service.SweepDonationChain, never from a dry-run.
+	Sweep(ctx context.Context, chainKey, destination string) (domain.DonationSweepResult, error)
+	// ChainBalance reads the live on-chain total (native + every watchable
+	// token) across every deposit address. A plain read -- see
+	// Service.DonationChainBalance, the only caller, which skips the
+	// command/audit-trail machinery entirely since nothing is mutated.
+	ChainBalance(ctx context.Context, chainKey string) (domain.DonationChainBalance, error)
+	// PreviewPrice resolves one price-source coin id to a USD rate without
+	// storing anything, so the panel can verify an id before it is saved.
+	PreviewPrice(ctx context.Context, sourceID string) (int64, error)
+	// StarPriceMicros is what one Star costs, so the panel quotes the same
+	// number the crediting path uses.
+	StarPriceMicros() int64
+}
+
+// StarsService is the operator-facing slice of the local Stars ledger: an
+// out-of-band credit (app/stars.Service satisfies it as-is). Unlike
+// GrantPremium, a credit here does not push a live update to the account --
+// the ledger has no notifier hook (only RPC-response-attached
+// UpdateStarsBalance, which needs a client-initiated call to attach to) --
+// so the new balance reaches the client on its next Stars/Wallet read.
+type StarsService interface {
+	Credit(ctx context.Context, userID, amount int64, reason domain.StarsTransactionReason, peer domain.Peer, title, desc string) (domain.StarsBalance, error)
+}
+
 type GifCatalogService interface {
-	ValidateGifUpload(fileName string, data []byte) (string, bool)
+	// ValidateGifUpload is a pure check (no store writes) so a dry-run preview
+	// can validate an uploaded file's shape without materializing it.
+	ValidateGifUpload(fileName string, data []byte) (mimeType string, ok bool)
 	AdminUploadGifMaterial(ctx context.Context, fileName string, data []byte) (domain.Document, error)
-	AdminCreateGifCatalogEntry(ctx context.Context, title string, documentID int64, fileName string) (domain.GifCatalogEntry, error)
+	AdminCreateGifCatalogEntry(ctx context.Context, title string, documentID int64) (domain.GifCatalogEntry, error)
 	AdminListGifCatalog(ctx context.Context) ([]domain.GifCatalogEntry, error)
 	AdminSetGifCatalogEnabled(ctx context.Context, id int64, enabled bool) (bool, error)
 	AdminSetGifCatalogSortOrder(ctx context.Context, id int64, order int) (bool, error)
 	AdminSetGifCatalogCategory(ctx context.Context, id int64, category string) (bool, error)
+	// AdminAutoCategorizeGifCatalog runs files.ClassifyGifCategory over every
+	// currently-uncategorized entry's title and returns how many got a
+	// category assigned.
+	AdminAutoCategorizeGifCatalog(ctx context.Context) (int, error)
+	// AdminDeleteUncategorizedGifs removes every catalog entry with no
+	// category, plus its document/blob when nothing else references it.
+	// Returns (catalog entries deleted, documents actually deleted).
+	AdminDeleteUncategorizedGifs(ctx context.Context) (int, int, error)
 	AdminDeleteGifCatalogEntry(ctx context.Context, id int64) (bool, error)
-	GetFile(ctx context.Context, req domain.FileDownloadRequest) (domain.FileChunk, bool, error)
+}
+
+// StarGiftCatalogService is the operator-facing slice of the StarGift
+// catalog: author a new gift (or a new revision of an existing one) from an
+// uploaded .tgs/Lottie animation, publish its collectible (unique-upgrade)
+// attribute pool, grant it directly to a user or channel free of charge, and
+// manage its storefront visibility/order. Purchase, resale, auction and
+// craft (the buyer-facing use cases) are a separate, much larger surface
+// (internal/app/stargifts.Service) still deliberately not exposed here.
+// GiftPackLibrary is the uploaded-pack shelf: archives an operator has
+// uploaded, previewable and importable, but not themselves part of the
+// catalog. *giftpack.Library satisfies this as-is.
+type GiftPackLibrary interface {
+	Save(ctx context.Context, fileName string, archive []byte, actor string) (domain.GiftPack, error)
+	List(ctx context.Context) ([]giftpack.PackSummary, error)
+	Animation(ctx context.Context, packID, slug string) ([]byte, bool, error)
+	Delete(ctx context.Context, packID string) (bool, error)
+	// Load returns a stored pack's manifest and assets, ready to import.
+	Load(ctx context.Context, packID string) (giftpack.Manifest, giftpack.AssetResolver, bool, error)
+}
+
+type StarGiftCatalogService interface {
+	// PrepareAnimation normalizes and validates an uploaded .tgs/.json/.lottie
+	// file (512x512, no external assets/expressions, size-bounded) into the
+	// canonical form CreateCatalogRevision needs. A pure check plus
+	// transform -- no store writes -- so a dry-run preview can validate a
+	// file's shape without materializing it.
+	PrepareAnimation(fileName string, data []byte) (domain.StarGiftAnimation, error)
+	CreateCatalogRevision(ctx context.Context, write domain.StarGiftCatalogWrite) (domain.StarGiftCatalogEntry, error)
+	// Catalog and CreateCatalogBundle back the gift-pack importer
+	// (internal/app/giftpack.Import): Catalog is its by-title idempotency
+	// check, CreateCatalogBundle is the atomic gift+collectible-pool publish
+	// call a pack's upgradeable gifts need (CreateCatalogRevision alone only
+	// covers a plain gift).
+	Catalog(ctx context.Context) ([]domain.StarGift, error)
+	CreateCatalogBundle(ctx context.Context, write domain.StarGiftCatalogBundleWrite) (domain.StarGiftCatalogBundleResult, error)
+	SetCatalogEnabled(ctx context.Context, giftID int64, enabled bool) (bool, error)
+	SetCatalogSortOrder(ctx context.Context, giftID int64, sortOrder int) (bool, error)
+	// AnimationJSON returns the active revision's normalized Lottie JSON, for
+	// the admin panel to render a live preview of what was actually uploaded.
+	AnimationJSON(ctx context.Context, giftID int64) ([]byte, bool, error)
+	GiftByID(ctx context.Context, id int64) (domain.StarGift, bool, error)
+	// CreateCollectibleRevision materializes uploaded model/pattern animations
+	// and atomically publishes the complete immutable attribute pool a plain
+	// gift needs before it can be delivered as an upgraded collectible.
+	CreateCollectibleRevision(ctx context.Context, write domain.StarGiftCollectibleWrite) (domain.StarGiftCollectibleRevision, error)
+	// CollectiblePreview is the currently-published attribute pool, for the
+	// admin panel's own read (not the client-facing upgrade preview).
+	CollectiblePreview(ctx context.Context, giftID int64) (domain.StarGiftUpgradePreview, bool, error)
+	CollectibleAnimationJSON(ctx context.Context, giftID int64, kind domain.StarGiftCollectibleAttributeKind, attributeID int64) ([]byte, bool, error)
+	// GrantUnique delivers a catalog gift directly to a user or channel free
+	// of charge -- the admin "give gift" action, independent of the Stars
+	// purchase path.
+	GrantUnique(ctx context.Context, req domain.AdminStarGiftGrant) (domain.AdminStarGiftGrantResult, error)
+}
+
+// StorageService is the admin-console surface over manual storage purge --
+// deleting media blob bytes (never the document/photo metadata row) by
+// admin-chosen category and an optional age cutoff, independent of the
+// automatic retention sweep's config-derived categories/age. See
+// internal/app/files.Service.ManualPurge's doc comment for the exact
+// deletion semantics (identical to "hard" retention mode).
+type StorageService interface {
+	// CountManualPurgeCandidates is the dry-run preview: an exact count of
+	// how many documents/photos the selection would purge. before == nil
+	// means no age filter at all.
+	CountManualPurgeCandidates(ctx context.Context, categories []domain.MediaCategory, includeAvatars bool, before *time.Time) (docs int, photos int, err error)
+	// ManualPurge actually deletes the selected media's blob bytes, up to
+	// limit documents/photos per category/bucket, returning what was purged.
+	ManualPurge(ctx context.Context, categories []domain.MediaCategory, includeAvatars bool, before *time.Time, limit int) (purgedDocs int, purgedPhotos int, bytesReclaimed int64, err error)
+}
+
+// BotService creates bot accounts on behalf of the admin. It mirrors the
+// owner-scoped /newbot flow: a bot is a users row (is_bot=true) plus a bots row
+// owned by ownerUserID, and the returned token is shown once to the operator.
+type BotService interface {
+	CreateBot(ctx context.Context, ownerUserID int64, name, username string) (domain.User, string, error)
+	DeleteBot(ctx context.Context, botUserID int64) (domain.User, error)
+	// AdminExportBotToken returns a non-system bot's current token with no
+	// ownership check. Used by ExportBotToken; the token never enters the
+	// audit/replay record (see CommandResult.transientDetails).
+	AdminExportBotToken(ctx context.Context, botUserID int64) (string, error)
+}
+
+// EmojiService renders custom-emoji document animations for the admin emoji
+// browser (Lottie JSON, TGS transparently decompressed).
+type EmojiService interface {
+	DocumentAnimationJSON(ctx context.Context, documentID int64) ([]byte, bool, error)
 }
 
 type ModerationService interface {
@@ -513,14 +669,6 @@ type AccountRatingService interface {
 	Adjust(ctx context.Context, req domain.AdjustAccountRatingRequest) (domain.AccountRating, bool, error)
 	List(ctx context.Context, filter domain.AccountRatingFilter) ([]domain.AccountRating, error)
 	Events(ctx context.Context, userID int64, limit int) ([]domain.AccountRatingEvent, error)
-}
-
-// GiftGranter delivers a catalog gift to a recipient peer on behalf of a sender
-// without charging Stars. Implemented by the RPC router, it reuses the standard
-// gift-delivery path (service message for users, saved-gift + admin log for
-// channels) so granted gifts are indistinguishable from paid ones.
-type GiftGranter interface {
-	AdminGrantStarGift(ctx context.Context, grant domain.AdminStarGiftGrant) error
 }
 
 type Dependencies struct {
@@ -656,8 +804,11 @@ func (s *Service) Configure(deps Dependencies) *Service {
 	if deps.Premium != nil {
 		s.premium = deps.Premium
 	}
-	if deps.StarsNotifier != nil {
-		s.starsNotifier = deps.StarsNotifier
+	if deps.Donations != nil {
+		s.donations = deps.Donations
+	}
+	if deps.Stars != nil {
+		s.stars = deps.Stars
 	}
 	if deps.UserNotifier != nil {
 		s.userNotifier = deps.UserNotifier
@@ -667,12 +818,6 @@ func (s *Service) Configure(deps Dependencies) *Service {
 	}
 	if deps.FreezeNotifier != nil {
 		s.freezeNotifier = deps.FreezeNotifier
-	}
-	if deps.AccountDeletion != nil {
-		s.accountDeletion = deps.AccountDeletion
-	}
-	if deps.AccountDeletionNotifier != nil {
-		s.accountDeletionNotifier = deps.AccountDeletionNotifier
 	}
 	if deps.Channels != nil {
 		s.channels = deps.Channels
@@ -709,6 +854,15 @@ func (s *Service) Configure(deps Dependencies) *Service {
 	}
 	if deps.GifCatalog != nil {
 		s.gifCatalog = deps.GifCatalog
+	}
+	if deps.Storage != nil {
+		s.storage = deps.Storage
+	}
+	if deps.Bots != nil {
+		s.bots = deps.Bots
+	}
+	if deps.Emoji != nil {
+		s.emoji = deps.Emoji
 	}
 	if deps.Moderation != nil {
 		s.moderation = deps.Moderation
@@ -927,30 +1081,6 @@ func (s *Service) CollectibleUsernameTransfers(ctx context.Context, collectibleI
 	return s.usernames.Transfers(ctx, collectibleID, limit)
 }
 
-// AccountRating returns one user's stored composite rating projection.
-func (s *Service) AccountRating(ctx context.Context, userID int64) (domain.AccountRating, error) {
-	if s == nil || s.rating == nil {
-		return domain.AccountRating{}, fmt.Errorf("account rating dependency is not configured")
-	}
-	return s.rating.Rating(ctx, userID)
-}
-
-// AccountRatings is the admin leaderboard read.
-func (s *Service) AccountRatings(ctx context.Context, filter domain.AccountRatingFilter) ([]domain.AccountRating, error) {
-	if s == nil || s.rating == nil {
-		return nil, fmt.Errorf("account rating dependency is not configured")
-	}
-	return s.rating.List(ctx, filter)
-}
-
-// AccountRatingEvents returns the contribution ledger that explains a level.
-func (s *Service) AccountRatingEvents(ctx context.Context, userID int64, limit int) ([]domain.AccountRatingEvent, error) {
-	if s == nil || s.rating == nil {
-		return nil, fmt.Errorf("account rating dependency is not configured")
-	}
-	return s.rating.Events(ctx, userID, limit)
-}
-
 type CommandMeta struct {
 	CommandID string `json:"command_id"`
 	Actor     string `json:"actor"`
@@ -969,14 +1099,13 @@ type CommandResult struct {
 	Message         string         `json:"message"`
 	Details         map[string]any `json:"details,omitempty"`
 	Error           string         `json:"error,omitempty"`
-	Code            string         `json:"code,omitempty"`
 	// transientDetails are returned to the initiating caller only. They are
 	// deliberately excluded from JSON so credentials can never enter command
 	// replay or audit storage.
 	transientDetails map[string]any
 }
 
-type ImportStarGiftRequest struct {
+type SetStickerSetArchivedRequest struct {
 	CommandMeta
 	GiftID         int64  `json:"gift_id,omitempty"`
 	Title          string `json:"title"`
@@ -1015,7 +1144,7 @@ type ImportStarGiftRequest struct {
 	LockedUntilDate      int    `json:"locked_until_date,omitempty"`
 }
 
-type ImportGiftPackRequest struct {
+type SetStickerSetSortOrderRequest struct {
 	CommandMeta
 	FileName   string `json:"file_name"`
 	ContentSHA string `json:"content_sha256"`
@@ -1066,53 +1195,96 @@ type SetStarGiftSortOrderRequest struct {
 	SortOrder int   `json:"sort_order"`
 }
 
-// GiveGiftRequest grants a catalog gift to a recipient (user or channel) from
-// the official system account 777000 at no charge.
-// Exactly one of UserID / ChannelID identifies the recipient.
-type GiveGiftRequest struct {
+type RenameStickerSetRequest struct {
 	CommandMeta
-	SenderUserID        int64  `json:"sender_user_id"`
-	UserID              int64  `json:"user_id"`
-	ChannelID           int64  `json:"channel_id"`
-	GiftID              int64  `json:"gift_id"`
-	HideName            bool   `json:"hide_name"`
-	Message             string `json:"message"`
-	Upgrade             bool   `json:"upgrade"`
-	ModelAttributeID    int64  `json:"model_attribute_id"`
-	PatternAttributeID  int64  `json:"pattern_attribute_id"`
-	BackdropAttributeID int64  `json:"backdrop_attribute_id"`
+	SetID int64  `json:"set_id"`
+	Title string `json:"title"`
 }
 
-type StarGiftCollectibleAnimationUpload struct {
-	Name           string `json:"name"`
-	RarityPermille int    `json:"rarity_permille"`
-	SortOrder      int    `json:"sort_order"`
-	FileKey        string `json:"file_key"`
-	FileName       string `json:"file_name,omitempty"`
-	ContentSHA     string `json:"content_sha256,omitempty"`
-	Data           []byte `json:"-"`
-}
-
-type StarGiftCollectibleBackdropInput struct {
-	Name           string `json:"name"`
-	BackdropID     int    `json:"backdrop_id"`
-	CenterColor    int    `json:"center_color"`
-	EdgeColor      int    `json:"edge_color"`
-	PatternColor   int    `json:"pattern_color"`
-	TextColor      int    `json:"text_color"`
-	RarityPermille int    `json:"rarity_permille"`
-	SortOrder      int    `json:"sort_order"`
-}
-
-type PublishStarGiftCollectiblesRequest struct {
+type DeleteStickerSetRequest struct {
 	CommandMeta
-	GiftID       int64                                `json:"gift_id"`
-	UpgradeStars int64                                `json:"upgrade_stars"`
-	SupplyTotal  int                                  `json:"supply_total"`
-	SlugPrefix   string                               `json:"slug_prefix"`
-	Models       []StarGiftCollectibleAnimationUpload `json:"models"`
-	Patterns     []StarGiftCollectibleAnimationUpload `json:"patterns"`
-	Backdrops    []StarGiftCollectibleBackdropInput   `json:"backdrops"`
+	SetID int64 `json:"set_id"`
+}
+
+type CreateStickerSetRequest struct {
+	CommandMeta
+	Title     string `json:"title"`
+	ShortName string `json:"short_name"`
+	Kind      string `json:"kind"`
+	Emoji     string `json:"emoji"`
+	Keywords  string `json:"keywords,omitempty"`
+	FileName  string `json:"file_name"`
+	Data      []byte `json:"-"`
+}
+
+type AddStickerToSetRequest struct {
+	CommandMeta
+	SetID    int64  `json:"set_id"`
+	Emoji    string `json:"emoji"`
+	Keywords string `json:"keywords,omitempty"`
+	FileName string `json:"file_name"`
+	Data     []byte `json:"-"`
+}
+
+type RemoveStickerFromSetRequest struct {
+	CommandMeta
+	SetID      int64 `json:"set_id"`
+	DocumentID int64 `json:"document_id"`
+}
+
+type CreateGifCatalogEntryRequest struct {
+	CommandMeta
+	Title         string `json:"title"`
+	FileName      string `json:"file_name"`
+	Data          []byte `json:"-"`
+	ContentSHA256 string `json:"content_sha256,omitempty"`
+}
+
+type SetGifCatalogEnabledRequest struct {
+	CommandMeta
+	ID      int64 `json:"id"`
+	Enabled bool  `json:"enabled"`
+}
+
+type SetGifCatalogSortOrderRequest struct {
+	CommandMeta
+	ID        int64 `json:"id"`
+	SortOrder int   `json:"sort_order"`
+}
+
+type SetGifCatalogCategoryRequest struct {
+	CommandMeta
+	ID       int64  `json:"id"`
+	Category string `json:"category"`
+}
+
+type AutoCategorizeGifCatalogRequest struct {
+	CommandMeta
+}
+
+type DeleteUncategorizedGifsRequest struct {
+	CommandMeta
+}
+
+type DeleteGifCatalogEntryRequest struct {
+	CommandMeta
+	ID int64 `json:"id"`
+}
+
+// ManualPurgeStorageRequest is the manual storage purge action's request.
+// Categories are the admin UI's category keys (see manualPurgeCategoryKeys)
+// -- "photo", "video", "round_video", "gif", "music", "voice", "file".
+// "avatar" is not a category key; it is the separate IncludeAvatars flag,
+// since Avatar is not a domain.MediaCategory (see
+// files.Service.ManualPurge's doc comment). CreatedBefore is an optional
+// ISO-8601/RFC3339 cutoff -- nil (the field omitted or JSON null) means no
+// age filter at all: every document/photo in the selected categories is
+// purged, regardless of age.
+type ManualPurgeStorageRequest struct {
+	CommandMeta
+	Categories     []string   `json:"categories"`
+	IncludeAvatars bool       `json:"include_avatars,omitempty"`
+	CreatedBefore  *time.Time `json:"created_before,omitempty"`
 }
 
 type SetAccountFrozenRequest struct {
@@ -1123,36 +1295,10 @@ type SetAccountFrozenRequest struct {
 	AppealURL string    `json:"freeze_appeal_url,omitempty"`
 }
 
-type DeleteAccountRequest struct {
-	CommandMeta
-	UserID int64 `json:"user_id"`
-}
-
 type GrantPremiumRequest struct {
 	CommandMeta
-	UserID        int64 `json:"user_id"`
-	Months        int   `json:"months"`
-	EntitlementID int64 `json:"entitlement_id,omitempty"`
-}
-
-type RefundPremiumRequest struct {
-	CommandMeta
-	PaymentIntentID int64 `json:"payment_intent_id"`
-}
-
-type UpsertPremiumPlanRequest struct {
-	CommandMeta
-	Months          int    `json:"months"`
-	DurationDays    int    `json:"duration_days"`
-	AmountStars     int64  `json:"amount_stars"`
-	FiatCurrency    string `json:"fiat_currency"`
-	FiatAmount      int64  `json:"fiat_amount"`
-	StoreProduct    string `json:"store_product"`
-	StoreQuantity   int    `json:"store_quantity"`
-	Enabled         bool   `json:"enabled"`
-	SortOrder       int    `json:"sort_order"`
-	Label           string `json:"label"`
-	ExpectedVersion int64  `json:"expected_version"`
+	UserID int64 `json:"user_id"`
+	Months int   `json:"months"`
 }
 
 type GrantStarsRequest struct {
@@ -1166,13 +1312,94 @@ type GrantStarsRequest struct {
 // the store layer from the users table.
 type GrantStarsAllRequest struct {
 	CommandMeta
-	Amount int64 `json:"amount"`
+	Months          int    `json:"months"`
+	DurationDays    int    `json:"duration_days"`
+	AmountStars     int64  `json:"amount_stars"`
+	Enabled         bool   `json:"enabled"`
+	SortOrder       int    `json:"sort_order"`
+	Label           string `json:"label"`
+	ExpectedVersion int64  `json:"expected_version"`
 }
 
-type DebitStarsRequest struct {
+type RefundPremiumRequest struct {
 	CommandMeta
-	UserID int64 `json:"user_id"`
-	Amount int64 `json:"amount"`
+	PaymentIntentID int64 `json:"payment_intent_id"`
+}
+
+// UpdateDonationChainRequest edits one crypto donation chain's
+// operator-editable settings. The wallet's mnemonic is never exposed or
+// touched here -- this only reaches RPC endpoint, enabled flag,
+// confirmation depth and pricing config.
+type UpdateDonationChainRequest struct {
+	CommandMeta
+	ChainKey              string `json:"chain_key"`
+	RPCURL                string `json:"rpc_url"`
+	WSURL                 string `json:"ws_url"`
+	Enabled               bool   `json:"enabled"`
+	ConfirmationsRequired int    `json:"confirmations_required"`
+	PriceFeedAddress      string `json:"price_feed_address"`
+	ManualUSDRateMicros   int64  `json:"manual_usd_rate_micros"`
+	ExplorerURL           string `json:"explorer_url"`
+	PriceSource           string `json:"price_source"`
+	PriceSourceID         string `json:"price_source_id"`
+}
+
+// CreateDonationChainRequest adds a brand new chain -- either from the admin
+// panel's curated preset list (the operator picked one, its RPC/chain-id/
+// native-currency fields flow through verbatim) or a fully custom entry.
+type CreateDonationChainRequest struct {
+	CommandMeta
+	ChainKey              string `json:"chain_key"`
+	Name                  string `json:"name"`
+	ChainID               int64  `json:"chain_id"`
+	NativeSymbol          string `json:"native_symbol"`
+	NativeDecimals        int    `json:"native_decimals"`
+	RPCURL                string `json:"rpc_url"`
+	WSURL                 string `json:"ws_url"`
+	ConfirmationsRequired int    `json:"confirmations_required"`
+	PriceFeedAddress      string `json:"price_feed_address"`
+	ManualUSDRateMicros   int64  `json:"manual_usd_rate_micros"`
+	Enabled               bool   `json:"enabled"`
+	ExplorerURL           string `json:"explorer_url"`
+	PriceSource           string `json:"price_source"`
+	PriceSourceID         string `json:"price_source_id"`
+}
+
+// DeleteDonationChainRequest removes a chain the operator added by mistake
+// or no longer wants listed. Refused once the chain has real donation
+// history -- see store.DonationStore.DeleteDonationChain.
+type DeleteDonationChainRequest struct {
+	CommandMeta
+	ChainKey string `json:"chain_key"`
+}
+
+// UpsertDonationTokenRequest adds or updates one stablecoin contract on a
+// chain. An empty ContractAddress means "listed but not watched yet".
+type UpsertDonationTokenRequest struct {
+	CommandMeta
+	ChainKey        string `json:"chain_key"`
+	Symbol          string `json:"symbol"`
+	ContractAddress string `json:"contract_address"`
+	Decimals        int    `json:"decimals"`
+}
+
+// DeleteDonationTokenRequest removes one token row from a chain.
+type DeleteDonationTokenRequest struct {
+	CommandMeta
+	ChainKey string `json:"chain_key"`
+	Symbol   string `json:"symbol"`
+}
+
+// SweepDonationChainRequest moves every deposit address's balance on one
+// chain (native currency and any watchable token) to a single
+// operator-supplied destination. destination is never validated against
+// anything the server itself controls -- it is deliberately an arbitrary
+// address the operator types in, exactly like withdrawing from any
+// custodial wallet.
+type SweepDonationChainRequest struct {
+	CommandMeta
+	ChainKey    string `json:"chain_key"`
+	Destination string `json:"destination"`
 }
 
 // UpdateDonationChainRequest edits one crypto donation chain's
@@ -1228,6 +1455,9 @@ type SetUsernameRequest struct {
 	Username string `json:"username"`
 }
 
+// SetProfileRequest updates first/last name. Both are always sent (not
+// pointer/omitempty): the admin form always shows and submits both fields
+// together, so there is no "leave unset" case to represent here.
 type SetProfileRequest struct {
 	CommandMeta
 	UserID    int64  `json:"user_id"`
@@ -1241,13 +1471,8 @@ type SetPhoneRequest struct {
 	Phone  string `json:"phone"`
 }
 
-// ResolveUserByPhoneRequest is a read-only account lookup used by the
-// grammystore bot's "fetch my ID" flow. It carries no CommandMeta: resolving
-// a phone never writes anything, so there is no audit entry to keep.
-type ResolveUserByPhoneRequest struct {
-	Phone string `json:"phone"`
-}
-
+// SetLoginEmailRequest force-sets (or, if Email is empty, clears) a user's
+// login/signup email.
 type SetLoginEmailRequest struct {
 	CommandMeta
 	UserID int64  `json:"user_id"`
@@ -1256,18 +1481,24 @@ type SetLoginEmailRequest struct {
 
 type SetAccountAvatarRequest struct {
 	CommandMeta
-	UserID        int64  `json:"user_id"`
-	FileName      string `json:"file_name"`
-	ContentSHA256 string `json:"content_sha256"`
-	Data          []byte `json:"-"`
+	UserID   int64  `json:"user_id"`
+	FileName string `json:"file_name"`
+	Data     []byte `json:"-"`
+}
+
+type SetAccountAvatarVideoRequest struct {
+	CommandMeta
+	UserID       int64   `json:"user_id"`
+	FileName     string  `json:"file_name"`
+	VideoStartTs float64 `json:"video_start_ts"`
+	Data         []byte  `json:"-"`
 }
 
 type SetChannelAvatarRequest struct {
 	CommandMeta
-	ChannelID     int64  `json:"channel_id"`
-	FileName      string `json:"file_name"`
-	ContentSHA256 string `json:"content_sha256"`
-	Data          []byte `json:"-"`
+	ChannelID int64  `json:"channel_id"`
+	FileName  string `json:"file_name"`
+	Data      []byte `json:"-"`
 }
 
 type SetChannelUsernameRequest struct {
@@ -1331,98 +1562,21 @@ type CreateBotRequest struct {
 	Username    string `json:"username"`
 }
 
+type DeleteBotRequest struct {
+	CommandMeta
+	BotUserID int64 `json:"bot_user_id"`
+}
+
+// CreateBroadcastRequest's UserIDs carries the operator-picked recipient
+// list for TargetMode "selected" only. For TargetMode "all", UserIDs must be
+// empty: the admin service snapshots the current eligible user set itself
+// and the broadcast worker enumerates it incrementally, so "every user"
+// never has to cross the admin HTTP boundary as an explicit id list.
 type CreateBroadcastRequest struct {
 	CommandMeta
 	Message    string  `json:"message"`
 	TargetMode string  `json:"target_mode"`
-	UserIDs    []int64 `json:"user_ids,omitempty"`
-}
-
-type SetStickerSetArchivedRequest struct {
-	CommandMeta
-	SetID    int64 `json:"set_id,string"`
-	Archived bool  `json:"archived"`
-}
-
-type SetStickerSetSortOrderRequest struct {
-	CommandMeta
-	SetID     int64 `json:"set_id,string"`
-	SortOrder int   `json:"sort_order"`
-}
-
-type RenameStickerSetRequest struct {
-	CommandMeta
-	SetID int64  `json:"set_id,string"`
-	Title string `json:"title"`
-}
-
-type DeleteStickerSetRequest struct {
-	CommandMeta
-	SetID int64 `json:"set_id,string"`
-}
-
-type CreateStickerSetRequest struct {
-	CommandMeta
-	Title         string `json:"title"`
-	ShortName     string `json:"short_name"`
-	Kind          string `json:"kind"`
-	Emoji         string `json:"emoji"`
-	Keywords      string `json:"keywords,omitempty"`
-	FileName      string `json:"file_name"`
-	ContentSHA256 string `json:"content_sha256,omitempty"`
-	Data          []byte `json:"-"`
-}
-
-type AddStickerToSetRequest struct {
-	CommandMeta
-	SetID         int64  `json:"set_id,string"`
-	Emoji         string `json:"emoji"`
-	Keywords      string `json:"keywords,omitempty"`
-	FileName      string `json:"file_name"`
-	ContentSHA256 string `json:"content_sha256,omitempty"`
-	Data          []byte `json:"-"`
-}
-
-type RemoveStickerFromSetRequest struct {
-	CommandMeta
-	SetID      int64 `json:"set_id,string"`
-	DocumentID int64 `json:"document_id,string"`
-}
-
-type CreateGifCatalogEntryRequest struct {
-	CommandMeta
-	Title         string `json:"title"`
-	FileName      string `json:"file_name"`
-	Data          []byte `json:"-"`
-	ContentSHA256 string `json:"content_sha256,omitempty"`
-}
-
-type SetGifCatalogEnabledRequest struct {
-	CommandMeta
-	ID      int64 `json:"id,string"`
-	Enabled bool  `json:"enabled"`
-}
-
-type SetGifCatalogSortOrderRequest struct {
-	CommandMeta
-	ID        int64 `json:"id,string"`
-	SortOrder int   `json:"sort_order"`
-}
-
-type SetGifCatalogCategoryRequest struct {
-	CommandMeta
-	ID       int64  `json:"id,string"`
-	Category string `json:"category"` // empty restores title/filename classification
-}
-
-type DeleteGifCatalogEntryRequest struct {
-	CommandMeta
-	ID int64 `json:"id,string"`
-}
-
-type DeleteBotRequest struct {
-	CommandMeta
-	BotUserID int64 `json:"bot_user_id"`
+	UserIDs    []int64 `json:"user_ids"`
 }
 
 type ExportBotTokenRequest struct {
@@ -1474,59 +1628,6 @@ type RevokeCollectibleUsernameRequest struct {
 type DeleteCollectibleUsernameRequest struct {
 	CommandMeta
 	Username string `json:"username"`
-}
-
-type MintCollectiblePhoneRequest struct {
-	CommandMeta
-	Phone          string                      `json:"phone"`
-	Tier           domain.CollectiblePhoneTier `json:"tier"`
-	OwnerUserID    int64                       `json:"owner_user_id,string,omitempty"`
-	Currency       string                      `json:"currency"`
-	Amount         int64                       `json:"amount,string"`
-	CryptoCurrency string                      `json:"crypto_currency,omitempty"`
-	CryptoAmount   int64                       `json:"crypto_amount,string,omitempty"`
-	URL            string                      `json:"url,omitempty"`
-	PurchaseDate   int64                       `json:"purchase_date,omitempty"`
-}
-
-type UpdateCollectiblePhonePriceRequest struct {
-	CommandMeta
-	Phone          string `json:"phone"`
-	Currency       string `json:"currency"`
-	Amount         int64  `json:"amount,string"`
-	CryptoCurrency string `json:"crypto_currency"`
-	CryptoAmount   int64  `json:"crypto_amount,string"`
-}
-
-type TransferCollectiblePhoneRequest struct {
-	CommandMeta
-	Phone    string `json:"phone"`
-	ToUserID int64  `json:"to_user_id,string"`
-}
-type RevokeCollectiblePhoneRequest struct {
-	CommandMeta
-	Phone string `json:"phone"`
-	Burn  bool   `json:"burn"`
-}
-type DeleteCollectiblePhoneRequest struct {
-	CommandMeta
-	Phone string `json:"phone"`
-}
-
-// RecomputeAccountRatingRequest forces one user's composite rating to be
-// recomputed from the current contribution signals.
-type RecomputeAccountRatingRequest struct {
-	CommandMeta
-	UserID int64 `json:"user_id,string"`
-}
-
-// AdjustAccountRatingRequest moves one user's manual rating component by a
-// signed delta. The delta survives recomputes, so it is the operator's durable
-// override rather than a one-off nudge.
-type AdjustAccountRatingRequest struct {
-	CommandMeta
-	UserID int64 `json:"user_id,string"`
-	Amount int64 `json:"amount,string"`
 }
 
 type RevokeSessionsRequest struct {
@@ -1889,14 +1990,8 @@ func (s *Service) GrantPremium(ctx context.Context, req GrantPremiumRequest) (Co
 	if req.Months < 0 || req.Months > maxPremiumMonths {
 		return CommandResult{}, fmt.Errorf("months must be between 0 and %d", maxPremiumMonths)
 	}
-	if req.EntitlementID < 0 || (req.Months > 0 && req.EntitlementID != 0) {
-		return CommandResult{}, fmt.Errorf("entitlement_id is only valid when months is 0")
-	}
 	if s == nil || s.users == nil {
 		return CommandResult{}, fmt.Errorf("admin user dependency is not configured")
-	}
-	if req.EntitlementID > 0 && s.premium == nil {
-		return CommandResult{}, fmt.Errorf("exact premium entitlement revoke is not configured")
 	}
 	return s.runCommand(ctx, req.CommandMeta, ActionGrantPremium, req.UserID, domain.Peer{}, req, func() (CommandResult, error) {
 		u, found, err := s.users.AdminUser(ctx, req.UserID)
@@ -1910,40 +2005,10 @@ func (s *Service) GrantPremium(ctx context.Context, req GrantPremiumRequest) (Co
 			return CommandResult{}, domain.ErrPremiumBotUnsupported
 		}
 		details := premiumCommandDetails(u, req.Months, s.now())
-		if req.EntitlementID > 0 {
-			details["entitlement_id"] = req.EntitlementID
-		}
 		if req.DryRun {
 			return CommandResult{Message: "dry-run completed", Details: details}, nil
 		}
-		var updated domain.User
-		if s.premium != nil {
-			actorID := premiumAdminActorID(req.Actor)
-			if req.Months == 0 {
-				updated, err = s.premium.Revoke(ctx, domain.PremiumAdminRevokeRequest{
-					UserID: req.UserID, ActorUserID: actorID, Date: int(s.now().Unix()),
-					Reason: req.Reason, CommandKey: strings.TrimSpace(req.CommandID), EntitlementID: req.EntitlementID,
-				})
-			} else {
-				durationDays := req.Months * 30
-				if plan, planErr := s.premium.Plan(ctx, req.Months); planErr == nil {
-					durationDays = plan.DurationDays
-				} else if !errors.Is(planErr, domain.ErrPremiumPlanUnavailable) {
-					return CommandResult{}, planErr
-				}
-				var entitlement domain.PremiumEntitlement
-				entitlement, updated, err = s.premium.Grant(ctx, domain.PremiumAdminGrantRequest{
-					UserID: req.UserID, ActorUserID: actorID, Months: req.Months,
-					DurationDays: durationDays, Date: int(s.now().Unix()),
-					Reason: req.Reason, CommandKey: strings.TrimSpace(req.CommandID),
-				})
-				if err == nil {
-					details["entitlement_id"] = entitlement.ID
-				}
-			}
-		} else {
-			updated, err = s.users.GrantPremium(ctx, req.UserID, req.Months)
-		}
+		updated, err := s.users.GrantPremium(ctx, req.UserID, req.Months)
 		if err != nil {
 			return CommandResult{}, err
 		}
@@ -1960,127 +2025,10 @@ func (s *Service) GrantPremium(ctx context.Context, req GrantPremiumRequest) (Co
 	})
 }
 
-func (s *Service) RefundPremium(ctx context.Context, req RefundPremiumRequest) (CommandResult, error) {
-	if req.PaymentIntentID <= 0 {
-		return CommandResult{}, fmt.Errorf("payment_intent_id is required")
-	}
-	if s == nil || s.premium == nil {
-		return CommandResult{}, fmt.Errorf("admin premium dependency is not configured")
-	}
-	return s.runCommand(ctx, req.CommandMeta, ActionRefundPremium, 0, domain.Peer{}, req, func() (CommandResult, error) {
-		details := map[string]any{"payment_intent_id": req.PaymentIntentID}
-		if req.DryRun {
-			return CommandResult{Message: "dry-run completed", Details: details}, nil
-		}
-		result, err := s.premium.Refund(ctx, domain.PremiumRefundRequest{
-			PaymentIntentID: req.PaymentIntentID,
-			ActorUserID:     premiumAdminActorID(req.Actor),
-			Date:            int(s.now().Unix()),
-			Reason:          req.Reason,
-			CommandKey:      strings.TrimSpace(req.CommandID),
-		})
-		if err != nil {
-			return CommandResult{}, err
-		}
-		details["buyer_user_id"] = result.Form.BuyerUserID
-		details["recipient_user_id"] = result.Form.RecipientUserID
-		details["amount_stars"] = result.Form.AmountStars
-		details["months"] = result.Form.Months
-		details["updated_premium_until"] = result.User.PremiumUntil
-		details["updated_stars_balance"] = result.Balance.Balance
-		if err := s.notifyUserChanged(ctx, result.User); err != nil {
-			details["user_notify_error"] = err.Error()
-		}
-		if err := s.notifyStarsBalanceChanged(ctx, result.Balance); err != nil {
-			details["stars_notify_error"] = err.Error()
-		}
-		return CommandResult{Message: "premium payment refunded", Details: details}, nil
-	})
-}
-
-func (s *Service) PremiumEntitlements(
-	ctx context.Context,
-	userID int64,
-	limit int,
-) ([]domain.PremiumEntitlement, error) {
-	if userID <= 0 {
-		return nil, fmt.Errorf("user_id is required")
-	}
-	if s == nil || s.premium == nil {
-		return nil, fmt.Errorf("admin premium dependency is not configured")
-	}
-	return s.premium.Entitlements(ctx, userID, limit)
-}
-
-func (s *Service) PremiumPayment(
-	ctx context.Context,
-	paymentIntentID int64,
-) (domain.PremiumPaymentDetails, bool, error) {
-	if paymentIntentID <= 0 {
-		return domain.PremiumPaymentDetails{}, false, fmt.Errorf("payment_intent_id is required")
-	}
-	if s == nil || s.premium == nil {
-		return domain.PremiumPaymentDetails{}, false, fmt.Errorf("admin premium dependency is not configured")
-	}
-	return s.premium.Payment(ctx, paymentIntentID)
-}
-
-func (s *Service) PremiumPlans(ctx context.Context) ([]domain.PremiumPlan, error) {
-	if s == nil || s.premium == nil {
-		return nil, fmt.Errorf("admin premium dependency is not configured")
-	}
-	return s.premium.Catalog(ctx)
-}
-
-func (s *Service) UpsertPremiumPlan(
-	ctx context.Context,
-	req UpsertPremiumPlanRequest,
-) (CommandResult, error) {
-	req.Label = strings.TrimSpace(req.Label)
-	if s == nil || s.premium == nil {
-		return CommandResult{}, fmt.Errorf("admin premium dependency is not configured")
-	}
-	validation := domain.PremiumPlanUpsertRequest{
-		Months: req.Months, DurationDays: req.DurationDays, AmountStars: req.AmountStars,
-		FiatCurrency: req.FiatCurrency, FiatAmount: req.FiatAmount,
-		StoreProduct: req.StoreProduct, StoreQuantity: req.StoreQuantity,
-		Enabled: req.Enabled, SortOrder: req.SortOrder, Label: req.Label,
-		ExpectedVersion: req.ExpectedVersion, ActorUserID: 1, Date: 1,
-		Reason: strings.TrimSpace(req.Reason), CommandKey: strings.TrimSpace(req.CommandID),
-	}
-	if !validation.Valid() {
-		return CommandResult{}, domain.ErrPremiumPlanInvalid
-	}
-	return s.runCommand(ctx, req.CommandMeta, ActionUpsertPremiumPlan, 0, domain.Peer{}, req,
-		func() (CommandResult, error) {
-			details := map[string]any{
-				"months": req.Months, "duration_days": req.DurationDays,
-				"amount_stars": req.AmountStars, "enabled": req.Enabled,
-				"fiat_currency": req.FiatCurrency, "fiat_amount": req.FiatAmount,
-				"store_product": req.StoreProduct, "store_quantity": req.StoreQuantity,
-				"sort_order": req.SortOrder, "label": req.Label,
-				"expected_version": req.ExpectedVersion,
-			}
-			if req.DryRun {
-				return CommandResult{Message: "premium plan validated", Details: details}, nil
-			}
-			updated, err := s.premium.UpsertPlan(ctx, domain.PremiumPlanUpsertRequest{
-				Months: req.Months, DurationDays: req.DurationDays, AmountStars: req.AmountStars,
-				FiatCurrency: req.FiatCurrency, FiatAmount: req.FiatAmount,
-				StoreProduct: req.StoreProduct, StoreQuantity: req.StoreQuantity,
-				Enabled: req.Enabled, SortOrder: req.SortOrder, Label: req.Label,
-				ExpectedVersion: req.ExpectedVersion,
-				ActorUserID:     premiumAdminActorID(req.Actor), Date: int(s.now().Unix()),
-				Reason: req.Reason, CommandKey: req.CommandID,
-			})
-			if err != nil {
-				return CommandResult{Details: details}, err
-			}
-			details["plan"] = updated
-			return CommandResult{Message: "premium plan saved", Details: details}, nil
-		})
-}
-
+// GrantStars credits an account's local Stars ledger out of band (no
+// purchase, no purchase_intent/transaction row tying it to a real payment --
+// see StarsService's doc comment for why the account only sees the new
+// balance on its next Stars/Wallet read, not immediately).
 func (s *Service) GrantStars(ctx context.Context, req GrantStarsRequest) (CommandResult, error) {
 	if req.UserID <= 0 {
 		return CommandResult{}, fmt.Errorf("user_id is required")
@@ -2088,36 +2036,30 @@ func (s *Service) GrantStars(ctx context.Context, req GrantStarsRequest) (Comman
 	if req.Amount <= 0 || req.Amount > maxStarsGrant {
 		return CommandResult{}, fmt.Errorf("amount must be between 1 and %d", maxStarsGrant)
 	}
-	if s == nil || s.users == nil || s.stars == nil {
-		return CommandResult{}, fmt.Errorf("admin stars dependencies are not configured")
+	if s == nil || s.stars == nil || s.users == nil {
+		return CommandResult{}, fmt.Errorf("stars dependency is not configured")
 	}
 	return s.runCommand(ctx, req.CommandMeta, ActionGrantStars, req.UserID, domain.Peer{}, req, func() (CommandResult, error) {
-		u, found, err := s.users.AdminUser(ctx, req.UserID)
+		_, found, err := s.users.AdminUser(ctx, req.UserID)
 		if err != nil {
 			return CommandResult{}, err
 		}
 		if !found {
 			return CommandResult{}, domain.ErrUserNotFound
 		}
-		details := map[string]any{
-			"amount":       req.Amount,
-			"username":     u.Username,
-			"phone":        u.Phone,
-			"would_credit": true,
-		}
 		if req.DryRun {
-			return CommandResult{Message: "dry-run completed", Details: details}, nil
+			return CommandResult{Message: "dry-run completed", Details: map[string]any{
+				"user_id": req.UserID, "amount": req.Amount,
+			}}, nil
 		}
-		balance, err := s.stars.Credit(ctx, req.UserID, req.Amount, domain.StarsReasonAdjust, domain.Peer{}, "Admin Stars grant", req.Reason)
+		balance, err := s.stars.Credit(ctx, req.UserID, req.Amount, domain.StarsReasonAdjust, domain.Peer{},
+			"Admin grant", strings.TrimSpace(req.CommandMeta.Reason))
 		if err != nil {
 			return CommandResult{}, err
 		}
-		details["updated_balance"] = balance.Balance
-		details["starting_grant_applied"] = balance.Granted
-		if err := s.notifyStarsBalanceChanged(ctx, balance); err != nil {
-			details["notify_error"] = err.Error()
-		}
-		return CommandResult{Message: "stars granted", Details: details}, nil
+		return CommandResult{Message: "stars credited", Details: map[string]any{
+			"user_id": req.UserID, "amount": req.Amount, "balance": balance.Balance,
+		}}, nil
 	})
 }
 
@@ -2128,25 +2070,54 @@ func (s *Service) GrantStarsAll(ctx context.Context, req GrantStarsAllRequest) (
 	if req.Amount <= 0 || req.Amount > maxStarsGrant {
 		return CommandResult{}, fmt.Errorf("amount must be between 1 and %d", maxStarsGrant)
 	}
-	if s == nil || s.stars == nil {
-		return CommandResult{}, fmt.Errorf("admin stars dependencies are not configured")
-	}
-	return s.runCommand(ctx, req.CommandMeta, ActionGrantStarsAll, 0, domain.Peer{}, req, func() (CommandResult, error) {
-		details := map[string]any{"amount": req.Amount, "would_credit_all": true}
-		if req.DryRun {
-			count, err := s.stars.CountStarsAllUsers(ctx)
-			if err != nil {
-				return CommandResult{Details: details}, err
-			}
-			details["eligible_users"] = count
-			return CommandResult{Message: "dry-run completed", Details: details}, nil
-		}
-		count, err := s.stars.GrantStarsAll(ctx, req.Amount, "Admin Stars grant (all)", req.Reason)
+	return s.runCommand(ctx, req.CommandMeta, ActionUpsertPremiumPlan, 0, domain.Peer{}, req, func() (CommandResult, error) {
+		plan, err := s.premium.UpsertPlan(ctx, domain.PremiumPlanUpsertRequest{
+			Months: req.Months, DurationDays: req.DurationDays, AmountStars: req.AmountStars,
+			Enabled: req.Enabled, SortOrder: req.SortOrder, Label: req.Label,
+			ExpectedVersion: req.ExpectedVersion,
+		})
 		if err != nil {
 			return CommandResult{}, err
 		}
-		details["users_credited"] = count
-		return CommandResult{Message: fmt.Sprintf("stars granted to all users: %d", count), Details: details}, nil
+		return CommandResult{Message: "premium plan saved", Details: map[string]any{
+			"months": plan.Months, "duration_days": plan.DurationDays, "amount_stars": plan.AmountStars,
+			"enabled": plan.Enabled, "sort_order": plan.SortOrder, "label": plan.Label, "version": plan.Version,
+		}}, nil
+	})
+}
+
+// UpdateDonationChain edits one crypto donation chain's RPC/WS endpoint,
+// enabled flag, confirmation depth and pricing config. A dry run validates
+// and writes nothing: the panel puts every one of these actions behind a
+// dry-run step, so applying the change there would repoint a live chain
+// before the operator ever confirmed it.
+func (s *Service) UpdateDonationChain(ctx context.Context, req UpdateDonationChainRequest) (CommandResult, error) {
+	if s == nil || s.donations == nil {
+		return CommandResult{}, fmt.Errorf("donations dependency is not configured")
+	}
+	return s.runCommand(ctx, req.CommandMeta, ActionUpdateDonationChain, 0, domain.Peer{}, req, func() (CommandResult, error) {
+		update := domain.DonationChainConfigUpdate{
+			ChainKey: req.ChainKey, RPCURL: req.RPCURL, WSURL: req.WSURL,
+			ConfirmationsRequired: req.ConfirmationsRequired, PriceFeedAddress: req.PriceFeedAddress,
+			ManualUSDRateMicros: req.ManualUSDRateMicros, Enabled: req.Enabled,
+			ExplorerURL: req.ExplorerURL, PriceSource: req.PriceSource, PriceSourceID: req.PriceSourceID,
+		}
+		if req.DryRun {
+			if err := s.donations.PreviewUpdateChainConfig(ctx, update); err != nil {
+				return CommandResult{}, err
+			}
+			return CommandResult{Message: "donation chain config validated", Details: map[string]any{
+				"chain_key": req.ChainKey, "enabled": req.Enabled,
+			}}, nil
+		}
+		chain, err := s.donations.UpdateChainConfig(ctx, update)
+		if err != nil {
+			return CommandResult{}, err
+		}
+		return CommandResult{Message: "donation chain config saved", Details: map[string]any{
+			"chain_key": chain.Key, "enabled": chain.Enabled, "rpc_url": chain.RPCURL,
+			"confirmations_required": chain.ConfirmationsRequired, "manual_usd_rate_micros": chain.ManualUSDRateMicros,
+		}}, nil
 	})
 }
 
@@ -2179,42 +2150,211 @@ func (s *Service) DebitStars(ctx context.Context, req DebitStarsRequest) (Comman
 	if req.UserID <= 0 {
 		return CommandResult{}, fmt.Errorf("user_id is required")
 	}
-	if req.Amount <= 0 || req.Amount > maxStarsGrant {
-		return CommandResult{}, fmt.Errorf("amount must be between 1 and %d", maxStarsGrant)
-	}
-	if s == nil || s.users == nil || s.stars == nil {
-		return CommandResult{}, fmt.Errorf("admin stars dependencies are not configured")
-	}
-	return s.runCommand(ctx, req.CommandMeta, ActionDebitStars, req.UserID, domain.Peer{}, req, func() (CommandResult, error) {
-		u, found, err := s.users.AdminUser(ctx, req.UserID)
-		if err != nil {
-			return CommandResult{}, err
+	return s.runCommand(ctx, req.CommandMeta, ActionCreateDonationChain, 0, domain.Peer{}, req, func() (CommandResult, error) {
+		draft := domain.DonationChain{
+			Key: req.ChainKey, Name: req.Name, ChainID: req.ChainID,
+			NativeSymbol: req.NativeSymbol, NativeDecimals: req.NativeDecimals,
+			RPCURL: req.RPCURL, WSURL: req.WSURL, ConfirmationsRequired: req.ConfirmationsRequired,
+			PriceFeedAddress: req.PriceFeedAddress, ManualUSDRateMicros: req.ManualUSDRateMicros, Enabled: req.Enabled,
+			ExplorerURL: req.ExplorerURL, PriceSource: req.PriceSource, PriceSourceID: req.PriceSourceID,
 		}
-		if !found {
-			return CommandResult{}, domain.ErrUserNotFound
-		}
-		details := map[string]any{"amount": req.Amount, "username": u.Username, "phone": u.Phone, "would_debit": true}
 		if req.DryRun {
-			return CommandResult{Message: "dry-run completed", Details: details}, nil
+			if err := s.donations.PreviewCreateChain(ctx, draft); err != nil {
+				return CommandResult{}, err
+			}
+			return CommandResult{Message: "donation chain validated", Details: map[string]any{
+				"chain_key": req.ChainKey, "name": req.Name, "chain_id": req.ChainID,
+			}}, nil
 		}
-		balance, err := s.stars.Debit(ctx, req.UserID, req.Amount, domain.StarsReasonAdjust, domain.Peer{}, "Admin Stars debit", req.Reason)
+		chain, err := s.donations.CreateChain(ctx, draft)
 		if err != nil {
 			return CommandResult{}, err
 		}
-		details["updated_balance"] = balance.Balance
-		if err := s.notifyStarsBalanceChanged(ctx, balance); err != nil {
-			details["notify_error"] = err.Error()
+		return CommandResult{Message: "donation chain added", Details: map[string]any{
+			"chain_key": chain.Key, "name": chain.Name, "chain_id": chain.ChainID,
+		}}, nil
+	})
+}
+
+// DeleteDonationChain removes a chain the operator added by mistake. Refused
+// (see store.DonationStore.DeleteDonationChain) once real donation history
+// exists for it.
+func (s *Service) DeleteDonationChain(ctx context.Context, req DeleteDonationChainRequest) (CommandResult, error) {
+	if s == nil || s.donations == nil {
+		return CommandResult{}, fmt.Errorf("donations dependency is not configured")
+	}
+	return s.runCommand(ctx, req.CommandMeta, ActionDeleteDonationChain, 0, domain.Peer{}, req, func() (CommandResult, error) {
+		if req.DryRun {
+			if err := s.donations.PreviewDeleteChain(ctx, req.ChainKey); err != nil {
+				return CommandResult{}, err
+			}
+			return CommandResult{Message: "donation chain removal validated",
+				Details: map[string]any{"chain_key": req.ChainKey}}, nil
 		}
-		return CommandResult{Message: "stars debited", Details: details}, nil
+		if err := s.donations.DeleteChain(ctx, req.ChainKey); err != nil {
+			return CommandResult{}, err
+		}
+		return CommandResult{Message: "donation chain removed", Details: map[string]any{"chain_key": req.ChainKey}}, nil
+	})
+}
+
+// UpsertDonationToken adds or updates one stablecoin contract on a chain.
+// The watcher picks the change up on its next poll -- see
+// app/donations.Service.WatchChain, which re-reads tokens every pass.
+func (s *Service) UpsertDonationToken(ctx context.Context, req UpsertDonationTokenRequest) (CommandResult, error) {
+	if s == nil || s.donations == nil {
+		return CommandResult{}, fmt.Errorf("donations dependency is not configured")
+	}
+	return s.runCommand(ctx, req.CommandMeta, ActionUpsertDonationToken, 0, domain.Peer{}, req, func() (CommandResult, error) {
+		draft := domain.DonationToken{
+			ChainKey: req.ChainKey, Symbol: req.Symbol,
+			ContractAddress: req.ContractAddress, Decimals: req.Decimals,
+		}
+		if req.DryRun {
+			if err := s.donations.PreviewUpsertToken(ctx, draft); err != nil {
+				return CommandResult{}, err
+			}
+			return CommandResult{Message: "donation token validated", Details: map[string]any{
+				"chain_key": req.ChainKey, "symbol": req.Symbol,
+			}}, nil
+		}
+		token, err := s.donations.UpsertToken(ctx, draft)
+		if err != nil {
+			return CommandResult{}, err
+		}
+		return CommandResult{Message: "donation token saved", Details: map[string]any{
+			"chain_key": token.ChainKey, "symbol": token.Symbol,
+			"contract_address": token.ContractAddress, "decimals": token.Decimals,
+			"watched": token.Watchable(),
+		}}, nil
+	})
+}
+
+// DeleteDonationToken removes one stablecoin from a chain's watch list.
+func (s *Service) DeleteDonationToken(ctx context.Context, req DeleteDonationTokenRequest) (CommandResult, error) {
+	if s == nil || s.donations == nil {
+		return CommandResult{}, fmt.Errorf("donations dependency is not configured")
+	}
+	return s.runCommand(ctx, req.CommandMeta, ActionDeleteDonationToken, 0, domain.Peer{}, req, func() (CommandResult, error) {
+		if err := s.donations.DeleteToken(ctx, req.ChainKey, req.Symbol); err != nil {
+			return CommandResult{}, err
+		}
+		return CommandResult{Message: "donation token removed", Details: map[string]any{
+			"chain_key": req.ChainKey, "symbol": req.Symbol,
+		}}, nil
+	})
+}
+
+// SweepDonationChain moves every deposit address's balance on one chain to
+// destination. The dry-run half (req.DryRun) calls PreviewSweep -- a pure
+// read that signs and broadcasts nothing -- so an operator sees exactly
+// what would move, and how much of it is actually reachable (an address
+// holding a token but no gas to pay for the transfer is reported, not
+// silently skipped), before committing to the real, irreversible transfer.
+func (s *Service) SweepDonationChain(ctx context.Context, req SweepDonationChainRequest) (CommandResult, error) {
+	if s == nil || s.donations == nil {
+		return CommandResult{}, fmt.Errorf("donations dependency is not configured")
+	}
+	return s.runCommand(ctx, req.CommandMeta, ActionSweepDonationChain, 0, domain.Peer{}, req, func() (CommandResult, error) {
+		var result domain.DonationSweepResult
+		var err error
+		if req.DryRun {
+			result, err = s.donations.PreviewSweep(ctx, req.ChainKey, req.Destination)
+		} else {
+			result, err = s.donations.Sweep(ctx, req.ChainKey, req.Destination)
+		}
+		if err != nil {
+			return CommandResult{}, err
+		}
+		entries := make([]map[string]any, 0, len(result.Entries))
+		var moved, skipped int
+		for _, e := range result.Entries {
+			entries = append(entries, map[string]any{
+				"address": e.Address, "token_symbol": e.TokenSymbol, "amount_raw": e.AmountRaw,
+				"tx_hash": e.TxHash, "skipped": e.Skipped, "reason": e.Reason,
+			})
+			if e.Skipped {
+				skipped++
+			} else {
+				moved++
+			}
+		}
+		message := fmt.Sprintf("swept %d transfer(s), skipped %d", moved, skipped)
+		if req.DryRun {
+			message = fmt.Sprintf("would sweep %d transfer(s), would skip %d", moved, skipped)
+		}
+		return CommandResult{Message: message, Details: map[string]any{
+			"chain_key": result.ChainKey, "destination": result.Destination, "entries": entries,
+		}}, nil
+	})
+}
+
+// DonationChainBalance reads chainKey's live on-chain total (native +
+// every watchable token) across every deposit address. A plain read --
+// unlike every other donations method above, it skips runCommand entirely:
+// nothing is mutated, so there is no reason/dry-run/confirm/audit-trail
+// step to go through, the same way AccountRatings or ModerationCases are
+// plain reads elsewhere in this file.
+func (s *Service) DonationChainBalance(ctx context.Context, chainKey string) (domain.DonationChainBalance, error) {
+	if s == nil || s.donations == nil {
+		return domain.DonationChainBalance{}, fmt.Errorf("donations dependency is not configured")
+	}
+	return s.donations.ChainBalance(ctx, chainKey)
+}
+
+// DonationPricePreview resolves a price-source coin id to a live USD rate
+// without saving anything -- a plain read, like DonationChainBalance.
+func (s *Service) DonationPricePreview(ctx context.Context, sourceID string) (int64, error) {
+	if s == nil || s.donations == nil {
+		return 0, fmt.Errorf("donations dependency is not configured")
+	}
+	return s.donations.PreviewPrice(ctx, sourceID)
+}
+
+// DonationStarPriceMicros is the configured price of one Star.
+func (s *Service) DonationStarPriceMicros() int64 {
+	if s == nil || s.donations == nil {
+		return 0
+	}
+	return s.donations.StarPriceMicros()
+}
+
+// RefundPremium reverses a paid Stars purchase: the buyer gets their Stars
+// back and the recipient's Premium entitlement from that purchase is
+// revoked. Reason (from CommandMeta) is required and shown on the buyer's
+// Stars transaction.
+func (s *Service) RefundPremium(ctx context.Context, req RefundPremiumRequest) (CommandResult, error) {
+	if req.PaymentIntentID <= 0 {
+		return CommandResult{}, fmt.Errorf("payment_intent_id is required")
+	}
+	if s == nil || s.premium == nil {
+		return CommandResult{}, fmt.Errorf("premium dependency is not configured")
+	}
+	targetUserID := int64(0)
+	if details, found, err := s.premium.Payment(ctx, req.PaymentIntentID); err == nil && found {
+		targetUserID = details.Intent.RecipientUserID
+	}
+	return s.runCommand(ctx, req.CommandMeta, ActionRefundPremium, targetUserID, domain.Peer{}, req, func() (CommandResult, error) {
+		result, err := s.premium.Refund(ctx, domain.PremiumRefundRequest{
+			PaymentIntentID: req.PaymentIntentID, Date: int(s.now().Unix()), Reason: req.CommandMeta.Reason,
+		})
+		if err != nil {
+			return CommandResult{}, err
+		}
+		if err := s.notifyUserChanged(ctx, result.User); err != nil {
+			return CommandResult{Message: "premium refunded", Details: map[string]any{
+				"buyer_balance": result.Balance.Balance, "notify_error": err.Error(),
+			}}, nil
+		}
+		return CommandResult{Message: "premium refunded", Details: map[string]any{
+			"buyer_balance": result.Balance.Balance,
+		}}, nil
 	})
 }
 
 func (s *Service) SetVerified(ctx context.Context, req SetVerifiedRequest) (CommandResult, error) {
 	if req.UserID <= 0 {
 		return CommandResult{}, fmt.Errorf("user_id is required")
-	}
-	if domain.IsSystemUserID(req.UserID) && !req.Verified {
-		return CommandResult{}, fmt.Errorf("system user verification cannot be removed")
 	}
 	if s == nil || s.users == nil {
 		return CommandResult{}, fmt.Errorf("admin user dependency is not configured")
@@ -2480,6 +2620,7 @@ func (s *Service) SetUsername(ctx context.Context, req SetUsernameRequest) (Comm
 	})
 }
 
+// SetProfile force-sets a user's first and last name.
 func (s *Service) SetProfile(ctx context.Context, req SetProfileRequest) (CommandResult, error) {
 	if req.UserID <= 0 {
 		return CommandResult{}, fmt.Errorf("user_id is required")
@@ -2524,6 +2665,9 @@ func (s *Service) SetProfile(ctx context.Context, req SetProfileRequest) (Comman
 	})
 }
 
+// SetPhone force-sets a user's phone number. Rejects a collision with
+// another account's phone (checked by the users service before writing,
+// backed by the users_phone_unique_idx constraint as well).
 func (s *Service) SetPhone(ctx context.Context, req SetPhoneRequest) (CommandResult, error) {
 	if req.UserID <= 0 {
 		return CommandResult{}, fmt.Errorf("user_id is required")
@@ -2566,17 +2710,10 @@ func (s *Service) SetPhone(ctx context.Context, req SetPhoneRequest) (CommandRes
 	})
 }
 
-func (s *Service) ResolveUserByPhone(ctx context.Context, phone string) (domain.User, bool, error) {
-	if s == nil || s.userLookup == nil {
-		return domain.User{}, false, fmt.Errorf("admin user lookup is not configured")
-	}
-	canonical := domain.NormalizePhone(phone)
-	if canonical == "" {
-		return domain.User{}, false, nil
-	}
-	return s.userLookup.ByPhone(ctx, canonical)
-}
-
+// SetLoginEmail force-sets (or, if Email is empty, clears) a user's
+// login/signup email. Rejects a collision with another account's login
+// email (checked by the account service before writing, backed by the
+// account_passwords_login_email_lower_unique_idx constraint as well).
 func (s *Service) SetLoginEmail(ctx context.Context, req SetLoginEmailRequest) (CommandResult, error) {
 	if req.UserID <= 0 {
 		return CommandResult{}, fmt.Errorf("user_id is required")
@@ -2627,11 +2764,15 @@ func (s *Service) SetLoginEmail(ctx context.Context, req SetLoginEmailRequest) (
 	})
 }
 
-const MaxAccountAvatarBytes = 4 << 20
-
+// SetAccountAvatar force-sets a user's current profile photo from raw
+// uploaded image bytes, reusing the same avatar rendition pipeline
+// (s/a/c sizes) as photos.uploadProfilePhoto.
 func (s *Service) SetAccountAvatar(ctx context.Context, req SetAccountAvatarRequest) (CommandResult, error) {
 	if req.UserID <= 0 {
 		return CommandResult{}, fmt.Errorf("user_id is required")
+	}
+	if domain.IsSystemUserID(req.UserID) {
+		return CommandResult{}, fmt.Errorf("system user avatar cannot be changed")
 	}
 	if s == nil || s.users == nil || s.photos == nil {
 		return CommandResult{}, fmt.Errorf("admin avatar dependencies are not configured")
@@ -2639,8 +2780,6 @@ func (s *Service) SetAccountAvatar(ctx context.Context, req SetAccountAvatarRequ
 	if len(req.Data) == 0 || len(req.Data) > MaxAccountAvatarBytes || !s.photos.ValidateAvatarUpload(req.Data) {
 		return CommandResult{}, domain.ErrPhotoInvalid
 	}
-	digest := sha256.Sum256(req.Data)
-	req.ContentSHA256 = hex.EncodeToString(digest[:])
 	return s.runCommand(ctx, req.CommandMeta, ActionSetAccountAvatar, req.UserID, domain.Peer{}, req, func() (CommandResult, error) {
 		u, found, err := s.users.AdminUser(ctx, req.UserID)
 		if err != nil {
@@ -2649,23 +2788,16 @@ func (s *Service) SetAccountAvatar(ctx context.Context, req SetAccountAvatarRequ
 		if !found {
 			return CommandResult{}, domain.ErrUserNotFound
 		}
-		details := map[string]any{
-			"file_name":      req.FileName,
-			"bytes":          len(req.Data),
-			"content_sha256": req.ContentSHA256,
-			"bot":            u.Bot,
-		}
+		details := map[string]any{"file_name": req.FileName, "bytes": len(req.Data), "bot": u.Bot}
 		if req.DryRun {
 			return CommandResult{Message: "avatar update validated", Details: details}, nil
 		}
-		photo, err := s.photos.CreateAvatarFromBytes(ctx, req.Data)
+		photo, err := s.photos.CreateAvatarFromBytes(ctx, req.Data, req.UserID)
 		if err != nil {
 			return CommandResult{Details: details}, err
 		}
-		if _, found, err := s.photos.SetCurrentProfilePhotoKind(ctx, domain.PeerTypeUser, req.UserID, domain.ProfilePhotoKindProfile, photo.ID, int(s.now().Unix())); err != nil {
+		if _, _, err := s.photos.SetCurrentProfilePhotoKind(ctx, domain.PeerTypeUser, req.UserID, domain.ProfilePhotoKindProfile, photo.ID, int(s.now().Unix())); err != nil {
 			return CommandResult{Details: details}, err
-		} else if !found {
-			return CommandResult{Details: details}, domain.ErrPhotoInvalid
 		}
 		details["photo_id"] = strconv.FormatInt(photo.ID, 10)
 		if err := s.notifyUserChanged(ctx, u); err != nil {
@@ -2673,6 +2805,123 @@ func (s *Service) SetAccountAvatar(ctx context.Context, req SetAccountAvatarRequ
 		}
 		return CommandResult{Message: "avatar updated", Details: details}, nil
 	})
+}
+
+// SetAccountAvatarVideo is SetAccountAvatar's video counterpart: force-sets a
+// user's current profile photo from raw uploaded animated-video bytes,
+// reusing the same still-frame + s/a/c rendition pipeline as
+// photos.uploadProfilePhoto's video path. Unlike SetAccountAvatar's
+// ValidateAvatarUpload (an image-header decode), video bytes are only
+// size-bounded here -- the admin console does not decode video containers.
+func (s *Service) SetAccountAvatarVideo(ctx context.Context, req SetAccountAvatarVideoRequest) (CommandResult, error) {
+	if req.UserID <= 0 {
+		return CommandResult{}, fmt.Errorf("user_id is required")
+	}
+	if domain.IsSystemUserID(req.UserID) {
+		return CommandResult{}, fmt.Errorf("system user avatar cannot be changed")
+	}
+	if s == nil || s.users == nil || s.photos == nil {
+		return CommandResult{}, fmt.Errorf("admin avatar dependencies are not configured")
+	}
+	if len(req.Data) == 0 || len(req.Data) > MaxAccountAvatarVideoBytes {
+		return CommandResult{}, domain.ErrPhotoInvalid
+	}
+	return s.runCommand(ctx, req.CommandMeta, ActionSetAccountAvatarVideo, req.UserID, domain.Peer{}, req, func() (CommandResult, error) {
+		u, found, err := s.users.AdminUser(ctx, req.UserID)
+		if err != nil {
+			return CommandResult{}, err
+		}
+		if !found {
+			return CommandResult{}, domain.ErrUserNotFound
+		}
+		details := map[string]any{"file_name": req.FileName, "bytes": len(req.Data), "bot": u.Bot}
+		if req.DryRun {
+			return CommandResult{Message: "avatar video update validated", Details: details}, nil
+		}
+		photo, err := s.photos.CreateAvatarVideoFromBytes(ctx, req.Data, req.UserID, req.VideoStartTs)
+		if err != nil {
+			return CommandResult{Details: details}, err
+		}
+		if _, _, err := s.photos.SetCurrentProfilePhotoKind(ctx, domain.PeerTypeUser, req.UserID, domain.ProfilePhotoKindProfile, photo.ID, int(s.now().Unix())); err != nil {
+			return CommandResult{Details: details}, err
+		}
+		details["photo_id"] = strconv.FormatInt(photo.ID, 10)
+		if err := s.notifyUserChanged(ctx, u); err != nil {
+			details["notify_error"] = err.Error()
+		}
+		return CommandResult{Message: "avatar video updated", Details: details}, nil
+	})
+}
+
+// SetChannelAvatar force-sets a channel's avatar from raw uploaded image
+// bytes, reusing the same avatar rendition pipeline (s/a/c sizes) as
+// SetAccountAvatar, but attaching the resulting photo directly to the
+// channel row (photo_id) through the permission-check-free admin path
+// instead of profile_photos history.
+func (s *Service) SetChannelAvatar(ctx context.Context, req SetChannelAvatarRequest) (CommandResult, error) {
+	if req.ChannelID <= 0 {
+		return CommandResult{}, fmt.Errorf("channel_id is required")
+	}
+	if s == nil || s.channels == nil || s.photos == nil {
+		return CommandResult{}, fmt.Errorf("admin channel avatar dependencies are not configured")
+	}
+	if len(req.Data) == 0 || len(req.Data) > MaxAccountAvatarBytes || !s.photos.ValidateAvatarUpload(req.Data) {
+		return CommandResult{}, domain.ErrPhotoInvalid
+	}
+	target := domain.Peer{Type: domain.PeerTypeChannel, ID: req.ChannelID}
+	return s.runCommand(ctx, req.CommandMeta, ActionSetChannelAvatar, 0, target, req, func() (CommandResult, error) {
+		channel, err := s.channels.GetChannelByID(ctx, req.ChannelID)
+		if err != nil {
+			return CommandResult{}, err
+		}
+		if channel.Deleted || channel.Monoforum || (!channel.Broadcast && !channel.Megagroup) {
+			return CommandResult{}, domain.ErrChannelInvalid
+		}
+		details := map[string]any{
+			"file_name":         req.FileName,
+			"bytes":             len(req.Data),
+			"previous_photo_id": strconv.FormatInt(channel.PhotoID, 10),
+		}
+		if req.DryRun {
+			return CommandResult{Message: "channel avatar update validated", Details: details}, nil
+		}
+		photo, err := s.photos.CreateAvatarFromBytes(ctx, req.Data, 0)
+		if err != nil {
+			return CommandResult{Details: details}, err
+		}
+		updated, err := s.channels.AdminSetPhoto(ctx, req.ChannelID, photo)
+		if err != nil {
+			return CommandResult{Details: details}, err
+		}
+		details["photo_id"] = strconv.FormatInt(photo.ID, 10)
+		if err := s.notifyChannelChanged(ctx, updated); err != nil {
+			details["notify_error"] = err.Error()
+		}
+		return CommandResult{Message: "avatar updated", Details: details}, nil
+	})
+}
+
+// ChannelAvatar returns a channel's current avatar bytes and detected MIME
+// type. Unlike a user's profile photo (tracked via profile_photos history),
+// a channel's current photo is denormalized directly on the channel row as
+// photo_id, so this resolves that id through GetPhoto instead of
+// CurrentProfilePhotoKind.
+func (s *Service) ChannelAvatar(ctx context.Context, channelID int64) ([]byte, string, bool, error) {
+	if s == nil || s.photos == nil || s.channels == nil || channelID <= 0 {
+		return nil, "", false, nil
+	}
+	channel, err := s.channels.GetChannelByID(ctx, channelID)
+	if err != nil {
+		return nil, "", false, err
+	}
+	if channel.PhotoID == 0 {
+		return nil, "", false, nil
+	}
+	photo, found, err := s.photos.GetPhoto(ctx, channel.PhotoID)
+	if err != nil || !found {
+		return nil, "", found, err
+	}
+	return s.avatarBytes(ctx, photo)
 }
 
 // SetUserColor force-sets or clears a user's name/profile color.
@@ -2771,44 +3020,6 @@ func (s *Service) CreateBot(ctx context.Context, req CreateBotRequest) (CommandR
 	})
 }
 
-// CreateBroadcast records only the durable campaign. Recipient enumeration and
-// delivery are handled by the bounded background worker.
-func (s *Service) CreateBroadcast(ctx context.Context, req CreateBroadcastRequest) (CommandResult, error) {
-	if s == nil || s.broadcast == nil {
-		return CommandResult{}, fmt.Errorf("admin broadcast dependency is not configured")
-	}
-	mode := domain.BroadcastTargetMode(strings.TrimSpace(req.TargetMode))
-	return s.runCommand(ctx, req.CommandMeta, ActionCreateBroadcast, 0, domain.Peer{}, req, func() (CommandResult, error) {
-		count, err := s.broadcast.Preview(ctx, req.Message, mode, req.UserIDs)
-		if err != nil {
-			return CommandResult{}, err
-		}
-		details := map[string]any{
-			"target_mode":     string(mode),
-			"recipient_count": count,
-			"message_preview": truncateBroadcastPreview(req.Message),
-		}
-		if req.DryRun {
-			return CommandResult{Message: "broadcast validated", Details: details}, nil
-		}
-		created, err := s.broadcast.Create(ctx, req.Message, mode, req.UserIDs, req.Actor)
-		if err != nil {
-			return CommandResult{Details: details}, err
-		}
-		details["broadcast_id"] = created.ID
-		details["recipient_count"] = created.TargetCount
-		return CommandResult{Message: "broadcast created", Details: details}, nil
-	})
-}
-
-func truncateBroadcastPreview(message string) string {
-	runes := []rune(strings.TrimSpace(message))
-	if len(runes) <= 120 {
-		return string(runes)
-	}
-	return string(runes[:120]) + "…"
-}
-
 // DeleteBot permanently removes a user-created bot. The dry-run stage verifies
 // the target is a non-system bot; the confirm stage tombstones the account and
 // invalidates its token. System bots are rejected outright.
@@ -2850,9 +3061,73 @@ func (s *Service) DeleteBot(ctx context.Context, req DeleteBotRequest) (CommandR
 	})
 }
 
-// ExportBotToken returns the current token only to this request. The secret is
-// merged into the HTTP response after the persisted command result is encoded,
-// so audit rows and completed-command replay never contain it.
+// CreateBroadcast enqueues a system-broadcast (a message from
+// domain.OfficialSystemUserID) to all users or an already-resolved
+// "selected" recipient list. Both recipient enumeration (for "all") and
+// delivery happen out-of-band via the broadcast worker -- the command
+// completes as soon as the campaign is snapshotted, never waiting on however
+// many sends that implies.
+func (s *Service) CreateBroadcast(ctx context.Context, req CreateBroadcastRequest) (CommandResult, error) {
+	if s == nil || s.broadcast == nil {
+		return CommandResult{}, fmt.Errorf("admin broadcast dependency is not configured")
+	}
+	message := strings.TrimSpace(req.Message)
+	if message == "" {
+		return CommandResult{}, domain.ErrBroadcastMessageEmpty
+	}
+	if len(message) > domain.MaxBroadcastMessageBytes {
+		return CommandResult{}, domain.ErrBroadcastMessageTooLong
+	}
+	targetMode := domain.BroadcastTargetMode(req.TargetMode)
+	switch targetMode {
+	case domain.BroadcastTargetAll:
+		if len(req.UserIDs) != 0 {
+			return CommandResult{}, domain.ErrBroadcastInvalid
+		}
+	case domain.BroadcastTargetSelected:
+		if len(req.UserIDs) == 0 {
+			return CommandResult{}, domain.ErrBroadcastNoRecipients
+		}
+		if len(req.UserIDs) > domain.MaxBroadcastSelectedRecipients {
+			return CommandResult{}, domain.ErrBroadcastInvalid
+		}
+	default:
+		return CommandResult{}, domain.ErrBroadcastInvalid
+	}
+	return s.runCommand(ctx, req.CommandMeta, ActionCreateBroadcast, 0, domain.Peer{}, req, func() (CommandResult, error) {
+		details := map[string]any{
+			"target_mode":     string(targetMode),
+			"recipient_count": len(req.UserIDs),
+			"message_preview": truncateBroadcastPreview(message),
+		}
+		if req.DryRun {
+			return CommandResult{Message: "broadcast validated", Details: details}, nil
+		}
+		created, err := s.broadcast.Create(ctx, message, targetMode, req.UserIDs, req.CommandMeta.Actor)
+		if err != nil {
+			return CommandResult{Details: details}, err
+		}
+		details["broadcast_id"] = created.ID
+		details["target_count"] = created.TargetCount
+		return CommandResult{Message: "broadcast created", Details: details}, nil
+	})
+}
+
+func truncateBroadcastPreview(message string) string {
+	const maxPreview = 120
+	r := []rune(message)
+	if len(r) <= maxPreview {
+		return message
+	}
+	return string(r[:maxPreview]) + "…"
+}
+
+// ExportBotToken returns a non-system bot's current token (unrotated) via the
+// audited runCommand wrapper. Like CreateBot's token, it travels only in
+// transientDetails -- excluded from the stored/replayed command JSON so it
+// never lands in audit storage. The admin console's own UI additionally never
+// renders this token on screen; it copies the response straight to the
+// clipboard.
 func (s *Service) ExportBotToken(ctx context.Context, req ExportBotTokenRequest) (CommandResult, error) {
 	if s == nil || s.bots == nil {
 		return CommandResult{}, fmt.Errorf("admin bot dependency is not configured")
@@ -3130,299 +3405,6 @@ func (s *Service) DeleteCollectibleUsername(ctx context.Context, req DeleteColle
 	})
 }
 
-func (s *Service) CollectiblePhones(ctx context.Context, filter domain.CollectiblePhoneFilter) ([]domain.CollectiblePhone, error) {
-	if s == nil || s.collectiblePhones == nil {
-		return nil, fmt.Errorf("collectible phone dependency is not configured")
-	}
-	return s.collectiblePhones.ListCollectiblePhones(ctx, filter)
-}
-
-func (s *Service) CollectiblePhoneByID(ctx context.Context, id int64) (domain.CollectiblePhone, error) {
-	if s == nil || s.collectiblePhones == nil {
-		return domain.CollectiblePhone{}, fmt.Errorf("collectible phone dependency is not configured")
-	}
-	return s.collectiblePhones.CollectiblePhoneByID(ctx, id)
-}
-
-func (s *Service) CollectiblePhoneTransfers(ctx context.Context, id int64, limit int) ([]domain.CollectiblePhoneTransfer, error) {
-	if s == nil || s.collectiblePhones == nil {
-		return nil, fmt.Errorf("collectible phone dependency is not configured")
-	}
-	return s.collectiblePhones.CollectiblePhoneTransfers(ctx, id, limit)
-}
-
-func (s *Service) MintCollectiblePhone(ctx context.Context, req MintCollectiblePhoneRequest) (CommandResult, error) {
-	if s == nil || s.collectiblePhones == nil {
-		return CommandResult{}, fmt.Errorf("collectible phone dependency is not configured")
-	}
-	req.Phone = domain.NormalizeCollectiblePhone(req.Phone)
-	if req.Tier == "" {
-		req.Tier = domain.CollectiblePhoneTierStandard
-	}
-	req.Currency = strings.ToUpper(strings.TrimSpace(req.Currency))
-	if req.Currency == "" {
-		req.Currency = domain.CollectibleCurrencyUSD
-	}
-	req.CryptoCurrency = strings.ToUpper(strings.TrimSpace(req.CryptoCurrency))
-	purchase, err := collectiblePurchaseDate(req.PurchaseDate, s.now)
-	if err != nil {
-		return CommandResult{}, err
-	}
-	domainReq := domain.MintCollectiblePhoneRequest{Phone: req.Phone, Tier: req.Tier, OwnerUserID: req.OwnerUserID, PurchaseDate: purchase,
-		Currency: req.Currency, Amount: req.Amount, CryptoCurrency: req.CryptoCurrency, CryptoAmount: req.CryptoAmount, URL: strings.TrimSpace(req.URL), Actor: req.Actor, Reason: req.Reason}
-	if err := domainReq.Validate(); err != nil {
-		return CommandResult{}, err
-	}
-	return s.runCommand(ctx, req.CommandMeta, ActionMintCollectiblePhone, req.OwnerUserID, domain.Peer{Type: domain.PeerTypeUser, ID: req.OwnerUserID}, req, func() (CommandResult, error) {
-		details := map[string]any{"phone": req.Phone, "tier": string(req.Tier), "owner_user_id": strconv.FormatInt(req.OwnerUserID, 10), "currency": req.Currency, "amount": strconv.FormatInt(req.Amount, 10)}
-		if _, err := s.collectiblePhones.CollectiblePhone(ctx, req.Phone); err == nil {
-			return CommandResult{Details: details}, domain.ErrCollectiblePhoneInvalid
-		} else if !errors.Is(err, domain.ErrCollectiblePhoneNotFound) {
-			return CommandResult{Details: details}, err
-		}
-		if req.DryRun {
-			return CommandResult{Message: "collectible phone mint validated", Details: details}, nil
-		}
-		domainReq.CommandKey = "admin-collectible-phone-mint:" + req.CommandID
-		a, created, err := s.collectiblePhones.MintCollectiblePhone(ctx, domainReq)
-		if err != nil {
-			return CommandResult{Details: details}, err
-		}
-		details["collectible_id"] = strconv.FormatInt(a.ID, 10)
-		details["created"] = created
-		details["status"] = string(a.Status)
-		s.notifyCollectiblePhoneOwners(ctx, 0, a.OwnerUserID)
-		return CommandResult{Message: "collectible phone minted", Details: details}, nil
-	})
-}
-
-func (s *Service) UpdateCollectiblePhonePrice(ctx context.Context, req UpdateCollectiblePhonePriceRequest) (CommandResult, error) {
-	if s == nil || s.collectiblePhones == nil {
-		return CommandResult{}, fmt.Errorf("collectible phone dependency is not configured")
-	}
-	req.Phone = domain.NormalizeCollectiblePhone(req.Phone)
-	req.Currency = strings.ToUpper(strings.TrimSpace(req.Currency))
-	req.CryptoCurrency = strings.ToUpper(strings.TrimSpace(req.CryptoCurrency))
-	d := domain.UpdateCollectiblePhonePriceRequest{Phone: req.Phone, Currency: req.Currency, Amount: req.Amount,
-		CryptoCurrency: req.CryptoCurrency, CryptoAmount: req.CryptoAmount, Actor: req.Actor, Reason: req.Reason}
-	if err := d.Validate(); err != nil {
-		return CommandResult{}, err
-	}
-	return s.runCommand(ctx, req.CommandMeta, ActionUpdateCollectiblePhonePrice, 0, domain.Peer{}, req, func() (CommandResult, error) {
-		a, err := s.collectiblePhones.CollectiblePhone(ctx, req.Phone)
-		if err != nil {
-			return CommandResult{}, err
-		}
-		details := map[string]any{"phone": req.Phone, "owner_user_id": strconv.FormatInt(a.OwnerUserID, 10),
-			"currency": req.Currency, "amount": strconv.FormatInt(req.Amount, 10), "crypto_currency": req.CryptoCurrency,
-			"crypto_amount": strconv.FormatInt(req.CryptoAmount, 10)}
-		if req.DryRun {
-			return CommandResult{Message: "collectible phone price update validated", Details: details}, nil
-		}
-		u, changed, err := s.collectiblePhones.UpdateCollectiblePhonePrice(ctx, d)
-		if err != nil {
-			return CommandResult{Details: details}, err
-		}
-		details["changed"] = changed
-		s.notifyCollectiblePhoneOwners(ctx, u.OwnerUserID)
-		return CommandResult{Message: "collectible phone price updated", Details: details}, nil
-	})
-}
-
-func (s *Service) TransferCollectiblePhone(ctx context.Context, req TransferCollectiblePhoneRequest) (CommandResult, error) {
-	if s == nil || s.collectiblePhones == nil {
-		return CommandResult{}, fmt.Errorf("collectible phone dependency is not configured")
-	}
-	req.Phone = domain.NormalizeCollectiblePhone(req.Phone)
-	d := domain.TransferCollectiblePhoneRequest{Phone: req.Phone, ToUserID: req.ToUserID, Actor: req.Actor, Reason: req.Reason}
-	if err := d.Validate(); err != nil {
-		return CommandResult{}, err
-	}
-	return s.runCommand(ctx, req.CommandMeta, ActionTransferCollectiblePhone, req.ToUserID, domain.Peer{Type: domain.PeerTypeUser, ID: req.ToUserID}, req, func() (CommandResult, error) {
-		a, err := s.collectiblePhones.CollectiblePhone(ctx, req.Phone)
-		if err != nil {
-			return CommandResult{}, err
-		}
-		details := map[string]any{"phone": req.Phone, "from_user_id": strconv.FormatInt(a.OwnerUserID, 10), "to_user_id": strconv.FormatInt(req.ToUserID, 10)}
-		if req.DryRun {
-			return CommandResult{Message: "collectible phone transfer validated", Details: details}, nil
-		}
-		d.CommandKey = "admin-collectible-phone-transfer:" + req.CommandID
-		u, changed, err := s.collectiblePhones.TransferCollectiblePhone(ctx, d)
-		if err != nil {
-			return CommandResult{Details: details}, err
-		}
-		details["changed"] = changed
-		s.notifyCollectiblePhoneOwners(ctx, a.OwnerUserID, u.OwnerUserID)
-		return CommandResult{Message: "collectible phone transferred", Details: details}, nil
-	})
-}
-
-func (s *Service) RevokeCollectiblePhone(ctx context.Context, req RevokeCollectiblePhoneRequest) (CommandResult, error) {
-	if s == nil || s.collectiblePhones == nil {
-		return CommandResult{}, fmt.Errorf("collectible phone dependency is not configured")
-	}
-	req.Phone = domain.NormalizeCollectiblePhone(req.Phone)
-	d := domain.RevokeCollectiblePhoneRequest{Phone: req.Phone, Burn: req.Burn, Actor: req.Actor, Reason: req.Reason}
-	if err := d.Validate(); err != nil {
-		return CommandResult{}, err
-	}
-	return s.runCommand(ctx, req.CommandMeta, ActionRevokeCollectiblePhone, 0, domain.Peer{}, req, func() (CommandResult, error) {
-		a, err := s.collectiblePhones.CollectiblePhone(ctx, req.Phone)
-		if err != nil {
-			return CommandResult{}, err
-		}
-		details := map[string]any{"phone": req.Phone, "previous_owner_user_id": strconv.FormatInt(a.OwnerUserID, 10), "burn": req.Burn}
-		if req.DryRun {
-			return CommandResult{Message: "collectible phone revoke validated", Details: details}, nil
-		}
-		d.CommandKey = "admin-collectible-phone-revoke:" + req.CommandID
-		u, changed, err := s.collectiblePhones.RevokeCollectiblePhone(ctx, d)
-		if err != nil {
-			return CommandResult{Details: details}, err
-		}
-		details["changed"] = changed
-		details["status"] = string(u.Status)
-		s.notifyCollectiblePhoneOwners(ctx, a.OwnerUserID, 0)
-		return CommandResult{Message: "collectible phone revoked", Details: details}, nil
-	})
-}
-
-func (s *Service) DeleteCollectiblePhone(ctx context.Context, req DeleteCollectiblePhoneRequest) (CommandResult, error) {
-	if s == nil || s.collectiblePhones == nil {
-		return CommandResult{}, fmt.Errorf("collectible phone dependency is not configured")
-	}
-	req.Phone = domain.NormalizeCollectiblePhone(req.Phone)
-	if !domain.ValidCollectiblePhone(req.Phone) {
-		return CommandResult{}, domain.ErrCollectiblePhoneInvalid
-	}
-	return s.runCommand(ctx, req.CommandMeta, ActionDeleteCollectiblePhone, 0, domain.Peer{}, req, func() (CommandResult, error) {
-		a, err := s.collectiblePhones.CollectiblePhone(ctx, req.Phone)
-		if err != nil {
-			return CommandResult{}, err
-		}
-		details := map[string]any{"phone": req.Phone, "previous_owner_user_id": strconv.FormatInt(a.OwnerUserID, 10)}
-		if req.DryRun {
-			return CommandResult{Message: "collectible phone delete validated", Details: details}, nil
-		}
-		deleted, err := s.collectiblePhones.DeleteCollectiblePhone(ctx, domain.DeleteCollectiblePhoneRequest{Phone: req.Phone, Actor: req.Actor, Reason: req.Reason, CommandKey: "admin-collectible-phone-delete:" + req.CommandID})
-		if err != nil {
-			return CommandResult{Details: details}, err
-		}
-		details["deleted"] = deleted
-		s.notifyCollectiblePhoneOwners(ctx, a.OwnerUserID, 0)
-		return CommandResult{Message: "collectible phone deleted", Details: details}, nil
-	})
-}
-
-func (s *Service) notifyCollectiblePhoneOwners(ctx context.Context, ids ...int64) {
-	seen := map[int64]struct{}{}
-	for _, id := range ids {
-		if id <= 0 {
-			continue
-		}
-		if _, ok := seen[id]; ok {
-			continue
-		}
-		seen[id] = struct{}{}
-		if u, found, err := s.users.AdminUser(ctx, id); err == nil && found {
-			_ = s.notifyUserChanged(ctx, u)
-		}
-	}
-}
-
-// RecomputeAccountRating rebuilds one user's composite rating from the current
-// contribution signals. A dry-run only reports the stored projection, so the
-// operator can see what a recompute would start from without writing.
-func (s *Service) RecomputeAccountRating(ctx context.Context, req RecomputeAccountRatingRequest) (CommandResult, error) {
-	if s == nil || s.rating == nil {
-		return CommandResult{}, fmt.Errorf("admin account rating dependency is not configured")
-	}
-	if req.UserID <= 0 {
-		return CommandResult{}, fmt.Errorf("user_id is required")
-	}
-	return s.runCommand(ctx, req.CommandMeta, ActionRecomputeAccountRating, req.UserID, domain.Peer{}, req, func() (CommandResult, error) {
-		details := map[string]any{"user_id": strconv.FormatInt(req.UserID, 10)}
-		previous, err := s.rating.Rating(ctx, req.UserID)
-		switch {
-		case err == nil:
-			details["previous_found"] = true
-			details["previous_level"] = previous.Level
-			details["previous_stars"] = strconv.FormatInt(previous.Stars, 10)
-		case errors.Is(err, domain.ErrAccountRatingNotFound):
-			details["previous_found"] = false
-		default:
-			return CommandResult{Details: details}, accountRatingError(err)
-		}
-		if req.DryRun {
-			return CommandResult{Message: "account rating recompute validated", Details: details}, nil
-		}
-		rating, err := s.rating.Recompute(ctx, req.UserID)
-		if err != nil {
-			return CommandResult{Details: details}, accountRatingError(err)
-		}
-		mergeAccountRatingDetails(details, rating)
-		return CommandResult{Message: "account rating recomputed", Details: details}, nil
-	})
-}
-
-// AdjustAccountRating moves the manual component of one user's rating by a
-// signed delta and recomputes the projection so the change is visible at once.
-// The command id doubles as the ledger key, so a retried command records the
-// adjustment exactly once.
-func (s *Service) AdjustAccountRating(ctx context.Context, req AdjustAccountRatingRequest) (CommandResult, error) {
-	if s == nil || s.rating == nil {
-		return CommandResult{}, fmt.Errorf("admin account rating dependency is not configured")
-	}
-	if req.UserID <= 0 {
-		return CommandResult{}, fmt.Errorf("user_id is required")
-	}
-	if req.Amount == 0 || req.Amount < -maxAccountRatingAdjustment || req.Amount > maxAccountRatingAdjustment {
-		return CommandResult{}, codedError(CodeRatingAdjustmentInvalid, domain.ErrAccountRatingAdjustmentInvalid)
-	}
-	return s.runCommand(ctx, req.CommandMeta, ActionAdjustAccountRating, req.UserID, domain.Peer{}, req, func() (CommandResult, error) {
-		details := map[string]any{
-			"user_id": strconv.FormatInt(req.UserID, 10),
-			"amount":  strconv.FormatInt(req.Amount, 10),
-		}
-		previous, err := s.rating.Rating(ctx, req.UserID)
-		switch {
-		case err == nil:
-			details["previous_found"] = true
-			details["previous_level"] = previous.Level
-			details["previous_stars"] = strconv.FormatInt(previous.Stars, 10)
-			details["previous_manual_component"] = strconv.FormatInt(previous.ManualComponent, 10)
-		case errors.Is(err, domain.ErrAccountRatingNotFound):
-			details["previous_found"] = false
-		default:
-			return CommandResult{Details: details}, accountRatingError(err)
-		}
-		if req.DryRun {
-			return CommandResult{Message: "account rating adjustment validated", Details: details}, nil
-		}
-		rating, applied, err := s.rating.Adjust(ctx, domain.AdjustAccountRatingRequest{
-			UserID:     req.UserID,
-			Amount:     req.Amount,
-			Reason:     req.Reason,
-			Actor:      req.Actor,
-			CommandKey: "admin-rating-adjust:" + req.CommandID,
-		})
-		if err != nil {
-			return CommandResult{Details: details}, accountRatingError(err)
-		}
-		details["applied"] = applied
-		mergeAccountRatingDetails(details, rating)
-		message := "account rating adjusted"
-		if !applied {
-			message = "account rating adjustment replayed"
-		}
-		return CommandResult{Message: message, Details: details}, nil
-	})
-}
-
-// collectibleOwnerPeer resolves the optional owner of a collectible asset. At
-// most one identifier may be set; neither yields the zero peer, which the
-// lifecycle reads as "the operator vault".
 func collectibleOwnerPeer(userID, channelID int64) (domain.Peer, error) {
 	if userID < 0 || channelID < 0 {
 		return domain.Peer{}, fmt.Errorf("owner id must be positive")
@@ -3453,31 +3435,6 @@ func collectiblePurchaseDate(unix int64, now func() time.Time) (time.Time, error
 	return time.Unix(unix, 0).UTC(), nil
 }
 
-// mergeAccountRatingDetails records the computed projection in command details.
-// Every score component crosses the JSON boundary as a decimal string so an
-// audit entry reproduces the exact int64 the store holds.
-func mergeAccountRatingDetails(details map[string]any, rating domain.AccountRating) {
-	details["level"] = rating.Level
-	details["stars"] = strconv.FormatInt(rating.Stars, 10)
-	details["current_level_stars"] = strconv.FormatInt(rating.CurrentLevelStars, 10)
-	details["has_next_level"] = rating.HasNextLevel
-	if rating.HasNextLevel {
-		details["next_level_stars"] = strconv.FormatInt(rating.NextLevelStars, 10)
-	}
-	details["stars_component"] = strconv.FormatInt(rating.StarsComponent, 10)
-	details["activity_component"] = strconv.FormatInt(rating.ActivityComponent, 10)
-	details["penalty_component"] = strconv.FormatInt(rating.PenaltyComponent, 10)
-	details["manual_component"] = strconv.FormatInt(rating.ManualComponent, 10)
-	details["pending_stars"] = strconv.FormatInt(rating.PendingStars, 10)
-	if !rating.PendingDate.IsZero() {
-		details["pending_date"] = rating.PendingDate.UTC().Format(time.RFC3339)
-	}
-	details["version"] = strconv.FormatInt(rating.Version, 10)
-}
-
-// CollectibleUsernameErrorCode maps a collectible-username domain error onto the
-// stable code the admin panel switches on. An unmapped error returns "" so the
-// caller can fall back to a generic failure instead of inventing a code.
 func CollectibleUsernameErrorCode(err error) string {
 	switch {
 	case err == nil:
@@ -3505,28 +3462,6 @@ func CollectibleUsernameErrorCode(err error) string {
 	}
 }
 
-// AccountRatingErrorCode maps an account-rating domain error onto its stable
-// admin code. An unmapped error returns "".
-func AccountRatingErrorCode(err error) string {
-	switch {
-	case err == nil:
-		return ""
-	case errors.Is(err, domain.ErrAccountRatingNotFound):
-		return CodeRatingNotFound
-	case errors.Is(err, domain.ErrAccountRatingAdjustmentInvalid):
-		return CodeRatingAdjustmentInvalid
-	case errors.Is(err, domain.ErrAccountRatingWeightsInvalid):
-		return CodeRatingWeightsInvalid
-	default:
-		return ""
-	}
-}
-
-// collectibleUsernameError / accountRatingError prefix a recognised domain error
-// with its stable code, so the journalled command result and the operator both
-// see "CODE: message" instead of a bare Go string. Unrecognised errors are
-// returned untouched: inventing a code for an unknown failure would be worse
-// than reporting it verbatim.
 func collectibleUsernameError(err error) error {
 	if code := CollectibleUsernameErrorCode(err); code != "" {
 		return codedError(code, err)
@@ -3534,43 +3469,11 @@ func collectibleUsernameError(err error) error {
 	return err
 }
 
-func accountRatingError(err error) error {
-	if code := AccountRatingErrorCode(err); code != "" {
-		return codedError(code, err)
-	}
-	return err
-}
-
-// codedError / ErrorCode carry the stable admin code on the failing command
-// itself, so the journalled result and the wire response expose the same token
-// the panel switches on instead of an English string to match. The text form
-// stays "CODE: message" so logs read the code at a glance.
 func codedError(code string, err error) error {
 	if err == nil {
 		return nil
 	}
-	return &codedAdminError{code: code, err: err}
-}
-
-type codedAdminError struct {
-	code string
-	err  error
-}
-
-func (e *codedAdminError) Error() string { return e.code + ": " + e.err.Error() }
-func (e *codedAdminError) Unwrap() error { return e.err }
-func (e *codedAdminError) Code() string  { return e.code }
-
-// ErrorCode returns the stable admin code attached to err by codedError, or "".
-func ErrorCode(err error) string {
-	if err == nil {
-		return ""
-	}
-	var target interface{ Code() string }
-	if errors.As(err, &target) {
-		return target.Code()
-	}
-	return ""
+	return fmt.Errorf("%s: %w", code, err)
 }
 
 func (s *Service) SetChannelVerified(ctx context.Context, req SetChannelVerifiedRequest) (CommandResult, error) {
@@ -3689,52 +3592,6 @@ func (s *Service) SetChannelSettings(ctx context.Context, req SetChannelSettings
 			details["notify_error"] = err.Error()
 		}
 		return CommandResult{Message: "channel settings updated", Details: details}, nil
-	})
-}
-
-func (s *Service) SetChannelAvatar(ctx context.Context, req SetChannelAvatarRequest) (CommandResult, error) {
-	if req.ChannelID <= 0 {
-		return CommandResult{}, fmt.Errorf("channel_id is required")
-	}
-	if s == nil || s.channels == nil || s.photos == nil {
-		return CommandResult{}, fmt.Errorf("admin channel avatar dependencies are not configured")
-	}
-	if len(req.Data) == 0 || len(req.Data) > MaxAccountAvatarBytes || !s.photos.ValidateAvatarUpload(req.Data) {
-		return CommandResult{}, domain.ErrPhotoInvalid
-	}
-	digest := sha256.Sum256(req.Data)
-	req.ContentSHA256 = hex.EncodeToString(digest[:])
-	target := domain.Peer{Type: domain.PeerTypeChannel, ID: req.ChannelID}
-	return s.runCommand(ctx, req.CommandMeta, ActionSetChannelAvatar, 0, target, req, func() (CommandResult, error) {
-		channel, err := s.channels.GetChannelByID(ctx, req.ChannelID)
-		if err != nil {
-			return CommandResult{}, err
-		}
-		if channel.Deleted || channel.Monoforum || (!channel.Broadcast && !channel.Megagroup) {
-			return CommandResult{}, domain.ErrChannelInvalid
-		}
-		details := map[string]any{
-			"file_name":         req.FileName,
-			"bytes":             len(req.Data),
-			"content_sha256":    req.ContentSHA256,
-			"previous_photo_id": strconv.FormatInt(channel.PhotoID, 10),
-		}
-		if req.DryRun {
-			return CommandResult{Message: "channel avatar update validated", Details: details}, nil
-		}
-		photo, err := s.photos.CreateAvatarFromBytes(ctx, req.Data)
-		if err != nil {
-			return CommandResult{Details: details}, err
-		}
-		updated, err := s.channels.AdminSetPhoto(ctx, req.ChannelID, photo)
-		if err != nil {
-			return CommandResult{Details: details}, err
-		}
-		details["photo_id"] = strconv.FormatInt(photo.ID, 10)
-		if err := s.notifyChannelChanged(ctx, updated); err != nil {
-			details["notify_error"] = err.Error()
-		}
-		return CommandResult{Message: "channel avatar updated", Details: details}, nil
 	})
 }
 
@@ -4031,159 +3888,70 @@ func (s *Service) DeletePrivateHistory(ctx context.Context, req DeletePrivateHis
 	})
 }
 
-// resolveReleasedBy parses the operator-authored "Released by" value of an
-// imported star gift into a user peer. The empty string keeps a zero peer (no
-// released_by owner); "@username" is resolved through the user lookup; any bare
-// integer is interpreted as a numeric user ID.
-func (s *Service) resolveReleasedBy(ctx context.Context, raw string) (domain.Peer, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return domain.Peer{}, nil
+// MaxAccountAvatarBytes bounds both reading (AccountAvatar) and writing
+// (SetAccountAvatar) a user's profile photo through the admin console.
+const MaxAccountAvatarBytes = 4 << 20
+
+// MaxAccountAvatarVideoBytes bounds SetAccountAvatarVideo uploads. Video
+// avatars are official Telegram's short (~a few seconds) looping clips, so
+// their encoded size runs well above a static photo's while still being
+// bounded -- a real duration/dimension cap would need decoding the video,
+// which the admin console deliberately does not do.
+const MaxAccountAvatarVideoBytes = 10 << 20
+
+// AccountAvatar returns an account's current profile photo bytes and detected
+// MIME type, mirroring internal/web's public avatar serving (same size
+// selection and safe-image-type checks) so the admin console shows exactly
+// what a public preview card would show for the same account.
+func (s *Service) AccountAvatar(ctx context.Context, userID int64) ([]byte, string, bool, error) {
+	if s == nil || s.photos == nil || userID <= 0 {
+		return nil, "", false, nil
 	}
-	if strings.HasPrefix(raw, "@") {
-		username := strings.TrimPrefix(raw, "@")
-		if s.userLookup == nil {
-			return domain.Peer{}, fmt.Errorf("released by username resolution is not configured")
-		}
-		user, found, err := s.userLookup.ByUsername(ctx, username)
-		if err != nil {
-			return domain.Peer{}, fmt.Errorf("resolve released by username %q: %w", username, err)
-		}
-		if !found {
-			return domain.Peer{}, fmt.Errorf("released by username %q not found", username)
-		}
-		return domain.Peer{Type: domain.PeerTypeUser, ID: user.ID}, nil
+	photo, found, err := s.photos.CurrentProfilePhotoKind(ctx, domain.PeerTypeUser, userID, domain.ProfilePhotoKindProfile)
+	if err != nil || !found {
+		return nil, "", found, err
 	}
-	userID, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || userID <= 0 {
-		return domain.Peer{}, fmt.Errorf("%w: released by must be @username or a numeric user id", domain.ErrStarGiftInvalid)
-	}
-	return domain.Peer{Type: domain.PeerTypeUser, ID: userID}, nil
+	return s.avatarBytes(ctx, photo)
 }
 
-func (s *Service) ImportStarGift(ctx context.Context, req ImportStarGiftRequest) (CommandResult, error) {
-	if s == nil || s.gifts == nil {
-		return CommandResult{}, fmt.Errorf("star gift service is not configured")
+func (s *Service) avatarBytes(ctx context.Context, photo domain.Photo) ([]byte, string, bool, error) {
+	size, inline, ok := bestAccountPhotoSize(photo.Sizes)
+	if !ok {
+		return nil, "", false, nil
 	}
-	if req.GiftID < 0 || req.Stars <= 0 || req.ConvertStars < 0 || req.ConvertStars > req.Stars ||
-		req.SortOrder < math.MinInt32 || req.SortOrder > math.MaxInt32 ||
-		req.PerUserTotal < 0 ||
-		len([]rune(strings.TrimSpace(req.Title))) > domain.MaxStarGiftTitleRunes {
-		return CommandResult{}, domain.ErrStarGiftInvalid
-	}
-	lifecycle := domain.StarGiftCatalogWrite{
-		GiftID:  req.GiftID,
-		Auction: req.Auction, AuctionSlug: strings.TrimSpace(req.AuctionSlug), GiftsPerRound: req.GiftsPerRound,
-		AuctionStartDate: req.AuctionStartDate, AuctionRoundDuration: req.AuctionRoundDuration,
-		AvailabilityTotal: req.AvailabilityTotal, LockedUntilDate: req.LockedUntilDate,
-		// The price is the auction's opening bid, so the validator needs it to bound
-		// the bid ladder; see domain.MaxStarGiftAuctionBidStars.
-		Stars: req.Stars,
-	}
-	now := int(s.now().Unix())
-	if err := lifecycle.ValidateLifecycleAuthoring(now); err != nil {
-		return CommandResult{}, err
-	}
-	// Fills in limited / availability_remains / a concrete auction_start_date,
-	// which the revision's CHECK constraints require for an auction.
-	lifecycle.NormalizeLifecycleAuthoring(now)
-	// An explicitly authored limited flag wins over the automatic derivation;
-	// the catalog enforces that finite gifts carry availability_total > 0.
-	lifecycle.Limited = req.Limited || lifecycle.Limited
-	animation, err := s.gifts.PrepareAnimation(req.FileName, req.Data)
-	if err != nil {
-		return CommandResult{}, err
-	}
-	req.ContentSHA = hex.EncodeToString(animation.SHA256)
-	releasedBy, err := s.resolveReleasedBy(ctx, req.ReleasedBy)
-	if err != nil {
-		return CommandResult{}, err
-	}
-	return s.runCommand(ctx, req.CommandMeta, ActionImportStarGift, 0, domain.Peer{}, req, func() (CommandResult, error) {
-		details := map[string]any{
-			"gift_id": strconv.FormatInt(req.GiftID, 10), "title": strings.TrimSpace(req.Title),
-			"stars": strconv.FormatInt(req.Stars, 10), "convert_stars": strconv.FormatInt(req.ConvertStars, 10),
-			"enabled": req.Enabled, "sort_order": req.SortOrder, "support_only": req.SupportOnly,
-			"require_premium": req.RequirePremium, "birthday": req.Birthday,
-			"source_format": animation.SourceFormat, "source_name": animation.SourceName,
-			"sha256": req.ContentSHA, "width": animation.Width, "height": animation.Height,
-			"frame_rate": animation.FrameRate, "compressed_bytes": len(animation.TGS), "json_bytes": len(animation.JSON),
-		}
-		if releasedBy.Type != "" {
-			details["released_by"] = releasedBy
-		}
-		if req.PerUserTotal > 0 {
-			details["limited_per_user"] = true
-			details["per_user_total"] = req.PerUserTotal
-		}
-		if lifecycle.Limited {
-			details["limited"] = lifecycle.Limited
-			details["availability_total"] = lifecycle.AvailabilityTotal
-			details["availability_remains"] = lifecycle.AvailabilityRemains
-		}
-		if lifecycle.Auction {
-			details["auction"] = true
-			details["auction_slug"] = lifecycle.AuctionSlug
-			details["gifts_per_round"] = lifecycle.GiftsPerRound
-			details["auction_start_date"] = lifecycle.AuctionStartDate
-			details["auction_round_duration"] = lifecycle.AuctionRoundDuration
-		}
-		if lifecycle.LockedUntilDate > 0 {
-			details["locked_until_date"] = lifecycle.LockedUntilDate
-		}
-		if req.DryRun {
-			return CommandResult{Message: "star gift import validated", Details: details}, nil
-		}
-		entry, err := s.gifts.CreateCatalogRevision(ctx, domain.StarGiftCatalogWrite{
-			GiftID: req.GiftID, Title: req.Title, Stars: req.Stars, ConvertStars: req.ConvertStars,
-			Enabled: req.Enabled, SortOrder: req.SortOrder, SupportOnly: req.SupportOnly, Animation: animation,
-			RequirePremium: req.RequirePremium,
-			Birthday:       req.Birthday,
-			Actor:          req.Actor, CommandID: req.CommandID,
-			Auction: lifecycle.Auction, AuctionSlug: lifecycle.AuctionSlug, GiftsPerRound: lifecycle.GiftsPerRound,
-			AuctionStartDate: lifecycle.AuctionStartDate, AuctionRoundDuration: lifecycle.AuctionRoundDuration,
-			AvailabilityTotal: lifecycle.AvailabilityTotal, LockedUntilDate: lifecycle.LockedUntilDate,
-			Limited: lifecycle.Limited, AvailabilityRemains: lifecycle.AvailabilityRemains,
-			ReleasedBy: releasedBy, LimitedPerUser: req.PerUserTotal > 0, PerUserTotal: req.PerUserTotal,
+	data := inline
+	if len(data) == 0 {
+		chunk, found, err := s.photos.GetFile(ctx, domain.FileDownloadRequest{
+			LocationKey: fmt.Sprintf("photo:%d:%s", photo.ID, size.Type),
+			Limit:       MaxAccountAvatarBytes + 1,
 		})
-		if err != nil {
-			return CommandResult{Details: details}, err
+		if err != nil || !found {
+			return nil, "", found, err
 		}
-		details["gift_id"] = strconv.FormatInt(entry.Gift.ID, 10)
-		details["revision_id"] = strconv.FormatInt(entry.Gift.RevisionID, 10)
-		details["revision"] = entry.Revision
-		return CommandResult{Message: "star gift imported", Details: details}, nil
-	})
+		if chunk.Total <= 0 || chunk.Total > MaxAccountAvatarBytes || int64(len(chunk.Bytes)) != chunk.Total {
+			return nil, "", false, nil
+		}
+		data = chunk.Bytes
+	}
+	if len(data) == 0 || len(data) > MaxAccountAvatarBytes {
+		return nil, "", false, nil
+	}
+	mimeType := http.DetectContentType(data)
+	if !safeAccountImageType(mimeType) {
+		return nil, "", false, nil
+	}
+	return data, mimeType, true, nil
 }
 
-// ImportGiftPack publishes portable pack.json ZIPs through the same one-gift
-// catalog and collectible transaction used by the admin gift editor.
-func (s *Service) ImportGiftPack(ctx context.Context, req ImportGiftPackRequest) (CommandResult, error) {
-	if s == nil || s.gifts == nil {
-		return CommandResult{}, fmt.Errorf("star gift service is not configured")
-	}
-	archive, err := giftpack.NewZipAssetResolver(req.Data)
-	if err != nil {
-		return CommandResult{}, err
-	}
-	manifestBytes, err := archive.Manifest()
-	if err != nil {
-		return CommandResult{}, err
-	}
-	manifest, err := giftpack.ParseManifest(manifestBytes)
-	if err != nil {
-		return CommandResult{}, err
-	}
-	hash := sha256.Sum256(req.Data)
-	req.ContentSHA = hex.EncodeToString(hash[:])
-	return s.runCommand(ctx, req.CommandMeta, ActionImportGiftPack, 0, domain.Peer{}, req, func() (CommandResult, error) {
-		outcome, err := giftpack.Import(ctx, s.gifts, manifest, archive, giftpack.ImportOptions{
-			DryRun: req.DryRun, Actor: req.Actor, CommandID: req.CommandID, Now: s.now,
-		})
-		result := CommandResult{Details: map[string]any{"pack_name": manifest.PackName, "content_sha256": req.ContentSHA, "gifts": outcome.Gifts}}
-		if err != nil {
-			result.Message = "gift pack import failed"
-			return result, err
+func bestAccountPhotoSize(sizes []domain.PhotoSize) (domain.PhotoSize, []byte, bool) {
+	var (
+		best      domain.PhotoSize
+		bestBytes []byte
+		bestScore int64 = -1
+	)
+	for _, size := range sizes {
+		if !validAccountPhotoSizeType(size.Type) {
+			continue
 		}
 		if req.DryRun {
 			result.Message = "gift pack validated"
@@ -4333,31 +4101,15 @@ func (s *Service) ImportOfficialStarGift(ctx context.Context, req ImportOfficial
 			if err != nil {
 				return CommandResult{}, fmt.Errorf("prepare official model %q: %w", value.Name, err)
 			}
-			rarityKind, permille, err := officialRarity(value.Rarity)
-			if err != nil {
-				return CommandResult{}, err
-			}
-			models = append(models, domain.StarGiftCollectibleAttribute{Kind: domain.StarGiftCollectibleModel,
-				Name: strings.TrimSpace(value.Name), RarityKind: rarityKind, RarityPermille: permille,
-				Crafted: value.Crafted, OfficialDocumentID: value.DocumentID, SortOrder: index, Animation: &animation})
-			assetHashes = append(assetHashes, value.Document.SHA256)
-			rarityCounts[string(rarityKind)]++
+			inline = size.Bytes
+		case domain.PhotoSizeKindDefault, domain.PhotoSizeKindProgressive:
+			// Downloadable static raster size.
+		default:
+			continue
 		}
-		patterns := make([]domain.StarGiftCollectibleAttribute, 0, len(bundle.Collectible.Patterns))
-		for index, value := range bundle.Collectible.Patterns {
-			animation, err := s.gifts.PrepareOfficialAnimation(value.Document.FileName, value.Document.Data)
-			if err != nil {
-				return CommandResult{}, fmt.Errorf("prepare official pattern %q: %w", value.Name, err)
-			}
-			rarityKind, permille, err := officialRarity(value.Rarity)
-			if err != nil {
-				return CommandResult{}, err
-			}
-			patterns = append(patterns, domain.StarGiftCollectibleAttribute{Kind: domain.StarGiftCollectiblePattern,
-				Name: strings.TrimSpace(value.Name), RarityKind: rarityKind, RarityPermille: permille,
-				OfficialDocumentID: value.DocumentID, SortOrder: index, Animation: &animation})
-			assetHashes = append(assetHashes, value.Document.SHA256)
-			rarityCounts[string(rarityKind)]++
+		score := int64(size.W) * int64(size.H)
+		if score <= 0 {
+			score = int64(size.Size)
 		}
 		backdrops := make([]domain.StarGiftCollectibleAttribute, 0, len(bundle.Collectible.Backdrops))
 		for index, value := range bundle.Collectible.Backdrops {
@@ -4383,128 +4135,29 @@ func (s *Service) ImportOfficialStarGift(ctx context.Context, req ImportOfficial
 			return CommandResult{}, err
 		}
 	}
-	req.ManifestSHA256 = hex.EncodeToString(bundle.ManifestSHA256)
-	sort.Strings(assetHashes)
-	req.AssetSHA256 = assetHashes
-	perUserTotal := bundle.Gift.PerUserTotal
-	if req.PerUserTotal > 0 {
-		perUserTotal = req.PerUserTotal
-	}
-	write := domain.StarGiftCatalogBundleWrite{Catalog: domain.StarGiftCatalogWrite{
-		GiftID: req.GiftID, Title: req.Title, Stars: req.Stars, ConvertStars: req.ConvertStars,
-		Enabled: req.Enabled, SortOrder: req.SortOrder, Animation: baseAnimation, Actor: req.Actor, CommandID: req.CommandID,
-		OfficialGiftID: sourceID, SourceManifestSHA256: append([]byte(nil), bundle.ManifestSHA256...),
-		OfficialSourceJSON: append([]byte(nil), bundle.SourceJSON...),
-		// The snapshot describes Telegram's global market, not this deployment's
-		// inventory. Keep the complete source JSON as provenance, while publishing
-		// regular official imports as a fresh, locally purchasable catalog entry.
-		// Base supply is selected above; resale counters and sale dates come from
-		// local lifecycle writes. Existing inventory is preserved under the store lock.
-		Limited: limited, SoldOut: false, Birthday: req.Birthday || bundle.Gift.Birthday,
-		RequirePremium: req.RequirePremium || bundle.Gift.RequirePremium, LimitedPerUser: bundle.Gift.LimitedPerUser || req.PerUserTotal > 0,
-		SupportOnly:        req.SupportOnly,
-		PeerColorAvailable: bundle.Gift.PeerColorAvailable, Auction: bundle.Gift.Auction,
-		AvailabilityRemains: 0, AvailabilityTotal: availabilityTotal,
-		AvailabilityResale: 0, FirstSaleDate: 0,
-		LastSaleDate: 0, ResellMinStars: 0,
-		PerUserTotal: perUserTotal, LockedUntilDate: lockedUntilDate,
-		AuctionSlug: bundle.Gift.AuctionSlug, GiftsPerRound: bundle.Gift.GiftsPerRound,
-		AuctionStartDate: bundle.Gift.AuctionStartDate, UpgradeVariants: bundle.Gift.UpgradeVariants,
-		Background: background,
-	}, Collectible: collectible}
-	// Seed only new finite identities; also resolve a zero auction_start_date.
-	// Existing inventory is resolved by the store under its write lock. The full
-	// ValidateLifecycleAuthoring is deliberately not run here — it is the authoring
-	// contract for operator input, and a snapshot legitimately carries a
-	// locked_until_date that has already elapsed.
-	write.Catalog.NormalizeLifecycleAuthoring(int(s.now().Unix()))
-	if write.Catalog.ReleasedBy, err = s.resolveReleasedBy(ctx, req.ReleasedBy); err != nil {
-		return CommandResult{}, err
-	}
-	return s.runCommand(ctx, req.CommandMeta, ActionImportOfficialStarGift, 0, domain.Peer{}, req, func() (CommandResult, error) {
-		details := map[string]any{"source_gift_id": req.SourceGiftID, "gift_id": strconv.FormatInt(req.GiftID, 10),
-			"manifest_sha256": req.ManifestSHA256, "title": req.Title, "stars": strconv.FormatInt(req.Stars, 10),
-			"convert_stars": strconv.FormatInt(req.ConvertStars, 10), "include_collectible": req.IncludeCollectible,
-			"verified_asset_count": len(assetHashes), "rarity_counts": rarityCounts,
-			"official_limited": bundle.Gift.Limited, "official_sold_out": bundle.Gift.SoldOut,
-			"official_auction": bundle.Gift.Auction, "official_birthday": bundle.Gift.Birthday,
-			"official_require_premium":      bundle.Gift.RequirePremium,
-			"support_only":                  req.SupportOnly,
-			"official_availability_remains": bundle.Gift.AvailabilityRemains,
-			"official_availability_total":   bundle.Gift.AvailabilityTotal,
-			"official_availability_resale":  bundle.Gift.AvailabilityResale,
-		}
-		if write.Catalog.ReleasedBy.Type != "" {
-			details["released_by"] = write.Catalog.ReleasedBy
-		}
-		if lockedUntilDate > 0 {
-			details["locked_until_date"] = lockedUntilDate
-			details["locked_until_scheduled_by_operator"] = req.LockedUntilDate > 0
-		}
-		if write.Catalog.Auction {
-			details["auction_availability_total"] = write.Catalog.AvailabilityTotal
-			details["auction_start_date"] = write.Catalog.AuctionStartDate
-		}
-		if req.GiftID != 0 {
-			details["inventory_policy"] = "preserve existing supply and remaining stock; rechecked at execution"
-		} else if write.Catalog.Limited {
-			details["limited"] = write.Catalog.Limited
-			details["availability_total"] = write.Catalog.AvailabilityTotal
-			details["availability_remains"] = write.Catalog.AvailabilityRemains
-		}
-		if bundle.Collectible != nil {
-			details["models"] = len(bundle.Collectible.Models)
-			details["patterns"] = len(bundle.Collectible.Patterns)
-			details["backdrops"] = len(bundle.Collectible.Backdrops)
-			crafted := 0
-			for _, model := range bundle.Collectible.Models {
-				if model.Crafted {
-					crafted++
-				}
-			}
-			details["crafted_models"] = crafted
-		}
-		if req.DryRun {
-			return CommandResult{Message: "official star gift bundle validated", Details: details}, nil
-		}
-		result, err := s.gifts.CreateCatalogBundle(ctx, write)
-		if err != nil {
-			return CommandResult{Details: details}, err
-		}
-		details["gift_id"] = strconv.FormatInt(result.Catalog.Gift.ID, 10)
-		details["catalog_revision_id"] = strconv.FormatInt(result.Catalog.Gift.RevisionID, 10)
-		details["limited"] = result.Catalog.Gift.Limited
-		details["availability_total"] = result.Catalog.Gift.AvailabilityTotal
-		details["availability_remains"] = result.Catalog.Gift.AvailabilityRemains
-		if result.Collectible != nil {
-			details["collectible_revision_id"] = strconv.FormatInt(result.Collectible.ID, 10)
-			details["collectible_revision"] = result.Collectible.Revision
-		}
-		return CommandResult{Message: "official star gift bundle imported", Details: details}, nil
-	})
+	return best, bestBytes, bestScore >= 0
 }
 
-func officialRarity(value officialgifts.Rarity) (domain.StarGiftAttributeRarityKind, int, error) {
-	kind := domain.StarGiftAttributeRarityKind(strings.ToLower(strings.TrimSpace(value.Kind)))
-	if !kind.Valid() {
-		return "", 0, domain.ErrStarGiftCollectibleInvalid
+func validAccountPhotoSizeType(value string) bool {
+	if value == "" || len(value) > 8 {
+		return false
 	}
 	if kind == domain.StarGiftRarityPermille {
 		// permille 0 is a valid weight (the attribute stays in the pool but is never drawn), matching the official snapshot.
 		if value.Permille == nil || *value.Permille < 0 || *value.Permille > 1000 {
 			return "", 0, domain.ErrStarGiftCollectibleInvalid
 		}
-		return kind, *value.Permille, nil
+		return false
 	}
-	if value.Permille != nil {
-		return "", 0, domain.ErrStarGiftCollectibleInvalid
-	}
-	return kind, 0, nil
+	return true
 }
 
-func (s *Service) PublishStarGiftCollectibles(ctx context.Context, req PublishStarGiftCollectiblesRequest) (CommandResult, error) {
-	if s == nil || s.gifts == nil {
-		return CommandResult{}, fmt.Errorf("star gift service is not configured")
+func safeAccountImageType(value string) bool {
+	switch value {
+	case "image/jpeg", "image/png", "image/gif", "image/webp":
+		return true
+	default:
+		return false
 	}
 	toAttributes := func(kind domain.StarGiftCollectibleAttributeKind, uploads []StarGiftCollectibleAnimationUpload) ([]domain.StarGiftCollectibleAttribute, error) {
 		attributes := make([]domain.StarGiftCollectibleAttribute, len(uploads))
@@ -4582,65 +4235,18 @@ func (s *Service) PublishStarGiftCollectibles(ctx context.Context, req PublishSt
 	})
 }
 
-func collectibleUploadDetails(uploads []StarGiftCollectibleAnimationUpload) []map[string]any {
-	details := make([]map[string]any, 0, len(uploads))
-	for _, upload := range uploads {
-		details = append(details, map[string]any{
-			"name": strings.TrimSpace(upload.Name), "rarity_permille": upload.RarityPermille,
-			"sort_order": upload.SortOrder, "source_name": upload.FileName, "sha256": upload.ContentSHA,
-		})
+func dedupeCollectibleAttributeName(seen map[string]int, name string) string {
+	key := strings.ToLower(name)
+	seen[key]++
+	if seen[key] == 1 {
+		return name
 	}
-	return details
-}
-
-func (s *Service) SetStarGiftEnabled(ctx context.Context, req SetStarGiftEnabledRequest) (CommandResult, error) {
-	if s == nil || s.gifts == nil || req.GiftID <= 0 {
-		return CommandResult{}, fmt.Errorf("valid star gift and service are required")
-	}
-	return s.runCommand(ctx, req.CommandMeta, ActionSetStarGiftEnabled, 0, domain.Peer{}, req, func() (CommandResult, error) {
-		details := map[string]any{"gift_id": strconv.FormatInt(req.GiftID, 10), "enabled": req.Enabled}
-		if req.DryRun {
-			return CommandResult{Message: "star gift state change validated", Details: details}, nil
-		}
-		changed, err := s.gifts.SetCatalogEnabled(ctx, req.GiftID, req.Enabled)
-		details["changed"] = changed
-		return CommandResult{Message: "star gift state updated", Details: details}, err
-	})
-}
-
-func (s *Service) SetStarGiftSortOrder(ctx context.Context, req SetStarGiftSortOrderRequest) (CommandResult, error) {
-	if s == nil || s.gifts == nil || req.GiftID <= 0 || req.SortOrder < math.MinInt32 || req.SortOrder > math.MaxInt32 {
-		return CommandResult{}, fmt.Errorf("valid star gift and service are required")
-	}
-	return s.runCommand(ctx, req.CommandMeta, ActionSetStarGiftSortOrder, 0, domain.Peer{}, req, func() (CommandResult, error) {
-		details := map[string]any{"gift_id": strconv.FormatInt(req.GiftID, 10), "sort_order": req.SortOrder}
-		if req.DryRun {
-			return CommandResult{Message: "star gift order change validated", Details: details}, nil
-		}
-		changed, err := s.gifts.SetCatalogSortOrder(ctx, req.GiftID, req.SortOrder)
-		details["changed"] = changed
-		return CommandResult{Message: "star gift order updated", Details: details}, err
-	})
-}
-
-func (s *Service) StarGiftAnimation(ctx context.Context, giftID int64) ([]byte, bool, error) {
-	if s == nil || s.gifts == nil || giftID <= 0 {
-		return nil, false, nil
-	}
-	return s.gifts.AnimationJSON(ctx, giftID)
-}
-
-// EmojiAnimation returns the Lottie JSON for a custom-emoji document (admin emoji browser preview).
-func (s *Service) EmojiAnimation(ctx context.Context, documentID int64) ([]byte, bool, error) {
-	if s == nil || s.emoji == nil || documentID <= 0 {
-		return nil, false, nil
-	}
-	return s.emoji.DocumentAnimationJSON(ctx, documentID)
+	return fmt.Sprintf("%s (%d)", name, seen[key])
 }
 
 func (s *Service) SetStickerSetArchived(ctx context.Context, req SetStickerSetArchivedRequest) (CommandResult, error) {
 	if s == nil || s.stickerSets == nil || req.SetID <= 0 {
-		return CommandResult{}, domain.ErrStickerSetInvalid
+		return CommandResult{}, fmt.Errorf("valid sticker set and service are required")
 	}
 	return s.runCommand(ctx, req.CommandMeta, ActionSetStickerSetArchived, 0, domain.Peer{}, req, func() (CommandResult, error) {
 		details := map[string]any{"set_id": strconv.FormatInt(req.SetID, 10), "archived": req.Archived}
@@ -4719,8 +4325,6 @@ func (s *Service) CreateStickerSet(ctx context.Context, req CreateStickerSetRequ
 	if req.Kind == string(domain.StickerSetKindEmoji) {
 		kind = domain.StickerSetKindEmoji
 	}
-	digest := sha256.Sum256(req.Data)
-	req.ContentSHA256 = hex.EncodeToString(digest[:])
 	return s.runCommand(ctx, req.CommandMeta, ActionCreateStickerSet, 0, domain.Peer{}, req, func() (CommandResult, error) {
 		details := map[string]any{
 			"title": req.Title, "short_name": req.ShortName, "kind": string(kind),
@@ -4767,8 +4371,6 @@ func (s *Service) AddStickerToSet(ctx context.Context, req AddStickerToSetReques
 	if !ok {
 		return CommandResult{}, domain.ErrStickerSetFileInvalid
 	}
-	digest := sha256.Sum256(req.Data)
-	req.ContentSHA256 = hex.EncodeToString(digest[:])
 	return s.runCommand(ctx, req.CommandMeta, ActionAddStickerToSet, 0, domain.Peer{}, req, func() (CommandResult, error) {
 		details := map[string]any{
 			"set_id": strconv.FormatInt(req.SetID, 10), "emoji": req.Emoji,
@@ -4820,11 +4422,254 @@ func (s *Service) RemoveStickerFromSet(ctx context.Context, req RemoveStickerFro
 	})
 }
 
+// GifCatalog returns every GIF catalog entry for the admin console's
+// management view.
+func (s *Service) GifCatalog(ctx context.Context) ([]domain.GifCatalogEntry, error) {
+	if s == nil || s.gifCatalog == nil {
+		return nil, domain.ErrGifCatalogUnavailable
+	}
+	return s.gifCatalog.AdminListGifCatalog(ctx)
+}
+
+func (s *Service) CreateGifCatalogEntry(ctx context.Context, req CreateGifCatalogEntryRequest) (CommandResult, error) {
+	if s == nil || s.gifCatalog == nil {
+		return CommandResult{}, domain.ErrGifCatalogUnavailable
+	}
+	if strings.TrimSpace(req.Title) == "" {
+		return CommandResult{}, domain.ErrGifCatalogEntryInvalid
+	}
+	mimeType, ok := s.gifCatalog.ValidateGifUpload(req.FileName, req.Data)
+	if !ok {
+		return CommandResult{}, domain.ErrGifCatalogFileInvalid
+	}
+	digest := sha256.Sum256(req.Data)
+	req.ContentSHA256 = hex.EncodeToString(digest[:])
+	return s.runCommand(ctx, req.CommandMeta, ActionCreateGifCatalogEntry, 0, domain.Peer{}, req, func() (CommandResult, error) {
+		details := map[string]any{
+			"title": req.Title, "file_name": req.FileName, "mime_type": mimeType, "bytes": len(req.Data),
+		}
+		entries, err := s.gifCatalog.AdminListGifCatalog(ctx)
+		if err != nil {
+			return CommandResult{Details: details}, err
+		}
+		if len(entries) >= domain.MaxGifCatalogEntries {
+			return CommandResult{Details: details}, domain.ErrGifCatalogFull
+		}
+		if req.DryRun {
+			return CommandResult{Message: "gif catalog entry validated", Details: details}, nil
+		}
+		doc, err := s.gifCatalog.AdminUploadGifMaterial(ctx, req.FileName, req.Data)
+		if err != nil {
+			return CommandResult{Details: details}, err
+		}
+		entry, err := s.gifCatalog.AdminCreateGifCatalogEntry(ctx, req.Title, doc.ID)
+		if err != nil {
+			return CommandResult{Details: details}, err
+		}
+		details["id"] = strconv.FormatInt(entry.ID, 10)
+		details["document_id"] = strconv.FormatInt(doc.ID, 10)
+		return CommandResult{Message: "gif catalog entry created", Details: details}, nil
+	})
+}
+
+func (s *Service) SetGifCatalogEnabled(ctx context.Context, req SetGifCatalogEnabledRequest) (CommandResult, error) {
+	if s == nil || s.gifCatalog == nil || req.ID <= 0 {
+		return CommandResult{}, domain.ErrGifCatalogEntryInvalid
+	}
+	return s.runCommand(ctx, req.CommandMeta, ActionSetGifCatalogEnabled, 0, domain.Peer{}, req, func() (CommandResult, error) {
+		details := map[string]any{"id": strconv.FormatInt(req.ID, 10), "enabled": req.Enabled}
+		if req.DryRun {
+			return CommandResult{Message: "gif catalog entry state change validated", Details: details}, nil
+		}
+		changed, err := s.gifCatalog.AdminSetGifCatalogEnabled(ctx, req.ID, req.Enabled)
+		details["changed"] = changed
+		return CommandResult{Message: "gif catalog entry state updated", Details: details}, err
+	})
+}
+
+func (s *Service) SetGifCatalogSortOrder(ctx context.Context, req SetGifCatalogSortOrderRequest) (CommandResult, error) {
+	if s == nil || s.gifCatalog == nil || req.ID <= 0 || req.SortOrder < math.MinInt32 || req.SortOrder > math.MaxInt32 {
+		return CommandResult{}, domain.ErrGifCatalogEntryInvalid
+	}
+	return s.runCommand(ctx, req.CommandMeta, ActionSetGifCatalogSortOrder, 0, domain.Peer{}, req, func() (CommandResult, error) {
+		details := map[string]any{"id": strconv.FormatInt(req.ID, 10), "sort_order": req.SortOrder}
+		if req.DryRun {
+			return CommandResult{Message: "gif catalog entry order change validated", Details: details}, nil
+		}
+		changed, err := s.gifCatalog.AdminSetGifCatalogSortOrder(ctx, req.ID, req.SortOrder)
+		details["changed"] = changed
+		return CommandResult{Message: "gif catalog entry order updated", Details: details}, err
+	})
+}
+
+func (s *Service) SetGifCatalogCategory(ctx context.Context, req SetGifCatalogCategoryRequest) (CommandResult, error) {
+	if s == nil || s.gifCatalog == nil || req.ID <= 0 {
+		return CommandResult{}, fmt.Errorf("valid gif catalog entry and service are required")
+	}
+	if !domain.ValidGifCatalogCategory(req.Category) {
+		return CommandResult{}, domain.ErrGifCatalogEntryInvalid
+	}
+	return s.runCommand(ctx, req.CommandMeta, ActionSetGifCatalogCategory, 0, domain.Peer{}, req, func() (CommandResult, error) {
+		details := map[string]any{"id": strconv.FormatInt(req.ID, 10), "category": req.Category}
+		if req.DryRun {
+			return CommandResult{Message: "gif catalog entry category change validated", Details: details}, nil
+		}
+		changed, err := s.gifCatalog.AdminSetGifCatalogCategory(ctx, req.ID, req.Category)
+		details["changed"] = changed
+		return CommandResult{Message: "gif catalog entry category updated", Details: details}, err
+	})
+}
+
+func (s *Service) AutoCategorizeGifCatalog(ctx context.Context, req AutoCategorizeGifCatalogRequest) (CommandResult, error) {
+	if s == nil || s.gifCatalog == nil {
+		return CommandResult{}, fmt.Errorf("gif catalog service is not configured")
+	}
+	return s.runCommand(ctx, req.CommandMeta, ActionAutoCategorizeGifCatalog, 0, domain.Peer{}, req, func() (CommandResult, error) {
+		details := map[string]any{}
+		if req.DryRun {
+			return CommandResult{Message: "gif catalog auto-categorize validated", Details: details}, nil
+		}
+		count, err := s.gifCatalog.AdminAutoCategorizeGifCatalog(ctx)
+		details["categorized"] = count
+		return CommandResult{Message: "gif catalog auto-categorized", Details: details}, err
+	})
+}
+
+func (s *Service) DeleteUncategorizedGifs(ctx context.Context, req DeleteUncategorizedGifsRequest) (CommandResult, error) {
+	if s == nil || s.gifCatalog == nil {
+		return CommandResult{}, fmt.Errorf("gif catalog service is not configured")
+	}
+	return s.runCommand(ctx, req.CommandMeta, ActionDeleteUncategorizedGifs, 0, domain.Peer{}, req, func() (CommandResult, error) {
+		details := map[string]any{}
+		if req.DryRun {
+			// A real count, not just "validated" -- this is a bulk delete, and
+			// an operator confirming it deserves to know how many entries
+			// they're about to lose before they do.
+			entries, err := s.gifCatalog.AdminListGifCatalog(ctx)
+			if err != nil {
+				return CommandResult{}, err
+			}
+			uncategorized := 0
+			for _, e := range entries {
+				if e.Category == "" {
+					uncategorized++
+				}
+			}
+			details["would_delete"] = uncategorized
+			return CommandResult{Message: fmt.Sprintf("would delete %d uncategorized gif(s)", uncategorized), Details: details}, nil
+		}
+		deletedEntries, deletedDocuments, err := s.gifCatalog.AdminDeleteUncategorizedGifs(ctx)
+		details["deleted_entries"] = deletedEntries
+		details["deleted_documents"] = deletedDocuments
+		return CommandResult{Message: "uncategorized gifs deleted", Details: details}, err
+	})
+}
+
+// manualPurgeCategoryKeys maps the admin UI's category keys (see
+// CATEGORY_AGE_FIELDS in cmd/telesrv-admin/web/src/pages/StoragePage.tsx) to
+// their domain.MediaCategory value. "avatar" is deliberately absent -- it
+// maps to ManualPurgeStorageRequest.IncludeAvatars instead, since Avatar is
+// not a domain.MediaCategory (see files.Service.ManualPurge's doc comment).
+var manualPurgeCategoryKeys = map[string]domain.MediaCategory{
+	"photo":       domain.MediaCategoryPhoto,
+	"video":       domain.MediaCategoryVideo,
+	"round_video": domain.MediaCategoryRoundVideo,
+	"gif":         domain.MediaCategoryGif,
+	"music":       domain.MediaCategoryMusic,
+	"voice":       domain.MediaCategoryVoice,
+	"file":        domain.MediaCategoryFile,
+}
+
+// parseManualPurgeCategories resolves each admin-supplied category key
+// (case-insensitive) to its domain.MediaCategory, rejecting an unknown key
+// outright rather than silently ignoring it -- an operator who fat-fingers a
+// category name deserves an error, not a purge that quietly did less than
+// they asked for. Duplicate keys collapse to one entry.
+func parseManualPurgeCategories(keys []string) ([]domain.MediaCategory, error) {
+	categories := make([]domain.MediaCategory, 0, len(keys))
+	seen := make(map[domain.MediaCategory]bool, len(keys))
+	for _, raw := range keys {
+		key := strings.ToLower(strings.TrimSpace(raw))
+		cat, ok := manualPurgeCategoryKeys[key]
+		if !ok {
+			return nil, fmt.Errorf("unknown storage category: %q", raw)
+		}
+		if seen[cat] {
+			continue
+		}
+		seen[cat] = true
+		categories = append(categories, cat)
+	}
+	return categories, nil
+}
+
+// manualPurgeBatchLimit bounds how many documents/photos a single
+// ManualPurgeStorage confirm call purges per category/bucket. An operator
+// whose dry-run count exceeds this runs the (idempotent, self-terminating --
+// see files.Service.ManualPurge) confirm action again to keep purging.
+const manualPurgeBatchLimit = 5000
+
+// ManualPurgeStorage deletes media blob bytes (never the document/photo
+// metadata row) by admin-chosen category and an optional "created before"
+// cutoff -- the manual counterpart of the automatic hard-retention sweep.
+// See StorageService and files.Service.ManualPurge's doc comments for the
+// exact semantics.
+func (s *Service) ManualPurgeStorage(ctx context.Context, req ManualPurgeStorageRequest) (CommandResult, error) {
+	if s == nil || s.storage == nil {
+		return CommandResult{}, fmt.Errorf("storage service is not configured")
+	}
+	categories, err := parseManualPurgeCategories(req.Categories)
+	if err != nil {
+		return CommandResult{}, err
+	}
+	if len(categories) == 0 && !req.IncludeAvatars {
+		return CommandResult{}, fmt.Errorf("at least one category (or avatars) must be selected")
+	}
+	return s.runCommand(ctx, req.CommandMeta, ActionManualPurgeStorage, 0, domain.Peer{}, req, func() (CommandResult, error) {
+		details := map[string]any{}
+		if req.DryRun {
+			// A real count, not just "validated" -- this is a bulk,
+			// irreversible delete, and an operator confirming it deserves to
+			// know how much they're about to purge before they do.
+			docs, photos, err := s.storage.CountManualPurgeCandidates(ctx, categories, req.IncludeAvatars, req.CreatedBefore)
+			if err != nil {
+				return CommandResult{}, err
+			}
+			details["would_delete_documents"] = docs
+			details["would_delete_photos"] = photos
+			return CommandResult{Message: fmt.Sprintf("would purge %d document(s) and %d photo(s)", docs, photos), Details: details}, nil
+		}
+		purgedDocs, purgedPhotos, bytesReclaimed, err := s.storage.ManualPurge(ctx, categories, req.IncludeAvatars, req.CreatedBefore, manualPurgeBatchLimit)
+		details["purged_documents"] = purgedDocs
+		details["purged_photos"] = purgedPhotos
+		details["bytes_reclaimed"] = bytesReclaimed
+		return CommandResult{Message: fmt.Sprintf("purged %d document(s) and %d photo(s)", purgedDocs, purgedPhotos), Details: details}, err
+	})
+}
+
+func (s *Service) DeleteGifCatalogEntry(ctx context.Context, req DeleteGifCatalogEntryRequest) (CommandResult, error) {
+	if s == nil || s.gifCatalog == nil || req.ID <= 0 {
+		return CommandResult{}, domain.ErrGifCatalogEntryInvalid
+	}
+	return s.runCommand(ctx, req.CommandMeta, ActionDeleteGifCatalogEntry, 0, domain.Peer{}, req, func() (CommandResult, error) {
+		details := map[string]any{"id": strconv.FormatInt(req.ID, 10)}
+		if req.DryRun {
+			return CommandResult{Message: "gif catalog entry deletion validated", Details: details}, nil
+		}
+		changed, err := s.gifCatalog.AdminDeleteGifCatalogEntry(ctx, req.ID)
+		details["changed"] = changed
+		return CommandResult{Message: "gif catalog entry deleted", Details: details}, err
+	})
+}
+
 const maxStickerDocumentBytes = 8 << 20
 
-// StickerDocumentAnimation returns a sticker/custom-emoji document preview for
-// the admin console. TGS is decompressed to Lottie JSON; static sticker images
-// are returned as-is with a safe image content type.
+// StickerDocumentAnimation returns a sticker/custom-emoji document's preview
+// for the admin console's set-preview grid, plus the content type the caller
+// should serve it as. Most packs are gzip-compressed TGS (decompressed here to
+// Lottie JSON), but some (e.g. hand-uploaded packs) contain plain static
+// raster stickers instead — those are returned as-is with their real image
+// content type so the frontend can render an <img> instead of a Lottie player.
 func (s *Service) StickerDocumentAnimation(ctx context.Context, documentID int64) ([]byte, string, bool, error) {
 	if s == nil || s.photos == nil || documentID <= 0 {
 		return nil, "", false, nil
@@ -4853,7 +4698,7 @@ func (s *Service) StickerDocumentAnimation(ctx context.Context, documentID int64
 		return decompressed, "application/json; charset=utf-8", true, nil
 	}
 	detected := http.DetectContentType(data)
-	if !isSafeStickerPreviewImageType(detected) {
+	if !isSafeStickerPreviewType(detected) {
 		return nil, "", false, nil
 	}
 	return data, detected, true, nil
@@ -5068,14 +4913,17 @@ func (s *Service) DeleteGifCatalogEntry(ctx context.Context, req DeleteGifCatalo
 }
 
 func (s *Service) GifCatalogDocumentPreview(ctx context.Context, documentID int64) ([]byte, string, bool, error) {
-	if s == nil || s.gifCatalog == nil || documentID <= 0 {
+	if s == nil || s.photos == nil || documentID <= 0 {
 		return nil, "", false, nil
 	}
-	chunk, found, err := s.gifCatalog.GetFile(ctx, domain.FileDownloadRequest{LocationKey: fmt.Sprintf("doc:%d", documentID), Limit: domain.MaxGifCatalogDocumentSize + 1})
-	if err != nil || !found {
-		return nil, "", found, err
+	chunk, found, err := s.photos.GetFile(ctx, domain.FileDownloadRequest{
+		LocationKey: fmt.Sprintf("doc:%d", documentID),
+		Limit:       domain.MaxGifCatalogUploadSize + 1,
+	})
+	if err != nil {
+		return nil, "", false, err
 	}
-	if chunk.Total <= 0 || chunk.Total > domain.MaxGifCatalogDocumentSize || int64(len(chunk.Bytes)) != chunk.Total {
+	if !found || chunk.Total <= 0 || chunk.Total > domain.MaxGifCatalogUploadSize || int64(len(chunk.Bytes)) != chunk.Total {
 		return nil, "", false, nil
 	}
 	detected := http.DetectContentType(chunk.Bytes)
@@ -5085,150 +4933,25 @@ func (s *Service) GifCatalogDocumentPreview(ctx context.Context, documentID int6
 	return chunk.Bytes, detected, true, nil
 }
 
-func (s *Service) AccountAvatar(ctx context.Context, userID int64) ([]byte, string, bool, error) {
-	if s == nil || s.photos == nil || userID <= 0 {
-		return nil, "", false, nil
-	}
-	photo, found, err := s.photos.CurrentProfilePhotoKind(ctx, domain.PeerTypeUser, userID, domain.ProfilePhotoKindProfile)
-	if err != nil || !found {
-		return nil, "", found, err
-	}
-	return s.avatarBytes(ctx, photo)
-}
-
-func (s *Service) ChannelAvatar(ctx context.Context, channelID int64) ([]byte, string, bool, error) {
-	if s == nil || s.photos == nil || s.channels == nil || channelID <= 0 {
-		return nil, "", false, nil
-	}
-	channel, err := s.channels.GetChannelByID(ctx, channelID)
-	if err != nil {
-		return nil, "", false, err
-	}
-	if channel.PhotoID == 0 {
-		return nil, "", false, nil
-	}
-	photo, found, err := s.photos.GetPhoto(ctx, channel.PhotoID)
-	if err != nil || !found {
-		return nil, "", found, err
-	}
-	return s.avatarBytes(ctx, photo)
-}
-
-func (s *Service) avatarBytes(ctx context.Context, photo domain.Photo) ([]byte, string, bool, error) {
-	size, inline, ok := bestAccountPhotoSize(photo.Sizes)
-	if !ok {
-		return nil, "", false, nil
-	}
-	data := inline
-	if len(data) == 0 {
-		chunk, found, err := s.photos.GetFile(ctx, domain.FileDownloadRequest{
-			LocationKey: fmt.Sprintf("photo:%d:%s", photo.ID, size.Type),
-			Limit:       MaxAccountAvatarBytes + 1,
-		})
-		if err != nil || !found {
-			return nil, "", found, err
-		}
-		if chunk.Total <= 0 || chunk.Total > MaxAccountAvatarBytes || int64(len(chunk.Bytes)) != chunk.Total {
-			return nil, "", false, nil
-		}
-		data = chunk.Bytes
-	}
-	if len(data) == 0 || len(data) > MaxAccountAvatarBytes {
-		return nil, "", false, nil
-	}
-	mimeType := http.DetectContentType(data)
-	if !safeAccountImageType(mimeType) {
-		return nil, "", false, nil
-	}
-	return data, mimeType, true, nil
-}
-
-func bestAccountPhotoSize(sizes []domain.PhotoSize) (domain.PhotoSize, []byte, bool) {
-	var best domain.PhotoSize
-	var bestBytes []byte
-	bestScore := int64(-1)
-	for _, size := range sizes {
-		if !validAccountPhotoSizeType(size.Type) {
-			continue
-		}
-		var inline []byte
-		switch size.Kind {
-		case domain.PhotoSizeKindCached:
-			if len(size.Bytes) == 0 || len(size.Bytes) > MaxAccountAvatarBytes {
-				continue
-			}
-			inline = size.Bytes
-		case domain.PhotoSizeKindDefault, domain.PhotoSizeKindProgressive:
-		default:
-			continue
-		}
-		score := int64(size.W) * int64(size.H)
-		if score <= 0 {
-			score = int64(size.Size)
-		}
-		if score > bestScore {
-			best, bestBytes, bestScore = size, inline, score
-		}
-	}
-	return best, bestBytes, bestScore >= 0
-}
-
-func validAccountPhotoSizeType(value string) bool {
-	if value == "" || len(value) > 8 {
-		return false
-	}
-	for _, r := range value {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
-			continue
-		}
-		return false
-	}
-	return true
-}
-
-func safeAccountImageType(value string) bool {
+// isSafeStickerPreviewType lists what the admin preview may serve as-is:
+// static images, and the WebM (and MP4) that video stickers and video custom
+// emoji are made of. Video stickers used to fall through to "not found", so
+// every video pack showed blank tiles in the console. Nothing scriptable
+// (SVG, HTML) is ever on the list.
+func isSafeStickerPreviewType(value string) bool {
 	switch value {
-	case "image/jpeg", "image/png", "image/gif", "image/webp":
+	case "image/webp", "image/png", "image/jpeg", "image/gif", "video/webm", "video/mp4":
 		return true
 	default:
 		return false
 	}
 }
 
-func (s *Service) StarGiftCollectibles(ctx context.Context, giftID int64) (domain.StarGiftUpgradePreview, bool, error) {
-	if s == nil || s.gifts == nil || giftID <= 0 {
-		return domain.StarGiftUpgradePreview{}, false, nil
-	}
-	return s.gifts.CollectiblePreview(ctx, giftID)
-}
-
-func (s *Service) StarGiftCollectibleAnimation(ctx context.Context, giftID int64, kind domain.StarGiftCollectibleAttributeKind, attributeID int64) ([]byte, bool, error) {
-	if s == nil || s.gifts == nil || giftID <= 0 || attributeID <= 0 {
+func (s *Service) EmojiAnimation(ctx context.Context, documentID int64) ([]byte, bool, error) {
+	if s == nil || s.emoji == nil || documentID <= 0 {
 		return nil, false, nil
 	}
-	if kind != domain.StarGiftCollectibleModel && kind != domain.StarGiftCollectiblePattern {
-		return nil, false, domain.ErrStarGiftCollectibleInvalid
-	}
-	return s.gifts.CollectibleAnimationJSON(ctx, giftID, kind, attributeID)
-}
-
-func (s *Service) ListRecentAdminCommands(ctx context.Context, limit int, actor string) ([]domain.AdminCommand, error) {
-	if s == nil || s.commands == nil {
-		return nil, fmt.Errorf("admin command store is not configured")
-	}
-	repo, ok := s.commands.(interface {
-		ListRecentCommands(ctx context.Context, limit int, actor string) ([]domain.AdminCommand, error)
-	})
-	if !ok {
-		return nil, fmt.Errorf("admin command listing is not supported")
-	}
-	if limit <= 0 {
-		limit = 50
-	}
-	if limit > 200 {
-		limit = 200
-	}
-	return repo.ListRecentCommands(ctx, limit, strings.TrimSpace(actor))
+	return s.emoji.DocumentAnimationJSON(ctx, documentID)
 }
 
 func (s *Service) runCommand(ctx context.Context, meta CommandMeta, action string, targetUserID int64, targetPeer domain.Peer, request any, fn func() (CommandResult, error)) (CommandResult, error) {
@@ -5283,7 +5006,6 @@ func (s *Service) runCommand(ctx context.Context, meta CommandMeta, action strin
 		status = domain.AdminCommandFailed
 		result.Status = string(status)
 		result.Error = opErr.Error()
-		result.Code = ErrorCode(opErr)
 		if result.Message == "" {
 			result.Message = "command failed"
 		}
@@ -5365,13 +5087,6 @@ func (s *Service) notifyAccountFreezeChanged(ctx context.Context, freeze domain.
 	return s.freezeNotifier.NotifyAccountFreezeChanged(ctx, freeze)
 }
 
-func (s *Service) notifyStarsBalanceChanged(ctx context.Context, balance domain.StarsBalance) error {
-	if s == nil || s.starsNotifier == nil {
-		return nil
-	}
-	return s.starsNotifier.NotifyStarsBalanceChanged(ctx, balance)
-}
-
 func (s *Service) notifyChannelChanged(ctx context.Context, ch domain.Channel) error {
 	if s == nil || s.channelNotifier == nil {
 		return nil
@@ -5396,19 +5111,6 @@ func premiumCommandDetails(u domain.User, months int, now time.Time) map[string]
 		"new_premium_until":       projected,
 		"would_change":            months > 0 || u.PremiumUntil != 0,
 	}
-}
-
-// premiumAdminActorID gives the entitlement/audit tables a stable positive
-// identity for an operator name without pretending that the operator is a
-// Telegram user.
-func premiumAdminActorID(actor string) int64 {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(strings.TrimSpace(actor)))
-	id := int64(h.Sum64() & 0x7fffffffffffffff)
-	if id == 0 {
-		return 1
-	}
-	return id
 }
 
 func revokeTargets(items []domain.Authorization, req RevokeSessionsRequest) ([]domain.Authorization, domain.Authorization, error) {

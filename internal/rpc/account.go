@@ -17,13 +17,7 @@ import (
 	"telesrv/internal/domain"
 )
 
-// mtprotoPushTokenType 是 account.registerDevice/unregisterDevice 的 token_type=7：
-// 客户端在没有 FCM/APNs 的场景下（自建 owpg:// 服务器、大陆/去 Google 化设备）自己
-// 建立的「MTProto 内部推送」通道——一条独立、常驻、只发 ping 的连接，用自己的
-// session_id 作为 token 上报。见 PushSessionRegistrar。
-const mtprotoPushTokenType = 7
-
-// registerAccount 注册 account.* RPC handler。
+// registerAccount registers the account.* RPC handlers.
 func (r *Router) registerAccount(d *tlprofile.Dispatcher) {
 	registerRPC[*tg.AccountReportPeerRequest](d, tlprofile.SemanticMethodAccountReportPeer, func(ctx context.Context, req *tg.AccountReportPeerRequest) (any, error) {
 		return r.onAccountReportPeer(ctx, req)
@@ -41,12 +35,10 @@ func (r *Router) registerAccount(d *tlprofile.Dispatcher) {
 		return r.onAccountConfirmPhone(ctx, req)
 	})
 	registerRPC[*tg.AccountRegisterDeviceRequest](d, tlprofile.SemanticMethodAccountRegisterDevice, func(ctx context.Context, req *tg.AccountRegisterDeviceRequest) (any, error) {
-		r.registerPushSession(ctx, req.TokenType, req.Token)
-		return true, nil
+		return r.onAccountRegisterDevice(ctx, req)
 	})
 	registerRPC[*tg.AccountUnregisterDeviceRequest](d, tlprofile.SemanticMethodAccountUnregisterDevice, func(ctx context.Context, req *tg.AccountUnregisterDeviceRequest) (any, error) {
-		r.unregisterPushSession(ctx, req.TokenType, req.Token)
-		return true, nil
+		return r.onAccountUnregisterDevice(ctx, req)
 	})
 	registerRPC[*tg.AccountUpdateDeviceLockedRequest](d, tlprofile.SemanticMethodAccountUpdateDeviceLocked, func(ctx context.Context, layerRequest *tg.AccountUpdateDeviceLockedRequest) (any, error) {
 		period := layerRequest.
@@ -235,7 +227,7 @@ func (r *Router) registerAccount(d *tlprofile.Dispatcher) {
 	})
 	registerRPC[
 
-	// 自定义云主题(Create a New Theme 全链路):upload→create→update→save→install→get。
+	// Custom cloud themes (the full "Create a New Theme" flow): upload -> create -> update -> save -> install -> get.
 	*tg.AccountUploadThemeRequest](d, tlprofile.SemanticMethodAccountUploadTheme, func(ctx context.Context, layerRequest *tg.AccountUploadThemeRequest) (any, error) {
 		return r.onAccountUploadTheme(ctx, layerRequest)
 	})
@@ -255,76 +247,25 @@ func (r *Router) registerAccount(d *tlprofile.Dispatcher) {
 		return r.onAccountGetTheme(ctx, layerRequest)
 	})
 	registerRPC[*tg.AccountGetWallPapersRequest](d, tlprofile.SemanticMethodAccountGetWallPapers, func(ctx context.Context, layerRequest *tg.AccountGetWallPapersRequest) (any, error) {
-		hash := layerRequest.
-			Hash
-		_ = hash
-
-		if _, _, err := r.currentUserID(ctx); err != nil {
-			return nil, internalErr()
-		}
-		return tdesktop.WallPapers(hash), nil
+		return r.onAccountGetWallPapers(ctx, layerRequest.Hash)
 	})
-	registerRPC[*tg.AccountGetWallPaperRequest](d, tlprofile.SemanticMethodAccountGetWallPaper, func(ctx context.Context, layerRequest *tg.AccountGetWallPaperRequest) (any, error) {
-		wallpaper := layerRequest.
-			Wallpaper
-		_ = wallpaper
-
-		if _, _, err := r.currentUserID(ctx); err != nil {
-			return nil, internalErr()
-		}
-		found, ok := tdesktop.LookupWallPaper(wallpaper)
-		if !ok {
-			return nil, tgerr400("WALLPAPER_INVALID")
-		}
-		return found, nil
+	registerRPC[*tg.AccountGetWallPaperRequest](d, tlprofile.SemanticMethodAccountGetWallPaper, func(ctx context.Context, req *tg.AccountGetWallPaperRequest) (any, error) {
+		return r.onAccountGetWallPaper(ctx, req)
 	})
-	registerRPC[*tg.AccountGetMultiWallPapersRequest](d, tlprofile.SemanticMethodAccountGetMultiWallPapers, func(ctx context.Context, layerRequest *tg.AccountGetMultiWallPapersRequest) (any, error) {
-		wallpapers := layerRequest.
-			Wallpapers
-		_ = wallpapers
-
-		if _, _, err := r.currentUserID(ctx); err != nil {
-			return nil, internalErr()
-		}
-		if len(wallpapers) > 100 {
-			return nil, tgerr400("WALLPAPER_INVALID")
-		}
-		found, ok := tdesktop.LookupWallPapers(wallpapers)
-		if !ok {
-			return nil, tgerr400("WALLPAPER_INVALID")
-		}
-		return found, nil
+	registerRPC[*tg.AccountGetMultiWallPapersRequest](d, tlprofile.SemanticMethodAccountGetMultiWallPapers, func(ctx context.Context, req *tg.AccountGetMultiWallPapersRequest) (any, error) {
+		return r.onAccountGetMultiWallPapers(ctx, req)
 	})
 	registerRPC[*tg.AccountSaveWallPaperRequest](d, tlprofile.SemanticMethodAccountSaveWallPaper, func(ctx context.Context, req *tg.AccountSaveWallPaperRequest) (any, error) {
-		if _, _, err := r.currentUserID(ctx); err != nil {
-			return false, internalErr()
-		}
-		if req == nil {
-			return false, tgerr400("WALLPAPER_INVALID")
-		}
-		if _, ok := tdesktop.LookupWallPaper(req.Wallpaper); !ok {
-			r.log.Info("wallpaper reference rejected", wallpaperReferenceLogFields("account.installWallPaper", req.Wallpaper)...)
-			return false, tgerr400("WALLPAPER_INVALID")
-		}
-		return true, nil
+		return r.onAccountSaveWallPaper(ctx, req)
 	})
 	registerRPC[*tg.AccountInstallWallPaperRequest](d, tlprofile.SemanticMethodAccountInstallWallPaper, func(ctx context.Context, req *tg.AccountInstallWallPaperRequest) (any, error) {
-		if _, _, err := r.currentUserID(ctx); err != nil {
-			return false, internalErr()
-		}
-		if req == nil {
-			return false, tgerr400("WALLPAPER_INVALID")
-		}
-		if _, ok := tdesktop.LookupWallPaper(req.Wallpaper); !ok {
-			return false, tgerr400("WALLPAPER_INVALID")
-		}
-		return true, nil
+		return r.onAccountInstallWallPaper(ctx, req)
 	})
 	registerRPC[*tg.AccountResetWallPapersRequest](d, tlprofile.SemanticMethodAccountResetWallPapers, func(ctx context.Context, layerRequest *tg.AccountResetWallPapersRequest) (any, error) {
-		if _, _, err := r.currentUserID(ctx); err != nil {
-			return false, internalErr()
-		}
-		return true, nil
+		return r.onAccountResetWallPapers(ctx)
+	})
+	registerRPC[*tg.AccountUploadWallPaperRequest](d, tlprofile.SemanticMethodAccountUploadWallPaper, func(ctx context.Context, req *tg.AccountUploadWallPaperRequest) (any, error) {
+		return r.onAccountUploadWallPaper(ctx, req)
 	})
 	registerRPC[*tg.AccountGetUniqueGiftChatThemesRequest](d, tlprofile.SemanticMethodAccountGetUniqueGiftChatThemes, func(ctx context.Context, req *tg.AccountGetUniqueGiftChatThemesRequest) (any, error) {
 		if _, _, err := r.currentUserID(ctx); err != nil {
@@ -336,13 +277,17 @@ func (r *Router) registerAccount(d *tlprofile.Dispatcher) {
 		return tdesktop.UniqueGiftChatThemes(req.Hash), nil
 	})
 	registerRPC[*tg.AccountGetRecentEmojiStatusesRequest](d, tlprofile.SemanticMethodAccountGetRecentEmojiStatuses, func(ctx context.Context, layerRequest *tg.AccountGetRecentEmojiStatusesRequest) (any, error) {
-		hash := layerRequest.
-			Hash
-		_ = hash
-
+		if _, _, err := r.currentUserID(ctx); err != nil {
+			return nil, internalErr()
+		}
+		// Recent-status history is not persisted separately; return an honest
+		// empty recent list rather than confusing it with the default catalog.
 		return &tg.AccountEmojiStatuses{Hash: 0, Statuses: []tg.EmojiStatusClass{}}, nil
 	})
 	registerRPC[*tg.AccountClearRecentEmojiStatusesRequest](d, tlprofile.SemanticMethodAccountClearRecentEmojiStatuses, func(ctx context.Context, layerRequest *tg.AccountClearRecentEmojiStatusesRequest) (any, error) {
+		if _, _, err := r.currentUserID(ctx); err != nil {
+			return nil, internalErr()
+		}
 		return true, nil
 	})
 	registerRPC[*tg.AccountUpdateEmojiStatusRequest](d, tlprofile.SemanticMethodAccountUpdateEmojiStatus, func(ctx context.Context, layerRequest *tg.AccountUpdateEmojiStatusRequest) (any, error) {
@@ -361,11 +306,10 @@ func (r *Router) registerAccount(d *tlprofile.Dispatcher) {
 			Hash)
 	})
 	registerRPC[*tg.AccountGetChannelDefaultEmojiStatusesRequest](d, tlprofile.SemanticMethodAccountGetChannelDefaultEmojiStatuses, func(ctx context.Context, layerRequest *tg.AccountGetChannelDefaultEmojiStatusesRequest) (any, error) {
-		hash := layerRequest.
-			Hash
-		_ = hash
-
-		return &tg.AccountEmojiStatuses{Hash: 0, Statuses: []tg.EmojiStatusClass{}}, nil
+		if _, _, err := r.currentUserID(ctx); err != nil {
+			return nil, internalErr()
+		}
+		return r.onAccountGetDefaultEmojiStatuses(ctx, layerRequest.Hash)
 	})
 	registerRPC[*tg.AccountGetChannelRestrictedStatusEmojisRequest](d, tlprofile.SemanticMethodAccountGetChannelRestrictedStatusEmojis, func(ctx context.Context, layerRequest *tg.AccountGetChannelRestrictedStatusEmojisRequest) (any, error) {
 		hash := layerRequest.
@@ -409,9 +353,11 @@ func (r *Router) registerAccount(d *tlprofile.Dispatcher) {
 	})
 	registerRPC[*tg.AccountResetWebAuthorizationsRequest](d, tlprofile.SemanticMethodAccountResetWebAuthorizations, func(ctx context.Context, layerRequest *tg.AccountResetWebAuthorizationsRequest) (
 
-		// account.getWebBrowserSettings：telesrv 不接入网页浏览器（web bot）集成，返回空设置
-		// （无内置浏览器例外、不强制外部浏览器）。Android 启动时会拉取，缺它会反复 500
-		// NOT_IMPLEMENTED。空结构 Hash=0，客户端按默认（内置浏览器、无例外）渲染。
+		// account.getWebBrowserSettings: telesrv does not integrate a web-browser (web bot) feature, so
+		// it returns empty settings (no built-in-browser exceptions, no forcing of an external
+		// browser). Android fetches this at startup, and without it repeatedly returns 500
+		// NOT_IMPLEMENTED. The empty struct has Hash=0, so the client renders its default (built-in
+		// browser, no exceptions).
 		any, error) {
 		return r.onAccountResetWebAuthorizations(ctx)
 	})
@@ -422,14 +368,37 @@ func (r *Router) registerAccount(d *tlprofile.Dispatcher) {
 
 		return &tg.AccountWebBrowserSettings{}, nil
 	})
+	// account.updateWebBrowserSettings / deleteWebBrowserSettingsExceptions /
+	// toggleWebBrowserSettingsException: telesrv does not integrate a web-browser (web bot) feature.
+	// iOS calls these methods on the browser settings page, and a missing handler falls through to
+	// Unhandled RPC (500 NOT_IMPLEMENTED). The change is a no-op: keep the empty-settings semantics
+	// of getWebBrowserSettings.
+	registerRPC[*tg.AccountUpdateWebBrowserSettingsRequest](d, tlprofile.SemanticMethodAccountUpdateWebBrowserSettings, func(ctx context.Context, layerRequest *tg.AccountUpdateWebBrowserSettingsRequest) (any, error) {
+		return &tg.AccountWebBrowserSettings{}, nil
+	})
+	registerRPC[*tg.AccountDeleteWebBrowserSettingsExceptionsRequest](d, tlprofile.SemanticMethodAccountDeleteWebBrowserSettingsExceptions, func(ctx context.Context, layerRequest *tg.AccountDeleteWebBrowserSettingsExceptionsRequest) (any, error) {
+		return &tg.AccountWebBrowserSettings{}, nil
+	})
+	registerRPC[*tg.AccountToggleWebBrowserSettingsExceptionRequest](d, tlprofile.SemanticMethodAccountToggleWebBrowserSettingsException, func(ctx context.Context, layerRequest *tg.AccountToggleWebBrowserSettingsExceptionRequest) (any, error) {
+		return &tg.Updates{}, nil
+	})
 	registerRPC[*tg.AccountGetNotifyExceptionsRequest](d, tlprofile.SemanticMethodAccountGetNotifyExceptions, func(ctx context.Context, layerRequest *tg.AccountGetNotifyExceptionsRequest) (any, error) {
 		return r.onAccountGetNotifyExceptions(ctx, layerRequest)
 	})
 	registerRPC[*tg.AccountGetAutoDownloadSettingsRequest](d, tlprofile.SemanticMethodAccountGetAutoDownloadSettings, func(ctx context.Context, layerRequest *tg.AccountGetAutoDownloadSettingsRequest) (any, error) {
-		return tdesktop.AutoDownloadSettings(), nil
+		return r.onAccountGetAutoDownloadSettings(ctx)
 	})
 	registerRPC[*tg.AccountSaveAutoDownloadSettingsRequest](d, tlprofile.SemanticMethodAccountSaveAutoDownloadSettings, func(ctx context.Context, req *tg.AccountSaveAutoDownloadSettingsRequest) (any, error) {
-		return true, nil
+		return r.onAccountSaveAutoDownloadSettings(ctx, req)
+	})
+	registerRPC[*tg.AccountGetAutoSaveSettingsRequest](d, tlprofile.SemanticMethodAccountGetAutoSaveSettings, func(ctx context.Context, layerRequest *tg.AccountGetAutoSaveSettingsRequest) (any, error) {
+		return r.onAccountGetAutoSaveSettings(ctx)
+	})
+	registerRPC[*tg.AccountSaveAutoSaveSettingsRequest](d, tlprofile.SemanticMethodAccountSaveAutoSaveSettings, func(ctx context.Context, req *tg.AccountSaveAutoSaveSettingsRequest) (any, error) {
+		return r.onAccountSaveAutoSaveSettings(ctx, req)
+	})
+	registerRPC[*tg.AccountDeleteAutoSaveExceptionsRequest](d, tlprofile.SemanticMethodAccountDeleteAutoSaveExceptions, func(ctx context.Context, layerRequest *tg.AccountDeleteAutoSaveExceptionsRequest) (any, error) {
+		return r.onAccountDeleteAutoSaveExceptions(ctx)
 	})
 	registerRPC[*tg.AccountSaveMusicRequest](d, tlprofile.SemanticMethodAccountSaveMusic, func(ctx context.Context, layerRequest *tg.AccountSaveMusicRequest) (any, error) {
 		return r.onAccountSaveMusic(ctx, layerRequest)
@@ -439,14 +408,13 @@ func (r *Router) registerAccount(d *tlprofile.Dispatcher) {
 			Hash)
 	})
 	registerRPC[*tg.AccountGetSavedRingtonesRequest](d, tlprofile.SemanticMethodAccountGetSavedRingtones, func(ctx context.Context, layerRequest *tg.AccountGetSavedRingtonesRequest) (any, error) {
-		hash := layerRequest.
-			Hash
-		_ = hash
-
-		if _, _, err := r.currentUserID(ctx); err != nil {
-			return nil, internalErr()
-		}
-		return &tg.AccountSavedRingtones{Hash: 0, Ringtones: []tg.DocumentClass{}}, nil
+		return r.onAccountGetSavedRingtones(ctx, layerRequest.Hash)
+	})
+	registerRPC[*tg.AccountSaveRingtoneRequest](d, tlprofile.SemanticMethodAccountSaveRingtone, func(ctx context.Context, req *tg.AccountSaveRingtoneRequest) (any, error) {
+		return r.onAccountSaveRingtone(ctx, req)
+	})
+	registerRPC[*tg.AccountUploadRingtoneRequest](d, tlprofile.SemanticMethodAccountUploadRingtone, func(ctx context.Context, req *tg.AccountUploadRingtoneRequest) (any, error) {
+		return r.onAccountUploadRingtone(ctx, req)
 	})
 	registerRPC[*tg.AccountGetAccountTTLRequest](d, tlprofile.SemanticMethodAccountGetAccountTTL, func(ctx context.Context, layerRequest *tg.AccountGetAccountTTLRequest) (any, error) {
 		return r.onAccountGetAccountTTL(ctx)
@@ -456,14 +424,10 @@ func (r *Router) registerAccount(d *tlprofile.Dispatcher) {
 			TTL)
 	})
 	registerRPC[*tg.AccountSetAuthorizationTTLRequest](d, tlprofile.SemanticMethodAccountSetAuthorizationTTL, func(ctx context.Context, layerRequest *tg.AccountSetAuthorizationTTLRequest) (any, error) {
-		authorizationttldays := layerRequest.
-			AuthorizationTTLDays
-		_ = authorizationttldays
-
-		return true, nil
+		return r.onAccountSetAuthorizationTTL(ctx, layerRequest.AuthorizationTTLDays)
 	})
 	registerRPC[*tg.AccountChangeAuthorizationSettingsRequest](d, tlprofile.SemanticMethodAccountChangeAuthorizationSettings, func(ctx context.Context, req *tg.AccountChangeAuthorizationSettingsRequest) (any, error) {
-		return true, nil
+		return r.onAccountChangeAuthorizationSettings(ctx, req)
 	})
 	registerRPC[*tg.AccountResetPasswordRequest](d, tlprofile.SemanticMethodAccountResetPassword, func(ctx context.Context, layerRequest *tg.AccountResetPasswordRequest) (any, error) {
 		return r.onAccountResetPassword(ctx)
@@ -478,63 +442,79 @@ func (r *Router) registerAccount(d *tlprofile.Dispatcher) {
 
 }
 
-// registerPushSession 把 token_type=7 的 registerDevice 登记为发起本次 RPC 的连接
-// （raw auth_key_id + session_id）的推送通道身份，见 mtprotoPushTokenType 与
-// PushSessionRegistrar。其它 token_type（FCM/APNs/…）本服务器不发外部推送，忽略。
-func (r *Router) registerPushSession(ctx context.Context, tokenType int, token string) {
-	if tokenType != mtprotoPushTokenType {
-		return
+// onAccountRegisterDevice stores the device's push token. It is a no-op that
+// still acks when no PushTokenStore is wired (push disabled), preserving the
+// pre-feature behaviour for ordinary deployments. A token is keyed by
+// (token_type, token) and reassigned to the caller, so a token that moved
+// between accounts is never pushed for the old one.
+func (r *Router) onAccountRegisterDevice(ctx context.Context, req *tg.AccountRegisterDeviceRequest) (bool, error) {
+	if r.deps.PushTokens == nil {
+		return true, nil
 	}
-	registrar, ok := r.deps.Sessions.(PushSessionRegistrar)
-	if !ok {
-		return
+	userID, authorized, err := r.currentUserID(ctx)
+	if err != nil {
+		return false, internalErr()
 	}
-	rawAuthKeyID, ok := RawAuthKeyIDFrom(ctx)
-	if !ok {
-		return
+	if !authorized || userID == 0 {
+		return false, authKeyUnregisteredErr()
 	}
-	sessionID, ok := SessionIDFrom(ctx)
-	if !ok {
-		return
+	if req == nil {
+		return false, tgerr400("TOKEN_EMPTY")
 	}
-	// token 上报的是客户端自己的 pushSessionId（ConnectionsManager.cpp 的
-	// to_string_uint64((uint64_t) pushSessionId)），理论上应与本次 RPC 所在的
-	// session_id 一致（registerDevice 走主连接发起，携带 push 连接自己的 session_id
-	// 作为 token）。以 token 解析出的 session_id 为准登记——若客户端将来在别的连接上
-	// 上报，仍能正确登记到「那条」连接，而不是发起 RPC 的这条。
-	if parsed, err := strconv.ParseInt(token, 10, 64); err == nil && parsed != 0 {
-		sessionID = parsed
+	token := strings.TrimSpace(req.Token)
+	if token == "" {
+		return false, tgerr400("TOKEN_EMPTY")
 	}
-	registrar.MarkPushSession(rawAuthKeyID, sessionID)
-	if r.log != nil {
-		r.log.Info("registered MTProto push session",
-			zap.String("auth_key_id", hex.EncodeToString(rawAuthKeyID[:])),
-			zap.Int64("push_session_id", sessionID),
-		)
+	if (req.TokenType == domain.PushTokenTypeAPNs || req.TokenType == domain.PushTokenTypeAPNsVoIP) &&
+		!domain.ValidAPNsDeviceToken(token) {
+		return false, tgerr400("TOKEN_INVALID")
 	}
+	if err := r.deps.PushTokens.UpsertPushToken(ctx, domain.PushToken{
+		UserID:     userID,
+		TokenType:  req.TokenType,
+		Token:      token,
+		Secret:     req.Secret,
+		AppSandbox: req.AppSandbox,
+		NoMuted:    req.NoMuted,
+		OtherUIDs:  req.OtherUIDs,
+		UpdatedAt:  r.clock.Now(),
+	}); err != nil {
+		return false, internalErr()
+	}
+	r.log.Info("push token registered",
+		zap.Int64("user_id", userID),
+		zap.Int("token_type", req.TokenType),
+		zap.Bool("has_secret", len(req.Secret) > 0),
+	)
+	return true, nil
 }
 
-// unregisterPushSession 撤销 registerPushSession 的登记。
-func (r *Router) unregisterPushSession(ctx context.Context, tokenType int, token string) {
-	if tokenType != mtprotoPushTokenType {
-		return
+// onAccountUnregisterDevice removes a token owned by the caller. It is a no-op
+// when no PushTokenStore is wired, and never removes another account's token.
+func (r *Router) onAccountUnregisterDevice(ctx context.Context, req *tg.AccountUnregisterDeviceRequest) (bool, error) {
+	if r.deps.PushTokens == nil {
+		return true, nil
 	}
-	registrar, ok := r.deps.Sessions.(PushSessionRegistrar)
-	if !ok {
-		return
+	userID, authorized, err := r.currentUserID(ctx)
+	if err != nil {
+		return false, internalErr()
 	}
-	rawAuthKeyID, ok := RawAuthKeyIDFrom(ctx)
-	if !ok {
-		return
+	if !authorized || userID == 0 {
+		return false, authKeyUnregisteredErr()
 	}
-	sessionID, ok := SessionIDFrom(ctx)
-	if !ok {
-		return
+	if req == nil {
+		return true, nil
 	}
-	if parsed, err := strconv.ParseInt(token, 10, 64); err == nil && parsed != 0 {
-		sessionID = parsed
+	token := strings.TrimSpace(req.Token)
+	if token == "" {
+		return true, nil
 	}
-	registrar.UnmarkPushSession(rawAuthKeyID, sessionID)
+	// A missing row is not an error: unregister is idempotent.
+	if _, err := r.deps.PushTokens.DeletePushToken(ctx, userID, req.TokenType, token); err != nil {
+		return false, internalErr()
+	}
+	r.log.Info("push token unregistered", zap.Int64("user_id", userID), zap.Int("token_type", req.TokenType))
+	return true, nil
 }
 
 func wallpaperReferenceLogFields(method string, input tg.InputWallPaperClass) []zap.Field {
@@ -625,7 +605,7 @@ func (r *Router) onAccountGetSavedMusicIDs(ctx context.Context, hash int64) (tg.
 
 func (r *Router) musicDocumentFromInput(ctx context.Context, input tg.InputDocumentClass) (domain.Document, error) {
 	in, ok := input.(*tg.InputDocument)
-	if !ok || in.ID == 0 || r.deps.Files == nil {
+	if !ok || in == nil || in.ID == 0 || r.deps.Files == nil {
 		return domain.Document{}, documentInvalidErr()
 	}
 	doc, found, err := r.deps.Files.GetDocument(ctx, in.ID)
@@ -653,14 +633,37 @@ func (r *Router) onAccountGetAuthorizations(ctx context.Context) (*tg.AccountAut
 	if r.deps.Auth == nil {
 		return tdesktop.Authorizations(), nil
 	}
-	authKeyID, _ := AuthKeyIDFrom(ctx)
+	authKeyID, hasAuthKeyID := AuthKeyIDFrom(ctx)
 	items, err := r.deps.Auth.ListAuthorizations(ctx, userID)
 	if err != nil {
 		return nil, internalErr()
 	}
-	out := &tg.AccountAuthorizations{Authorizations: make([]tg.Authorization, 0, len(items))}
+	settings, err := r.cachedAccountSettings(ctx, userID)
+	if err != nil {
+		return nil, internalErr()
+	}
+	accountDefaultTTLDays := settings.AuthorizationTTLDays
+	if accountDefaultTTLDays <= 0 {
+		accountDefaultTTLDays = domain.DefaultAccountSettings().AuthorizationTTLDays
+	}
+	authorizationTTLDays := accountDefaultTTLDays
+	if hasAuthKeyID {
+		for _, item := range items {
+			if item.AuthKeyID == authKeyID {
+				authorizationTTLDays = item.EffectiveTTLDays(settings.AuthorizationTTLDays)
+				break
+			}
+		}
+	}
+	out := &tg.AccountAuthorizations{
+		AuthorizationTTLDays: authorizationTTLDays,
+		Authorizations:       make([]tg.Authorization, 0, len(items)),
+	}
+	locations := r.resolveAuthorizationLocations(ctx, items)
+	now := int(r.clock.Now().Unix())
+	simBindAuthKey := r.simBindPrimaryAuthKey(ctx, userID)
 	for _, item := range items {
-		out.Authorizations = append(out.Authorizations, tgAuthorization(item, authKeyID, int(r.clock.Now().Unix())))
+		out.Authorizations = append(out.Authorizations, r.tgAuthorization(locations[item.IP], item, authKeyID, now, simBindAuthKey))
 	}
 	return out, nil
 }
@@ -682,8 +685,9 @@ func (r *Router) onAccountResetAuthorization(ctx context.Context, hash int64) (b
 	}
 	r.revokeAuthKeySessions(deleted.AuthKeyID)
 	_ = r.clearAuthKeyState(ctx, deleted.AuthKeyID)
-	// 撤销该设备的业务授权后，级联 discard 其绑定的活跃密聊并通知对端。
-	// 协议 auth key 必须保留，供客户端重连后取得 AUTH_KEY_UNREGISTERED。
+	// After revoking this device's business authorization, cascade-discard the active secret chats it
+	// is bound to and notify the peer. The protocol auth key must be kept so the client gets
+	// AUTH_KEY_UNREGISTERED after reconnecting.
 	r.discardSecretChatsForAuthKey(ctx, businessAuthKeyInt64(deleted.AuthKeyID), userID)
 	return true, nil
 }
@@ -748,8 +752,9 @@ func (r *Router) onAccountCancelPasswordEmail(ctx context.Context) (bool, error)
 	return true, nil
 }
 
-// onAccountSendVerifyEmailCode 处理 account.sendVerifyEmailCode：为登录邮箱的设置/变更
-// 发送邮箱验证码。loginChange 走已登录用户，loginSetup 走登录流程中的手机号 + phone_code_hash。
+// onAccountSendVerifyEmailCode handles account.sendVerifyEmailCode: it sends an email verification
+// code for setting/changing the login email. loginChange goes through a logged-in user; loginSetup
+// goes through the phone + phone_code_hash in the login flow.
 func (r *Router) onAccountSendVerifyEmailCode(ctx context.Context, req *tg.AccountSendVerifyEmailCodeRequest) (*tg.AccountSentEmailCode, error) {
 	if r.deps.Account == nil {
 		return nil, internalErr()
@@ -767,12 +772,18 @@ func (r *Router) onAccountSendVerifyEmailCode(ctx context.Context, req *tg.Accou
 		if userID == 0 {
 			return nil, authKeyUnregisteredErr()
 		}
+		if err := r.checkVerifyEmailCodeRateLimit(ctx, userID, email); err != nil {
+			return nil, err
+		}
 		pattern, length, err := r.deps.Account.SendLoginEmailCode(ctx, userID, "", "", email, false)
 		if err != nil {
 			return nil, passwordErr(err)
 		}
 		return &tg.AccountSentEmailCode{EmailPattern: pattern, Length: length}, nil
 	case *tg.EmailVerifyPurposeLoginSetup:
+		if err := r.checkVerifyEmailCodeRateLimit(ctx, 0, email); err != nil {
+			return nil, err
+		}
 		pattern, length, err := r.deps.Account.SendLoginEmailCode(ctx, 0, p.PhoneNumber, p.PhoneCodeHash, email, true)
 		if err != nil {
 			return nil, passwordErr(err)
@@ -783,11 +794,12 @@ func (r *Router) onAccountSendVerifyEmailCode(ctx context.Context, req *tg.Accou
 	}
 }
 
-// onAccountVerifyEmail 处理 account.verifyEmail：确认登录邮箱验证码。
-// loginChange（已登录）返回 emailVerified{email}；loginSetup（登录流程中）返回
-// emailVerifiedLogin{email, sent_code}。TDesktop 能消费嵌套 auth.sentCodeSuccess，
-// 直接进入注册/登录完成；DrKLO Android 12.8.1 该路径漏处理 sentCodeSuccess，
-// 临时降级为普通 emailCode sentCode，待 Android 补齐后移除。
+// onAccountVerifyEmail handles account.verifyEmail: it confirms the login-email verification code.
+// loginChange (logged in) returns emailVerified{email}; loginSetup (in the login flow) returns
+// emailVerifiedLogin{email, sent_code}. TDesktop can consume the nested auth.sentCodeSuccess and go
+// straight to sign-up/login completion; DrKLO Android 12.8.1 misses handling sentCodeSuccess on
+// this path, so it is temporarily downgraded to an ordinary emailCode sentCode, to be removed once
+// Android catches up.
 func (r *Router) onAccountVerifyEmail(ctx context.Context, req *tg.AccountVerifyEmailRequest) (tg.AccountEmailVerifiedClass, error) {
 	if r.deps.Account == nil {
 		return nil, internalErr()
@@ -837,7 +849,7 @@ func (r *Router) onAccountVerifyEmail(ctx context.Context, req *tg.AccountVerify
 	}
 }
 
-// onAccountGetPasskeys 列出当前用户的 passkey(管理页)。
+// onAccountGetPasskeys lists the current user's passkeys (management page).
 func (r *Router) onAccountGetPasskeys(ctx context.Context) (*tg.AccountPasskeys, error) {
 	if r.deps.Passkey == nil {
 		return &tg.AccountPasskeys{}, nil
@@ -853,7 +865,7 @@ func (r *Router) onAccountGetPasskeys(ctx context.Context) (*tg.AccountPasskeys,
 	return &tg.AccountPasskeys{Passkeys: tgPasskeys(creds)}, nil
 }
 
-// onAccountInitPasskeyRegistration 为已登录用户生成 passkey 注册选项(creation options)。
+// onAccountInitPasskeyRegistration generates passkey registration options (creation options) for a logged-in user.
 func (r *Router) onAccountInitPasskeyRegistration(ctx context.Context) (*tg.AccountPasskeyRegistrationOptions, error) {
 	if r.deps.Passkey == nil {
 		return nil, internalErr()
@@ -872,7 +884,7 @@ func (r *Router) onAccountInitPasskeyRegistration(ctx context.Context) (*tg.Acco
 	return &tg.AccountPasskeyRegistrationOptions{Options: tg.DataJSON{Data: string(options)}}, nil
 }
 
-// onAccountRegisterPasskey 验证注册 attestation 并持久化凭据。
+// onAccountRegisterPasskey verifies the registration attestation and persists the credential.
 func (r *Router) onAccountRegisterPasskey(ctx context.Context, credential tg.InputPasskeyCredentialPublicKey) (*tg.Passkey, error) {
 	if r.deps.Passkey == nil {
 		return nil, internalErr()
@@ -896,7 +908,7 @@ func (r *Router) onAccountRegisterPasskey(ctx context.Context, credential tg.Inp
 	return &pk, nil
 }
 
-// onAccountDeletePasskey 删除当前用户的某个 passkey。
+// onAccountDeletePasskey deletes one of the current user's passkeys.
 func (r *Router) onAccountDeletePasskey(ctx context.Context, id string) (bool, error) {
 	if r.deps.Passkey == nil {
 		return false, internalErr()
@@ -916,7 +928,7 @@ func (r *Router) onAccountDeletePasskey(ctx context.Context, id string) (bool, e
 	return deleted, nil
 }
 
-// passkeyDisplayName 取用户显示名(authenticator UI 用),失败回退空串。
+// passkeyDisplayName takes the user's display name (for the authenticator UI), falling back to an empty string on failure.
 func (r *Router) passkeyDisplayName(ctx context.Context, userID int64) string {
 	if r.deps.Users == nil {
 		return ""
@@ -1175,8 +1187,9 @@ func (r *Router) tgAccountPrivacyRules(ctx context.Context, viewerUserID int64, 
 	}
 	out := &tg.AccountPrivacyRules{
 		Rules: tgPrivacyRules(rules.Rules),
-		// viewer 可能把自己（inputUserSelf）写进隐私名单，须带 self 标志，否则下发的
-		// self=false user 会被 DrKLO putUsers 覆盖账号缓存。
+		// A viewer may write itself (inputUserSelf) into a privacy list, so it must carry the self
+		// flag; otherwise the sent self=false user would have DrKLO putUsers overwrite the account
+		// cache.
 		Users: tgUsersForViewer(viewerUserID, users),
 		Chats: []tg.ChatClass{},
 	}
@@ -1443,17 +1456,22 @@ type accountReactionSettingsService interface {
 	SetReactionsNotifySettings(ctx context.Context, userID int64, settings domain.ReactionsNotifySettings) (domain.AccountReactionSettings, error)
 }
 
-// accountSettingsService 是账号级单例设置（全局隐私/TTL/敏感内容/注册通知）持久化的
-// 可选扩展，由 *app/account.Service 实现。未接通时各 handler 回落历史回显默认。
+// accountSettingsService is the optional extension for persisting account-level singleton settings
+// (global privacy / TTL / sensitive content / signup notification), implemented by
+// *app/account.Service. When not wired, handlers fall back to the historical echoed defaults.
 type accountSettingsService interface {
 	GetAccountSettings(ctx context.Context, userID int64) (domain.AccountSettings, error)
 	SetGlobalPrivacy(ctx context.Context, userID int64, privacy domain.GlobalPrivacy) (domain.AccountSettings, error)
 	SetAccountTTL(ctx context.Context, userID int64, days int) (domain.AccountSettings, error)
 	SetSensitiveContent(ctx context.Context, userID int64, enabled bool) (domain.AccountSettings, error)
 	SetContactSignUpSilent(ctx context.Context, userID int64, silent bool) (domain.AccountSettings, error)
+	SaveAutoDownloadSettings(ctx context.Context, userID int64, low, high bool, preset domain.AutoDownloadPreset) (domain.AccountSettings, error)
+	SaveAutoSaveSettings(ctx context.Context, userID int64, users, chats, broadcasts bool, peer *domain.Peer, settings domain.AutoSaveSettings) (domain.AccountSettings, error)
+	DeleteAutoSaveExceptions(ctx context.Context, userID int64) (domain.AccountSettings, error)
+	SetAuthorizationTTL(ctx context.Context, userID int64, days int) (domain.AccountSettings, error)
 }
 
-// accountSettingsSvc 取账号设置服务（未接通返回 nil）。
+// accountSettingsSvc returns the account-settings service (nil when not wired).
 func (r *Router) accountSettingsSvc() (accountSettingsService, bool) {
 	svc, ok := r.deps.Account.(accountSettingsService)
 	return svc, ok
@@ -1507,9 +1525,9 @@ func domainGlobalPrivacy(settings tg.GlobalPrivacySettings) domain.GlobalPrivacy
 	return gp
 }
 
-// tgContentSettings 把敏感内容开关投影为 account.contentSettings。
-// SensitiveCanChange 恒置位：telesrv 不做地区年龄门控，客户端始终可切换
-// （直接赋值 flag-bool 字段，EncodeBare 自动 SetFlags）。
+// tgContentSettings projects the sensitive-content switch into account.contentSettings.
+// SensitiveCanChange is always set: telesrv does no region age-gating, so the client can always
+// toggle it (assign the flag-bool field directly; EncodeBare sets the flag automatically).
 func tgContentSettings(enabled bool) *tg.AccountContentSettings {
 	return &tg.AccountContentSettings{
 		SensitiveEnabled:   enabled,
@@ -1711,9 +1729,10 @@ func (r *Router) onAccountToggleUsername(ctx context.Context, req *tg.AccountTog
 	return true, nil
 }
 
-// onAccountUpdateBirthday 持久化资料页生日（account.updateBirthday）。birthday 缺省即清除；
-// 月/日/年非法返回 BIRTHDAY_INVALID。生日落在 userFull（按隐私 PrivacyKeyBirthday 对外裁剪）。
-// 写入后推 updateUser 信号给本人其它在线 session，促使已加载 full profile 的客户端重拉。
+// onAccountUpdateBirthday persists the profile-page birthday (account.updateBirthday). An omitted
+// birthday clears it; an invalid month/day/year returns BIRTHDAY_INVALID. The birthday lives in
+// userFull (trimmed externally by the PrivacyKeyBirthday privacy). After writing, push an updateUser
+// signal to the caller's other online sessions, prompting clients with a loaded full profile to re-fetch.
 func (r *Router) onAccountUpdateBirthday(ctx context.Context, req *tg.AccountUpdateBirthdayRequest) (bool, error) {
 	userID, _, err := r.currentUserID(ctx)
 	if err != nil {
@@ -1742,9 +1761,11 @@ func (r *Router) onAccountUpdateBirthday(ctx context.Context, req *tg.AccountUpd
 	return true, nil
 }
 
-// onAccountUpdatePersonalChannel 设置/清除资料页「个人频道」（account.updatePersonalChannel）。
-// inputChannelEmpty 清除；否则解析频道并要求调用者为其创建者/管理员（与官方 picker 取
-// getAdminedPublicChannels 一致）。频道与最新一帖在 getFullUser 时按 id 投影进 userFull + chats。
+// onAccountUpdatePersonalChannel sets/clears the profile-page "personal channel"
+// (account.updatePersonalChannel). inputChannelEmpty clears it; otherwise the channel is resolved
+// and the caller is required to be its creator/admin (consistent with the official picker's
+// getAdminedPublicChannels). The channel and its latest post are projected by id into userFull +
+// chats on getFullUser.
 func (r *Router) onAccountUpdatePersonalChannel(ctx context.Context, channel tg.InputChannelClass) (bool, error) {
 	userID, _, err := r.currentUserID(ctx)
 	if err != nil {
@@ -1790,7 +1811,7 @@ func (r *Router) onAccountUpdateEmojiStatus(ctx context.Context, status tg.Emoji
 	}
 	svc, ok := r.deps.Users.(UserPremiumService)
 	if !ok {
-		return true, nil // 服务未接通（精简测试装配）时保持旧 stub 语义
+		return true, nil // keep the old stub semantics when the service is not wired (minimal test setup)
 	}
 	value, err := r.domainUserEmojiStatus(ctx, userID, status)
 	if err != nil {
@@ -1864,17 +1885,39 @@ func (r *Router) domainUserEmojiStatus(ctx context.Context, userID int64, input 
 		}
 		return value, nil
 	case *tg.InputEmojiStatusCollectible:
-		// telesrv has no Star Gifts, so no account can ever own the collectible
-		// this would reference.
-		return domain.UserEmojiStatus{}, tgerr400("COLLECTIBLE_INVALID")
+		if r.deps.Gifts == nil || status.CollectibleID <= 0 {
+			return domain.UserEmojiStatus{}, tgerr400("COLLECTIBLE_INVALID")
+		}
+		gift, found, err := r.deps.Gifts.UniqueByID(ctx, status.CollectibleID)
+		if err != nil {
+			return domain.UserEmojiStatus{}, internalErr()
+		}
+		owner := domain.Peer{Type: domain.PeerTypeUser, ID: userID}
+		localWalletOwned, err := r.ownsLocalWalletStatusGift(ctx, userID, gift)
+		if err != nil {
+			return domain.UserEmojiStatus{}, internalErr()
+		}
+		if !found || gift.Burned || (!localWalletOwned && (gift.Owner != owner || gift.OwnerAddress != "")) {
+			return domain.UserEmojiStatus{}, tgerr400("COLLECTIBLE_INVALID")
+		}
+		collectible, valid := domain.CollectibleEmojiStatus(gift)
+		if !valid {
+			return domain.UserEmojiStatus{}, tgerr400("COLLECTIBLE_INVALID")
+		}
+		value := domain.UserEmojiStatus{DocumentID: collectible.DocumentID, Collectible: collectible}
+		if until, ok := status.GetUntil(); ok {
+			value.Until = until
+		}
+		if !value.Valid() {
+			return domain.UserEmojiStatus{}, tgerr400("COLLECTIBLE_INVALID")
+		}
+		return value, nil
 	default:
 		return domain.UserEmojiStatus{}, inputConstructorInvalidErr()
 	}
 }
 
-// onAccountUpdateColor 持久化当前用户的消息 accent 或资料页背景色。
-// 普通 peerColor 可清除（color flag absent）、可显式设置 color=0；collectible
-// 颜色依赖礼物资产模型，当前阶段按范围外能力拒绝并记录在兼容矩阵。
+// onAccountUpdateColor persists the current user's message accent or profile-page background color.
 func (r *Router) onAccountUpdateColor(ctx context.Context, req *tg.AccountUpdateColorRequest) (bool, error) {
 	if req == nil {
 		return false, inputConstructorInvalidErr()
@@ -1883,13 +1926,13 @@ func (r *Router) onAccountUpdateColor(ctx context.Context, req *tg.AccountUpdate
 	if err != nil {
 		return false, internalErr()
 	}
-	color, err := domainPeerColorFromAccountUpdate(req)
+	color, err := r.resolveAccountColor(ctx, userID, req)
 	if err != nil {
 		return false, err
 	}
 	svc, ok := r.deps.Users.(UserColorService)
 	if !ok {
-		return true, nil // 精简测试装配或旧 wiring 未接入时保持兼容 stub 语义。
+		return true, nil // keep the compatible stub semantics when the minimal test setup or old wiring is not connected.
 	}
 	u, err := svc.UpdateColor(ctx, userID, req.GetForProfile(), color)
 	if err != nil {
@@ -1904,6 +1947,33 @@ func (r *Router) onAccountUpdateColor(ctx context.Context, req *tg.AccountUpdate
 	return true, nil
 }
 
+func (r *Router) resolveAccountColor(ctx context.Context, userID int64, req *tg.AccountUpdateColorRequest) (domain.PeerColor, error) {
+	input, _ := req.GetColor()
+	selected, ok := input.(*tg.InputPeerColorCollectible)
+	if !ok {
+		return domainPeerColorFromAccountUpdate(req)
+	}
+	if req.GetForProfile() || selected.CollectibleID <= 0 || r.deps.Gifts == nil {
+		return domain.PeerColor{}, colorInvalidErr()
+	}
+	gift, found, err := r.deps.Gifts.UniqueByID(ctx, selected.CollectibleID)
+	if err != nil {
+		return domain.PeerColor{}, internalErr()
+	}
+	owner := domain.Peer{Type: domain.PeerTypeUser, ID: userID}
+	if !found || (gift.OwnerAddress == "" && gift.Owner != owner) || (gift.OwnerAddress != "" && gift.Host != owner) {
+		return domain.PeerColor{}, colorInvalidErr()
+	}
+	saved, found, err := r.deps.Gifts.GiftByID(ctx, gift.GiftID)
+	if err != nil {
+		return domain.PeerColor{}, internalErr()
+	}
+	palette := domain.GiftPeerColor(gift)
+	if !found || !saved.PeerColorAvailable || !palette.Valid() {
+		return domain.PeerColor{}, colorInvalidErr()
+	}
+	return domain.PeerColor{Collectible: palette}, nil
+}
 func domainPeerColorFromAccountUpdate(req *tg.AccountUpdateColorRequest) (domain.PeerColor, error) {
 	input, ok := req.GetColor()
 	if !ok {
@@ -1938,10 +2008,11 @@ func accountUpdateColorIDAllowed(forProfile bool, colorID int) bool {
 	return tdesktop.IsPeerColorID(colorID)
 }
 
-// onAccountGetDefaultEmojiStatuses 返回默认 emoji status 列表，与
-// inputStickerSetEmojiDefaultStatuses 系统集同源同序（选择器主体由该系统集
-// 经 messages.getStickerSet 填充，这里是顶部"默认状态"行）。资源未合成时回退
-// 空 stub，与其它 sticker 资源 RPC 的降级路径一致。
+// onAccountGetDefaultEmojiStatuses returns the default emoji status list, sharing the same source
+// and order as the inputStickerSetEmojiDefaultStatuses system set (the picker body is populated
+// from that system set via messages.getStickerSet, and this is the top "default statuses" row).
+// When the resource is not synthesized, fall back to an empty stub, consistent with the degraded
+// path of other sticker-resource RPCs.
 func (r *Router) onAccountGetDefaultEmojiStatuses(ctx context.Context, hash int64) (tg.AccountEmojiStatusesClass, error) {
 	if r.deps.Files == nil {
 		return tdesktop.DefaultEmojiStatuses(), nil
@@ -2020,7 +2091,50 @@ func (r *Router) pushSelfUserChangedUpdate(ctx context.Context, u domain.User) {
 	})
 }
 
-func tgAuthorization(a domain.Authorization, currentAuthKeyID [8]byte, now int) tg.Authorization {
+// authorizationLocationUnknown is the fallback text when neither the country nor the region can be resolved.
+//
+// The protocol layer has no counterpart to help.requestIpAddress, so geo attribution can only be
+// provided by the deployer; with no resolver, a resolver failure, or an upstream miss for this IP,
+// it must fall back to this rather than returning an empty string -- an empty string would make the
+// client render the location as a blank line, which is harder to explain than showing Unknown.
+const authorizationLocationUnknown = "Unknown"
+
+// authorizationLocationLookupTimeout bounds the total geo-resolution time in one session-list
+// request.
+//
+// Resolution is a pure display enhancement, and slowing down account.getAuthorizations has no
+// benefit, so it is capped: after the timeout the remaining addresses fall back to Unknown and the
+// list is returned as usual.
+const authorizationLocationLookupTimeout = 3 * time.Second
+
+// resolveAuthorizationLocations batch-resolves all IPs appearing in this session list.
+//
+// It must be batched: an upstream round trip takes ~0.7s and is heavily rate-limited, so resolving
+// one by one would multiply the cost by the device count. Returns nil when no resolver is injected
+// or the list has no IPs, and per-address lookups then naturally fall back to the placeholder text.
+func (r *Router) resolveAuthorizationLocations(ctx context.Context, items []domain.Authorization) map[string]geoip.Location {
+	if r.deps.GeoIP == nil || len(items) == 0 {
+		return nil
+	}
+	ips := make([]string, 0, len(items))
+	for _, item := range items {
+		// Blank addresses are skipped too: the resolver would judge them unparseable, but that would
+		// still be a pointless call, and the upstream quota cannot afford pointless calls.
+		if strings.TrimSpace(item.IP) != "" {
+			ips = append(ips, item.IP)
+		}
+	}
+	if len(ips) == 0 {
+		return nil
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, authorizationLocationLookupTimeout)
+	defer cancel()
+	return r.deps.GeoIP.Resolve(lookupCtx, ips)
+}
+
+// tgAuthorization converts a persisted authorization into a TL authorization. loc is batch-resolved
+// in advance by the caller, and degrades to the zero value -> Unknown when unavailable.
+func (r *Router) tgAuthorization(loc geoip.Location, a domain.Authorization, currentAuthKeyID [8]byte, now int, simBindAuthKey string) tg.Authorization {
 	created := int(a.CreatedAt.Unix())
 	if created == 0 {
 		created = now
@@ -2029,22 +2143,66 @@ func tgAuthorization(a domain.Authorization, currentAuthKeyID [8]byte, now int) 
 	if active == 0 {
 		active = created
 	}
-	return tg.Authorization{
-		Current:       a.AuthKeyID == currentAuthKeyID,
-		OfficialApp:   true,
-		Hash:          a.Hash,
-		DeviceModel:   branding.UserVisibleText(a.DeviceModel, ""),
-		Platform:      branding.UserVisibleClientPlatform(a.Platform),
-		SystemVersion: branding.UserVisibleText(a.SystemVersion, ""),
-		APIID:         a.APIID,
-		AppName:       branding.ClientAppName(a.Platform),
-		AppVersion:    branding.UserVisibleText(a.AppVersion, ""),
-		DateCreated:   created,
-		DateActive:    active,
-		IP:            a.IP,
-		Country:       "Unknown",
-		Region:        "Unknown",
+	out := tg.Authorization{
+		Current:                   a.AuthKeyID == currentAuthKeyID,
+		OfficialApp:               true,
+		PasswordPending:           a.PasswordPending,
+		EncryptedRequestsDisabled: a.EncryptedRequestsDisabled,
+		CallRequestsDisabled:      a.CallRequestsDisabled,
+		Unconfirmed:               a.Unconfirmed,
+		Hash:                      a.Hash,
+		DeviceModel:               branding.UserVisibleText(a.DeviceModel, ""),
+		Platform:                  branding.UserVisibleClientPlatform(a.Platform),
+		SystemVersion:             branding.UserVisibleText(a.SystemVersion, ""),
+		APIID:                     a.APIID,
+		AppName:                   branding.ClientAppName(a.Platform),
+		AppVersion:                branding.UserVisibleText(a.AppVersion, ""),
+		DateCreated:               created,
+		DateActive:                active,
+		IP:                        a.IP,
+		Country:                   authorizationLocationText(loc.Country),
+		Region:                    authorizationLocationText(loc.Region),
 	}
+	// sim_bind_primary (Layer 237) marks the session that bound the account's
+	// primary SIM. Historical profiles drop the optional flag.
+	if simBindAuthKey != "" && hex.EncodeToString(a.AuthKeyID[:]) == simBindAuthKey {
+		out.SetSimBindPrimary(true)
+	}
+	return out
+}
+
+// simBindPrimaryAuthKey returns the hex auth-key id of the session that bound the
+// account's primary SIM, or "" when unbound. It is empty without a SIM-bind
+// service, when the state is unavailable, or once the binding is weak (a reported
+// SIM change means the recorded session no longer holds a trusted primary bind).
+func (r *Router) simBindPrimaryAuthKey(ctx context.Context, userID int64) string {
+	if r.deps.SIMBind == nil || !r.deps.SIMBind.ProjectPrimary() {
+		// The projection is opt-in; without it the stored bind is never advertised,
+		// so disabling TELESRV_SIM_BIND_PROJECT_PRIMARY stops the flag immediately.
+		return ""
+	}
+	state, err := r.deps.SIMBind.GetState(ctx, userID)
+	if err != nil {
+		// Fail closed: without the state we cannot assert the primary flag, so it
+		// is dropped for this response (logged so the failure is observable).
+		r.log.Warn("load sim-bind state for authorization projection failed",
+			zap.Int64("user_id", userID), zap.Error(err))
+		return ""
+	}
+	if !state.Bound || !state.Primary || state.Weak {
+		return ""
+	}
+	return state.PrimaryAuthKey
+}
+
+// authorizationLocationText collapses empty values into the placeholder text. Upstream returns an
+// empty country_name/city for an IP it cannot find, and that is "not found", not "this IP has no
+// country".
+func authorizationLocationText(value string) string {
+	if trimmed := strings.TrimSpace(value); trimmed != "" {
+		return trimmed
+	}
+	return authorizationLocationUnknown
 }
 
 func (r *Router) onAccountGetDefaultProfilePhotoEmojis(ctx context.Context, hash int64) (tg.EmojiListClass, error) {

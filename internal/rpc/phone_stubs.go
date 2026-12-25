@@ -7,30 +7,35 @@ import (
 	"github.com/owpengram/owpengram-td/tlprofile"
 )
 
-// 群通话范围外入口的被动 stub（防点崩）。未列出的 phone.*（conference 族 /
-// 通话内消息族 / scheduled / RTMP）走 router fallback：400/500 NOT_IMPLEMENTED +
-// 兼容矩阵日志，客户端不断连。
+// Passive stubs for entry points outside group-call scope (to prevent crashes on tap). Unlisted
+// phone.* (the conference family / in-call message family / scheduled / RTMP) go through the router
+// fallback: 400/500 NOT_IMPLEMENTED + a compatibility-matrix log, without disconnecting the client.
 func (r *Router) registerPhoneStubs(d *tlprofile.Dispatcher) {
 	registerRPC[
-	// 入会身份候选：真实实现见 phone_group_call.go（self + admin 的频道身份）。
+	// Join-identity candidates: see phone_group_call.go for the real implementation (self + the
+	// admin's channel identity).
 	*tg.PhoneGetGroupCallJoinAsRequest](d, tlprofile.SemanticMethodPhoneGetGroupCallJoinAs, func(ctx context.
-		// default join-as 偏好持久化仍是 stub（chatFull.groupcall_default_join_as 不回填）。
+		// Persisting the default join-as preference is still a stub
+		// (chatFull.groupcall_default_join_as is not backfilled).
 		Context, layerRequest *tg.PhoneGetGroupCallJoinAsRequest) (any, error) {
 		return r.onPhoneGetGroupCallJoinAs(ctx, layerRequest.
 			Peer)
 	})
 	registerRPC[*tg.PhoneSaveDefaultGroupCallJoinAsRequest](d, tlprofile.SemanticMethodPhoneSaveDefaultGroupCallJoinAs, func(ctx context.Context, req *tg.PhoneSaveDefaultGroupCallJoinAsRequest) (any, error) {
-		return true, nil
+		return r.onPhoneSaveDefaultGroupCallJoinAs(ctx, req)
+	})
+	registerRPC[*tg.PhoneToggleGroupCallRecordRequest](d, tlprofile.SemanticMethodPhoneToggleGroupCallRecord, func(ctx context.Context, req *tg.PhoneToggleGroupCallRecordRequest) (any, error) {
+		return r.onPhoneToggleGroupCallRecord(ctx, req)
+	})
+	registerRPC[*tg.PhoneSaveDefaultSendAsRequest](d, tlprofile.SemanticMethodPhoneSaveDefaultSendAs, func(ctx context.Context, req *tg.PhoneSaveDefaultSendAsRequest) (any, error) {
+		return r.onPhoneSaveDefaultSendAs(ctx, req)
+	})
+	registerRPC[*tg.PhoneGetGroupCallStarsRequest](d, tlprofile.SemanticMethodPhoneGetGroupCallStars, func(ctx context.Context, req *tg.PhoneGetGroupCallStarsRequest) (any, error) {
+		return r.onPhoneGetGroupCallStars(ctx, req)
 	})
 	registerRPC[
 
-	// 录制范围外：客户端只看 record_start_date（恒不下发），打发掉即可。
-	*tg.PhoneToggleGroupCallRecordRequest](d, tlprofile.SemanticMethodPhoneToggleGroupCallRecord, func(ctx context.Context, req *tg.PhoneToggleGroupCallRecordRequest) (any, error) {
-		return tgEmptyUpdates(int(r.clock.Now().Unix())), nil
-	})
-	registerRPC[
-
-	// RTMP 直播（Live Stream）：真实 handler 见 phone_group_call_rtmp.go。
+	// RTMP livestream (Live Stream): see phone_group_call_rtmp.go for the real handler.
 	*tg.PhoneGetGroupCallStreamChannelsRequest](d, tlprofile.SemanticMethodPhoneGetGroupCallStreamChannels, func(ctx context.Context, layerRequest *tg.PhoneGetGroupCallStreamChannelsRequest) (any, error) {
 		return r.onPhoneGetGroupCallStreamChannels(ctx, layerRequest.
 			Call)

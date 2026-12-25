@@ -1,12 +1,12 @@
 import {
-  Activity,
-  AlertTriangle,
-  BadgeCheck,
-  Bot,
+  ArrowDownToLine,
+  ArrowRight,
+  ArrowUpFromLine,
+  ChevronRight,
   Cpu,
   Database,
-  Film,
-  Flag,
+  FaceRobot,
+  Gear,
   HardDrive,
   MemoryStick,
   Radio,
@@ -18,9 +18,22 @@ import {
 } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { api } from "../api";
+import { ActionButton } from "../components/ActionButton";
+import { AddServerLinkModal } from "../components/AddServerLinkModal";
+import { useServerUpdate } from "../components/pageHeader";
+import { RestartOverlay, useAdminRestartWatcher } from "./ServerSettingsPage";
+import { BarLineChart, Meter, Sparkline } from "../components/charts";
 import { Alert } from "../components/ui";
-import { useI18n, type TFunction } from "../i18n";
+import { cacheGet, cacheKeys, cacheSet } from "../lib/cache";
 import { formatBytes, formatQuantity } from "../lib/format";
+import {
+  permissionBotsRead,
+  permissionBroadcastsRead,
+  permissionModerationReview,
+  permissionServerManage,
+  permissionVerificationReview,
+  useCan
+} from "../permissions";
 import type { Navigate } from "../routing";
 import type { DashboardResponse, StorageStatsResponse } from "../types";
 import { StatsCharts, StatsEconomy, useStats } from "./StatisticsPanel";
@@ -40,36 +53,89 @@ import { withBase } from "../lib/base";
 // phone there is no honest way to fit this, and pinning the viewport height
 // would only trade page scroll for squeezed charts.
 export function Dashboard({ navigate }: { navigate: Navigate }) {
-  const { t } = useI18n();
-  const [data, setData] = useState<DashboardResponse | null>(null);
+  // Both seeded from this session's last values, so the overview opens on
+  // numbers; the server answers both from memory too (statscache.go).
+  const [data, setData] = useState<DashboardResponse | null>(() => cacheGet<DashboardResponse>(cacheKeys.dashboard) ?? null);
+  const [activity, setActivity] = useState<DashboardActivity | null>(
+    () => cacheGet<DashboardActivity>(cacheKeys.dashboardActivity) ?? null
+  );
   const [error, setError] = useState("");
   const [nonce, setNonce] = useState(0);
   const stats = useStats();
 
   useEffect(() => {
+    if (!canServer) return;
     let cancelled = false;
-    async function load() {
+    async function checkCommits() {
       try {
-        const res = await api.dashboard();
-        if (!cancelled) {
-          setData(res);
-          setError("");
-        }
-      } catch (err) {
-        if (!cancelled) setError(err instanceof Error ? err.message : t("dashboard.loadError"));
+        const result = await api.checkServerUpdates();
+        if (!cancelled) setCommitsBehind(result.commits_behind);
+      } catch {
+        // No git checkout (an archive install) or no network: nothing to show.
       }
     }
-    void load();
-    const timer = window.setInterval(() => void load(), 15000);
+    void checkCommits();
+    const timer = window.setInterval(() => void checkCommits(), 10 * 60 * 1000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
   }, [t, nonce]);
 
+  useEffect(() => {
+    let cancelled = false;
+    // The two load independently: counts and host load are cheap and come
+    // back first; the history may take longer and must not hold them up.
+    async function loadCounts() {
+      try {
+        const res = await api.dashboard();
+        cacheSet(cacheKeys.dashboard, res);
+        if (!cancelled) setData(res);
+      } catch (err) {
+        if (!cancelled) setError(err instanceof Error ? err.message : "Failed to load the overview");
+      }
+    }
+    async function loadActivity() {
+      try {
+        const res = await api.dashboardActivity();
+        cacheSet(cacheKeys.dashboardActivity, res);
+        if (!cancelled) setActivity(res);
+      } catch {
+        // The chart just stays empty; the counts above are what matter most.
+      }
+    }
+    void loadCounts();
+    void loadActivity();
+    // Host load and online count are worth watching live; history is per day.
+    const fast = window.setInterval(() => void loadCounts(), 5000);
+    const slow = window.setInterval(() => void loadActivity(), 120000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(fast);
+      window.clearInterval(slow);
+    };
+  }, []);
+
+  // The polled overview has the freshest answer; the session's copy is from sign-in.
+  const update = data?.update ?? session.update;
   const counts = data?.counts;
   const storage = data?.storage;
   const host = data?.host;
+  const history = data?.host_history ?? [];
+  const days = activity?.days ?? [];
+
+  const newUsers30 = days.reduce((sum, d) => sum + d.new_users, 0);
+  const messages30 = days.reduce((sum, d) => sum + d.messages, 0);
+  const messagesToday = days.length ? days[days.length - 1].messages : undefined;
+  const chartData = useMemo(
+    () => days.map((d) => ({ key: d.date, label: shortDay(d.date), bar: d.messages, line: d.new_users })),
+    [days]
+  );
+
+  const memPct = host?.Ready && host.MemTotalBytes > 0 ? (host.MemUsedBytes / host.MemTotalBytes) * 100 : 0;
+  const diskUsedPct =
+    host?.Ready && host.DiskReady && host.DiskTotalBytes > 0 ? ((host.DiskTotalBytes - host.DiskFreeBytes) / host.DiskTotalBytes) * 100 : 0;
+  const pending = (counts?.PendingReports ?? 0) + (counts?.PendingVerifications ?? 0);
 
   return (
     <div className="overview">
@@ -235,7 +301,6 @@ function StatTile({
   href,
   navigate
 }: {
-  icon: ReactNode;
   label: string;
   value: string;
   sub?: string;
@@ -274,24 +339,8 @@ function StatTile({
   return <div className={`${boxClass}${toneClass}`}>{body}</div>;
 }
 
-function UsageTile({
-  icon,
-  label,
-  percent,
-  valueText,
-  sub,
-  warnAbove = 90
-}: {
-  icon: ReactNode;
-  label: string;
-  percent?: number;
-  valueText: string;
-  sub?: string;
-  warnAbove?: number;
-}) {
-  const clamped = percent === undefined ? 0 : Math.max(0, Math.min(100, percent));
-  const tone: Tone = percent === undefined ? "neutral" : percent >= warnAbove ? "danger" : percent >= warnAbove - 15 ? "warn" : "neutral";
-  const toneClass = tone === "neutral" ? "" : ` ${tone}`;
+function AttentionRow({ icon, label, count, onOpen }: { icon: ReactNode; label: string; count?: number; onOpen: () => void }) {
+  const waiting = (count ?? 0) > 0;
   return (
     <div className={`stat-tile stat-tile--compact${toneClass}`}>
       <div className="stat-tile-head">

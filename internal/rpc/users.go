@@ -3,6 +3,7 @@ package rpc
 import (
 	"context"
 	"errors"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/owpengram/owpengram-td/tg"
@@ -16,7 +17,7 @@ import (
 const maxSavedMusicLimit = 100
 const maxRequirementsToContactUsers = 100
 
-// registerUsers 注册 users.* RPC handler。
+// registerUsers registers the users.* RPC handlers.
 func (r *Router) registerUsers(d *tlprofile.Dispatcher) {
 	registerRPC[*tg.UsersGetUsersRequest](d, tlprofile.SemanticMethodUsersGetUsers, func(ctx context.Context, layerRequest *tg.UsersGetUsersRequest) (any, error) {
 		return r.onUsersGetUsers(ctx, layerRequest.
@@ -30,7 +31,11 @@ func (r *Router) registerUsers(d *tlprofile.Dispatcher) {
 		return r.onUsersGetRequirementsToContact(ctx, layerRequest.
 			ID)
 	})
-	registerRPC[*tg.UsersGetSavedMusicRequest](d, tlprofile.SemanticMethodUsersGetSavedMusic, func(ctx context.Context, layerRequest *tg.UsersGetSavedMusicRequest) (any, error) {
+	registerRPC[*tg.UsersGetSavedMusicRequest](d, tlprofile.SemanticMethodUsersGetSavedMusic, func(ctx context.Context, layerRequest *tg.UsersGetSavedMusicRequest) (
+
+		// onUsersGetUsers handles users.getUsers: supports self and known user peers
+		// (including the 777000 official account).
+		any, error) {
 		return r.onUsersGetSavedMusic(ctx, layerRequest)
 	})
 	registerRPC[*tg.UsersGetSavedMusicByIDRequest](d, tlprofile.SemanticMethodUsersGetSavedMusicByID, func(ctx context.Context, layerRequest *tg.UsersGetSavedMusicByIDRequest) (any, error) {
@@ -115,8 +120,9 @@ func (r *Router) onUsersGetUsers(ctx context.Context, ids []tg.InputUserClass) (
 		if !found || (in.accessHash != 0 && in.accessHash != u.AccessHash) {
 			continue
 		}
-		// 客户端也可能用显式自己 ID（非 inputUserSelf）请求；同样须带 self 标志，
-		// 否则 self=false 的自己 user 会污染 DrKLO 账号缓存（Saved Messages 变身）。
+		// The client may also request with an explicit own ID (not inputUserSelf); it must
+		// likewise carry the self flag, or a self=false own user would pollute the DrKLO
+		// account cache (turning Saved Messages into a normal chat).
 		if u.ID == currentUserID {
 			out = append(out, r.tgSelfUser(u))
 			continue
@@ -181,11 +187,17 @@ func (r *Router) onUsersGetFullUser(ctx context.Context, id tg.InputUserClass) (
 		if err := r.applyTranslationDisabledToUserFull(ctx, currentUserID, u.ID, &full); err != nil {
 			return nil, err
 		}
+		r.applyUserFullBotInfo(ctx, u, &full)
 		r.applyStoriesPinnedAvailableToUserFull(ctx, currentUserID, u.ID, &full)
 		r.applyNotifySettingsToUserFull(ctx, currentUserID, u.ID, &full)
 		r.applyBotVerificationToUserFull(ctx, u.ID, &full)
 		applyPrivateContactRestrictionToUserFull(&full, contactRestriction)
 		chats := r.applyPersonalChannelToUserFull(ctx, currentUserID, u.PersonalChannelID, &full)
+		if currentUserID == u.ID && r.deps.LocalWalletCards != nil && !u.Bot && !domain.IsSystemUserID(u.ID) {
+			if card, ok := r.walletCardForUser(ctx, u.ID); ok {
+				full.SetWalletCard(card)
+			}
+		}
 		return &tg.UsersUserFull{
 			FullUser: full,
 			Users:    []tg.UserClass{user},
@@ -206,6 +218,7 @@ func (r *Router) onUsersGetFullUser(ctx context.Context, id tg.InputUserClass) (
 	if err := r.applyTranslationDisabledToUserFull(ctx, currentUserID, u.ID, &full); err != nil {
 		return nil, err
 	}
+	r.applyUserFullBotInfo(ctx, u, &full)
 	r.applyStoriesPinnedAvailableToUserFull(ctx, currentUserID, u.ID, &full)
 	r.applyNotifySettingsToUserFull(ctx, currentUserID, u.ID, &full)
 	// Deliberately after StoreIfEpoch, like applyPersonalChannelToUserFull: the mark
@@ -214,6 +227,11 @@ func (r *Router) onUsersGetFullUser(ctx context.Context, id tg.InputUserClass) (
 	r.applyBotVerificationToUserFull(ctx, u.ID, &full)
 	applyPrivateContactRestrictionToUserFull(&full, contactRestriction)
 	chats := r.applyPersonalChannelToUserFull(ctx, currentUserID, u.PersonalChannelID, &full)
+	if currentUserID == u.ID && r.deps.LocalWalletCards != nil && !u.Bot && !domain.IsSystemUserID(u.ID) {
+		if card, ok := r.walletCardForUser(ctx, u.ID); ok {
+			full.SetWalletCard(card)
+		}
+	}
 	return &tg.UsersUserFull{
 		FullUser: full,
 		Users:    []tg.UserClass{user},
@@ -316,11 +334,25 @@ func (r *Router) buildUserFullProjection(ctx context.Context, currentUserID int6
 	if !visibility[domain.PrivacyKeyAbout] {
 		about = ""
 	}
+	// SCAM/FAKE: the warning is server-authored, so it rides the same privacy
+	// gate as the owner's own text -- a viewer without About access sees the
+	// mark's badge only, never the injected sentence. Prepended, never stored:
+	// the warning lives in this projection alone (domain.ModerationProfileWarning).
+	//
+	// Skipped for the owner's own view: clients prefill the bio editor from this
+	// same About, so injecting the line there would put our warning into the box
+	// the owner is about to edit (and it would come back through updateProfile).
+	if u.ID != currentUserID && visibility[domain.PrivacyKeyAbout] {
+		about = domain.ModerationProfileWarning(u.Scam, u.Fake, about)
+	}
 	full := tg.UserFull{
 		ID:             u.ID,
 		About:          about,
 		Settings:       tg.PeerSettings{},
 		NotifySettings: *tdesktop.NotifySettings(),
+	}
+	if tab, ok := r.mainTabFor(ctx, domain.Peer{Type: domain.PeerTypeUser, ID: u.ID}); ok {
+		full.SetMainTab(tab)
 	}
 	if u.ID != currentUserID {
 		if svc, ok := r.deps.Messages.(PrivateNoForwardsService); ok {
@@ -333,11 +365,10 @@ func (r *Router) buildUserFullProjection(ctx context.Context, currentUserID int6
 			full.SetNoforwardsPeerEnabled(peerEnabled)
 		}
 	}
-	// 通话入口：客户端不见 phone_calls_available=true 不显示通话按钮（P1 前置项）。
-	// phone_calls_private 标记对端禁 P2P（p2p_allowed 真值在通话确认时另行计算）。
-	// Built-in service accounts (777000 and the like) have nobody on the other end,
-	// so they never offer a call, whatever the privacy rules would allow.
-	if !u.Bot && u.ID != currentUserID && !domain.IsSystemUserID(u.ID) {
+	// Call entry point: without phone_calls_available=true the client does not show the
+	// call button (a P1 prerequisite). phone_calls_private marks the peer as P2P-disabled
+	// (the true p2p_allowed value is computed separately at call confirmation).
+	if !u.Bot && u.ID != currentUserID {
 		callsAllowed := visibility[domain.PrivacyKeyPhoneCall]
 		p2pAllowed := visibility[domain.PrivacyKeyPhoneP2P]
 		voiceAllowed := visibility[domain.PrivacyKeyVoiceMessages]
@@ -347,7 +378,13 @@ func (r *Router) buildUserFullProjection(ctx context.Context, currentUserID int6
 		full.VoiceMessagesForbidden = !voiceAllowed
 	}
 	if u.Bot {
-		full.SetBotInfo(r.tgBotInfo(ctx, u))
+		// Layer 235 bot profile widget (botProfileWidget) with the viewer's own
+		// chat_data. Invalidation on edit clears the per-target projection entries.
+		// bot_info itself is applied at the response boundary because its command
+		// list depends on the requesting client's language and chat scope.
+		if widget, ok := r.profileWidgetForViewer(ctx, currentUserID, u.ID); ok {
+			full.SetBotProfileWidget(widget)
+		}
 	}
 	if r.deps.Dialogs != nil && u.ID != currentUserID {
 		list, err := r.deps.Dialogs.GetPeerDialogs(ctx, currentUserID, []domain.Peer{{Type: domain.PeerTypeUser, ID: u.ID}})
@@ -394,8 +431,9 @@ func (r *Router) buildUserFullProjection(ctx context.Context, currentUserID int6
 		}
 	}
 	if r.deps.Messages != nil {
-		// 置顶发现链路：userFull.pinned_msg_id 是该私聊（含 Saved
-		// Messages）当前最顶置顶；客户端凭此触发 filterPinned 搜索。
+		// Pin-discovery chain: userFull.pinned_msg_id is the current top pin of this
+		// private chat (including Saved Messages); the client uses it to trigger a
+		// filterPinned search.
 		pinnedList, err := r.deps.Messages.Search(ctx, currentUserID, domain.MessageFilter{
 			HasPeer:    true,
 			Peer:       domain.Peer{Type: domain.PeerTypeUser, ID: u.ID},
@@ -408,7 +446,8 @@ func (r *Router) buildUserFullProjection(ctx context.Context, currentUserID int6
 		if len(pinnedList.Messages) > 0 {
 			full.SetPinnedMsgID(pinnedList.Messages[0].ID)
 		}
-		// 私聊双方恒可置顶（官方对 user peer 置位 can_pin_message）。
+		// Both sides of a private chat can always pin (the official server sets
+		// can_pin_message for a user peer).
 		full.SetCanPinMessage(true)
 	}
 	if r.deps.Channels != nil && u.ID != currentUserID {
@@ -423,44 +462,43 @@ func (r *Router) buildUserFullProjection(ctx context.Context, currentUserID int6
 		}
 		full.CommonChatsCount = common.Count
 	}
-	// 屏蔽 premium 礼物赠送：telesrv 未实现 payments.getPremiumGiftCodeOptions，
-	// DrKLO GiftSheet 对个人送礼时总会渲染一个「Gift Premium」区段（fillItems:918），
-	// premiumTiers 永远空 → 卡死成三个 flicker 占位骨架。设 disallow_premium_gifts=true
-	// 会让该区段整体隐藏（GiftSheet:918 gate），而 star gift 礼物墙不受影响。
-	// 仅对「他人视角」下发：送礼给自己时该区段本就被 !self 排除（无占位），故 self 投影
-	// 保持干净，避免用户自己的礼物隐私设置里「接收 premium 礼物」被显示为关闭。
-	// 务必只设这一个 flag——四个 disallow 全置会触发 GiftSheet:788 整个送礼弹窗自动 dismiss。
-	if u.ID != currentUserID {
-		var disallow tg.DisallowedGiftsSettings
-		disallow.SetDisallowPremiumGifts(true)
-		full.SetDisallowedGifts(disallow)
+	// Star gift count: the client gates the profile Gifts section/tab on
+	// stargifts_count>0 (DrKLO ProfileActivity:10497 / TDesktop data_user.cpp:924), so
+	// without it the received gifts are not shown on the profile. Counts the gifts
+	// displayed on the profile (not converted, not hidden).
+	if r.deps.Gifts != nil {
+		if n, err := r.deps.Gifts.CountSaved(ctx, domain.Peer{Type: domain.PeerTypeUser, ID: u.ID}); err == nil && n > 0 {
+			full.SetStargiftsCount(n)
+		}
 	}
-	// 生日（account.updateBirthday）：落 userFull.birthday，按 PrivacyKeyBirthday 对他人裁剪，
-	// 本人恒可见。
+	if svc, ok := r.accountSettingsSvc(); ok {
+		settings, err := svc.GetAccountSettings(ctx, u.ID)
+		if err != nil {
+			return tg.UserFull{}, internalErr()
+		}
+		gifts := settings.GlobalPrivacy.DisallowedGifts
+		if !gifts.Zero() {
+			full.SetDisallowedGifts(tg.DisallowedGiftsSettings{
+				DisallowUnlimitedStargifts:    gifts.UnlimitedStargifts,
+				DisallowLimitedStargifts:      gifts.LimitedStargifts,
+				DisallowUniqueStargifts:       gifts.UniqueStargifts,
+				DisallowPremiumGifts:          gifts.PremiumGifts,
+				DisallowStargiftsFromChannels: gifts.StargiftsFromChannel,
+			})
+		}
+	}
+	// Birthday (account.updateBirthday): stored in userFull.birthday, trimmed for others
+	// per PrivacyKeyBirthday, and always visible to the user themself.
 	if u.Birthday.IsSet() {
 		if visibility[domain.PrivacyKeyBirthday] {
 			full.SetBirthday(tgBirthday(u.Birthday))
 		}
 	}
 	r.applyAccountRatingToUserFull(ctx, currentUserID, u, &full)
-	// stargifts_count gates the client's own gift-showcase section on a
-	// profile (DrKLO ProfileActivity renders it only when this is nonzero) --
-	// without it, a real, correctly stored saved gift stays invisible even
-	// though payments.getSavedStarGifts would answer it directly. Shown to
-	// every viewer, self included, same as the real protocol: a StarGift wall
-	// is not privacy-gated.
-	if r.deps.Gifts != nil {
-		page, err := r.deps.Gifts.ListSaved(ctx, domain.Peer{Type: domain.PeerTypeUser, ID: u.ID}, true, "", 1)
-		if err != nil {
-			return tg.UserFull{}, internalErr()
-		}
-		if page.Count > 0 {
-			full.SetStargiftsCount(page.Count)
-		}
-	}
-	// 个人频道（account.updatePersonalChannel）不在此落地：它按 viewer 实时解析，作为缓存后的
-	// overlay 处理（applyPersonalChannelToUserFull），避免烤进 per-(viewer,target) 投影缓存以及
-	// build/chats 两次解析同一频道。
+	// The personal channel (account.updatePersonalChannel) is not set here: it is
+	// resolved live per viewer, handled as a post-cache overlay
+	// (applyPersonalChannelToUserFull), avoiding baking it into the per-(viewer,target)
+	// projection cache and resolving the same channel twice in build/chats.
 	return full, nil
 }
 
@@ -555,7 +593,53 @@ func (r *Router) userFullPrivacyVisibility(ctx context.Context, viewerUserID, ow
 	return out, nil
 }
 
-// tgBirthday 把 domain 生日转 tg.Birthday（Year 可选，0 表示不含年份）。
+// applyAccountRatingToUserFull projects gramsrv's stored composite rating through
+// the rating fields official clients already render. This is a gramsrv policy
+// score, not a promise that its inputs or thresholds match Telegram's service.
+//
+// The projection is built inside the existing per-(viewer,target) UserFull
+// cache. Therefore a cache miss adds at most one primary-key read and a cache hit
+// adds none. Recompute and writes remain exclusively in the bounded background
+// worker/admin paths.
+func (r *Router) applyAccountRatingToUserFull(ctx context.Context, viewerUserID int64, target domain.User, full *tg.UserFull) {
+	targetUserID := target.ID
+	if r.deps.AccountRatings == nil || full == nil || !domain.RatableAccount(targetUserID, target.Bot) {
+		return
+	}
+	rating, err := r.deps.AccountRatings.Rating(ctx, targetUserID)
+	if err != nil {
+		// Missing, disabled and temporarily unavailable projections all preserve
+		// the legacy wire shape instead of failing the surrounding profile read.
+		return
+	}
+	full.SetStarsRating(tgAccountRatingLevel(rating.LevelSnapshot()))
+	if viewerUserID == 0 || viewerUserID != targetUserID {
+		return
+	}
+	pending, ok := rating.PendingLevel()
+	if !ok {
+		return
+	}
+	full.SetStarsMyPendingRating(tgAccountRatingLevel(pending))
+	full.SetStarsMyPendingRatingDate(int(rating.PendingDate.Unix()))
+}
+
+// tgAccountRatingLevel maps the local level snapshot onto starsRating#1b0e4f07.
+// next_level_stars remains absent at the configured maximum local level.
+func tgAccountRatingLevel(in domain.AccountRatingLevel) tg.StarsRating {
+	out := tg.StarsRating{
+		Level:             in.Level,
+		CurrentLevelStars: in.CurrentLevelStars,
+		Stars:             in.Stars,
+	}
+	if in.HasNextLevelStars {
+		out.SetNextLevelStars(in.NextLevelStars)
+	}
+	return out
+}
+
+// tgBirthday converts a domain birthday to tg.Birthday (Year is optional; 0 means no
+// year).
 func tgBirthday(b domain.Birthday) tg.Birthday {
 	out := tg.Birthday{Day: b.Day, Month: b.Month}
 	if b.Year != 0 {
@@ -564,10 +648,13 @@ func tgBirthday(b domain.Birthday) tg.Birthday {
 	return out
 }
 
-// applyPersonalChannelToUserFull 一次解析资料页个人频道：设 personal_channel_id + 最新一帖 id
-// 到 userFull，并返回频道对象供响应 chats；频道不可解析/已删则不下发。放在 userFull 投影缓存
-// 之后做（与 notify/stories overlay 同构）：个人频道可访问性随 viewer 变化须实时解析，且避免
-// build（缓存 miss）与 chats 两次解析同一频道。personalChannelID 取自当次加载的 owner 用户。
+// applyPersonalChannelToUserFull resolves the profile personal channel once: it sets
+// personal_channel_id + the latest post id on userFull and returns the channel object for
+// the response chats; when the channel cannot be resolved/is deleted nothing is emitted.
+// It runs after the userFull projection cache (isomorphic to the notify/stories overlay):
+// personal-channel accessibility varies per viewer so it must be resolved live, and this
+// avoids resolving the same channel twice in build (cache miss) and chats.
+// personalChannelID comes from the owner user loaded for this request.
 func (r *Router) applyPersonalChannelToUserFull(ctx context.Context, viewerUserID, personalChannelID int64, full *tg.UserFull) []tg.ChatClass {
 	if personalChannelID == 0 || r.deps.Channels == nil {
 		return nil
@@ -585,12 +672,14 @@ func (r *Router) applyBotCanEditToUser(ctx context.Context, currentUserID int64,
 	if !u.Bot || r.deps.Bots == nil || currentUserID == 0 || currentUserID == u.ID || user == nil {
 		return nil
 	}
-	// owner 视角置 bot_can_edit(flags2.1)：TDesktop/DrKLO 据此显示 bot 管理 UI
-	//（改名/简介/头像入口）。仅 owner 看得到。
+	// Set bot_can_edit (flags2.1) from the owner's perspective: TDesktop/DrKLO uses it to
+	// show the bot management UI (rename/description/photo entry points). Only the owner
+	// sees it.
 	owns, err := r.deps.Bots.OwnsBot(ctx, currentUserID, u.ID)
 	if err != nil {
 		return nil
 	}
+	user.Min = false
 	if owns {
 		user.SetBotCanEdit(true)
 	}
@@ -857,13 +946,36 @@ func (r *Router) fillUserFullPhotos(ctx context.Context, viewerUserID, ownerUser
 	return nil
 }
 
-// tgBotInfo 构造 userFull.bot_info。bot 用户必须携带（哪怕命令为空）：缺失时
-// TDesktop 的 botInfo.inited 永不置位，每次开聊/输 "/" 都会重拉 getFullUser；
-// user_id 必填且必须等于该 bot 的 id，不匹配会被客户端整体静默忽略。
+// tgBotInfo constructs userFull.bot_info. A bot user must carry it (even with empty
+// commands): without it TDesktop's botInfo.inited is never set, and every chat open /
+// "/" input re-fetches getFullUser; user_id is mandatory and must equal the bot's id,
+// and a mismatch is silently ignored entirely by the client.
 func (r *Router) tgBotInfo(ctx context.Context, u domain.User) tg.BotInfo {
+	info := r.tgBotInfoBase(ctx, u)
+	if !u.Bot {
+		return info
+	}
+	viewerID, _, err := r.currentUserID(ctx)
+	if err != nil || viewerID == 0 {
+		return info
+	}
+	if commands := r.botCommandsForViewer(ctx, u.ID, botPrivateCommandScopes(viewerID)); len(commands) > 0 {
+		info.SetCommands(tgBotCommands(commands))
+	}
+	return info
+}
+
+// tgBotInfoBase builds the viewer-stable part of bot_info (profile description,
+// menu override for the viewer, verifier settings). Scoped commands are resolved
+// separately at the response boundary because they depend on the client language
+// and the chat where the bot is opened.
+func (r *Router) tgBotInfoBase(ctx context.Context, u domain.User) tg.BotInfo {
 	info := tgBotInfoFromProfile(u.ID, domain.BotProfile{}, false)
 	if r.deps.Bots != nil {
 		if profile, found, err := r.deps.Bots.BotInfo(ctx, u.ID); err == nil && found {
+			if viewerID, _, err := r.currentUserID(ctx); err == nil && viewerID != 0 {
+				profile = r.botProfileForViewer(ctx, viewerID, profile)
+			}
 			info = tgBotInfoFromProfile(u.ID, profile, true)
 		}
 	}
@@ -873,10 +985,180 @@ func (r *Router) tgBotInfo(ctx context.Context, u domain.User) tg.BotInfo {
 	return info
 }
 
+// applyUserFullBotInfo overlays the current request's language- and scope-
+// specific bot commands onto a userFull projection. It runs after the per-
+// viewer projection cache so one viewer's multiple clients/locales cannot share
+// a cached command list.
+func (r *Router) applyUserFullBotInfo(ctx context.Context, u domain.User, full *tg.UserFull) {
+	if full == nil || !u.Bot {
+		return
+	}
+	full.SetBotInfo(r.tgBotInfo(ctx, u))
+}
+
+type botScopedCommandsForViewer interface {
+	GetBotCommandsForScope(ctx context.Context, botUserID int64, scope domain.BotCommandScope) ([]domain.BotCommand, error)
+}
+
+// botPrivateCommandScopes returns command scopes from most to least specific
+// for a bot opened in a private chat with viewerUserID.
+func botPrivateCommandScopes(viewerUserID int64) []domain.BotCommandScope {
+	scopes := make([]domain.BotCommandScope, 0, 4)
+	if viewerUserID > 0 {
+		peer := domain.Peer{Type: domain.PeerTypeUser, ID: viewerUserID}
+		scopes = append(scopes,
+			domain.BotCommandScope{Kind: domain.BotCommandScopeKindPeerUser, Peer: peer, UserID: viewerUserID},
+			domain.BotCommandScope{Kind: domain.BotCommandScopeKindPeer, Peer: peer},
+		)
+	}
+	return append(scopes,
+		domain.BotCommandScope{Kind: domain.BotCommandScopeKindUsers},
+		domain.BotCommandScope{Kind: domain.BotCommandScopeKindDefault},
+	)
+}
+
+// botChannelCommandScopes returns command scopes from most to least specific
+// for a bot in channelID viewed by viewerUserID.
+func botChannelCommandScopes(viewerUserID, channelID int64, active, admin bool) []domain.BotCommandScope {
+	scopes := make([]domain.BotCommandScope, 0, 7)
+	peer := domain.Peer{Type: domain.PeerTypeChannel, ID: channelID}
+	inChat := active || admin
+	if inChat && viewerUserID > 0 && channelID > 0 {
+		scopes = append(scopes, domain.BotCommandScope{
+			Kind: domain.BotCommandScopeKindPeerUser, Peer: peer, UserID: viewerUserID,
+		})
+	}
+	if inChat && admin && channelID > 0 {
+		scopes = append(scopes, domain.BotCommandScope{Kind: domain.BotCommandScopeKindPeerAdmins, Peer: peer})
+	}
+	if inChat && channelID > 0 {
+		scopes = append(scopes, domain.BotCommandScope{Kind: domain.BotCommandScopeKindPeer, Peer: peer})
+	}
+	if admin {
+		scopes = append(scopes, domain.BotCommandScope{Kind: domain.BotCommandScopeKindChatAdmins})
+	}
+	return append(scopes,
+		domain.BotCommandScope{Kind: domain.BotCommandScopeKindChats},
+		domain.BotCommandScope{Kind: domain.BotCommandScopeKindDefault},
+	)
+}
+
+// botCommandsForViewer resolves the most specific stored command bucket for the
+// viewer's client language, trying each scope in order and each language variant
+// (exact language pack, system language, base language, then unlocalized) within
+// that scope. If no scope bucket is non-empty the profile's default commands
+// remain on the bot profile.
+type botScopedCommandSnapshot interface {
+	BotCommandScopes(ctx context.Context, botUserID int64) ([]domain.BotScopedCommand, error)
+}
+
+func (r *Router) botCommandsForViewer(ctx context.Context, botUserID int64, scopes []domain.BotCommandScope) []domain.BotCommand {
+	if botUserID == 0 || r.deps.Bots == nil || len(scopes) == 0 {
+		return nil
+	}
+	langs := botClientLanguageCandidates(ctx)
+	if snapshot, ok := r.deps.Bots.(botScopedCommandSnapshot); ok {
+		entries, err := snapshot.BotCommandScopes(ctx, botUserID)
+		if err == nil {
+			byScope := make(map[domain.BotCommandScope][]domain.BotCommand, len(entries))
+			for _, entry := range entries {
+				if len(entry.Commands) == 0 {
+					continue
+				}
+				if normalized, ok := domain.NormalizeBotCommandScope(entry.Scope); ok {
+					byScope[normalized] = entry.Commands
+				}
+			}
+			for _, candidateScope := range scopes {
+				for _, lang := range langs {
+					scope := candidateScope
+					scope.LangCode = lang
+					normalized, ok := domain.NormalizeBotCommandScope(scope)
+					if !ok {
+						continue
+					}
+					if commands := byScope[normalized]; len(commands) > 0 {
+						return commands
+					}
+				}
+			}
+			return nil
+		}
+	}
+	resolver, ok := r.deps.Bots.(botScopedCommandsForViewer)
+	if !ok {
+		return nil
+	}
+	for _, candidateScope := range scopes {
+		for _, lang := range langs {
+			scope := candidateScope
+			scope.LangCode = lang
+			normalized, ok := domain.NormalizeBotCommandScope(scope)
+			if !ok {
+				continue
+			}
+			commands, err := resolver.GetBotCommandsForScope(ctx, botUserID, normalized)
+			if err == nil && len(commands) > 0 {
+				return commands
+			}
+		}
+	}
+	return nil
+}
+
+func botClientLanguageCandidates(ctx context.Context) []string {
+	info, ok := ClientInfoFrom(ctx)
+	if !ok {
+		return []string{""}
+	}
+	raw := []string{info.LangCode, info.SystemLangCode}
+	out := make([]string, 0, 6)
+	seen := make(map[string]struct{}, 6)
+	add := func(value string) {
+		value = strings.ToLower(strings.TrimSpace(value))
+		if value == "" {
+			return
+		}
+		if _, exists := seen[value]; exists {
+			return
+		}
+		seen[value] = struct{}{}
+		out = append(out, value)
+	}
+	for _, value := range raw {
+		add(value)
+		base := value
+		if i := strings.IndexAny(base, "-_"); i > 0 {
+			add(base[:i])
+		}
+	}
+	out = append(out, "")
+	return out
+}
+
+// botProfileForViewer overlays a per-user menu button override on a bot profile.
+// The profile cache holds the global profile, so the override is resolved per viewer.
+func (r *Router) botProfileForViewer(ctx context.Context, viewerUserID int64, profile domain.BotProfile) domain.BotProfile {
+	if viewerUserID == 0 || profile.BotUserID == 0 || r.deps.Bots == nil {
+		return profile
+	}
+	svc, ok := r.deps.Bots.(botMenuButtonForUserService)
+	if !ok {
+		return profile
+	}
+	if button, err := svc.GetBotMenuButtonForUser(ctx, profile.BotUserID, viewerUserID); err == nil {
+		profile.MenuButton = button
+	}
+	return profile
+}
+
 type botProfileBatchResolver interface {
 	BotInfos(ctx context.Context, botUserIDs []int64) (map[int64]domain.BotProfile, error)
 }
 
+// tgBotInfos builds the viewer-stable bot_info list for channelFull. Scoped
+// commands are applied later per response so the channelFull bot cache is not
+// tied to one client language or administrator status.
 func (r *Router) tgBotInfos(ctx context.Context, userIDs []int64) []tg.BotInfo {
 	if len(userIDs) == 0 {
 		return nil
@@ -900,9 +1182,13 @@ func (r *Router) tgBotInfos(ctx context.Context, userIDs []int64) []tg.BotInfo {
 	// above: channelFull.bot_info must not turn into an N+1 just to carry
 	// verifier_settings:flags.9.
 	verifiers := r.verifierSettingsBatch(ctx, ids)
+	viewerID, _, _ := r.currentUserID(ctx)
 	out := make([]tg.BotInfo, 0, len(userIDs))
 	for _, id := range userIDs {
 		profile, found := profiles[id]
+		if found && viewerID != 0 {
+			profile = r.botProfileForViewer(ctx, viewerID, profile)
+		}
 		info := tgBotInfoFromProfile(id, profile, found)
 		if settings, ok := verifiers[id]; ok {
 			applyVerifierSettingsToBotInfo(&info, id, settings)
@@ -910,6 +1196,24 @@ func (r *Router) tgBotInfos(ctx context.Context, userIDs []int64) []tg.BotInfo {
 		out = append(out, info)
 	}
 	return out
+}
+
+// applyChannelFullBotCommands overlays the current request's language- and
+// scope-specific command list onto each botInfo in channelFull.bot_info.
+func (r *Router) applyChannelFullBotCommands(ctx context.Context, viewerUserID, channelID int64, active, admin bool, full *tg.ChannelFull) {
+	if full == nil || len(full.BotInfo) == 0 || r.deps.Bots == nil {
+		return
+	}
+	scopes := botChannelCommandScopes(viewerUserID, channelID, active, admin)
+	for i := range full.BotInfo {
+		botID := full.BotInfo[i].UserID
+		if botID <= 0 {
+			continue
+		}
+		if commands := r.botCommandsForViewer(ctx, botID, scopes); len(commands) > 0 {
+			full.BotInfo[i].SetCommands(tgBotCommands(commands))
+		}
+	}
 }
 
 func tgBotInfoFromProfile(userID int64, profile domain.BotProfile, found bool) tg.BotInfo {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/sync/errgroup"
 
 	"telesrv/internal/domain"
 )
@@ -24,21 +26,11 @@ const (
 	channelListDefaultLimit = 50
 	channelListMaxLimit     = 100
 	messagePageLimit        = 100
-	// Collectible username and account rating pages. The bounds mirror the
-	// use-case layer, so a table page costs the same whichever surface asks.
+	// Collectible username pages. The bounds mirror the use-case layer, so a
+	// table page costs the same whichever surface asks.
 	collectibleListDefaultLimit = 50
 	collectibleListMaxLimit     = 200
 	collectibleTransferLimit    = 50
-	ratingListDefaultLimit      = 50
-	ratingListMaxLimit          = 200
-	ratingEventLimit            = 50
-	// Stars ledger pages. The history bound mirrors
-	// domain.MaxStarsTransactionsLimit, so a table page costs the same whichever
-	// surface asks.
-	starsListDefaultLimit    = 50
-	starsListMaxLimit        = 200
-	starsHistoryDefaultLimit = 50
-	starsHistoryMaxLimit     = 100
 	// Verification review queue pages. The bounds mirror app/verification, so the
 	// panel and the admin API page the queue identically.
 	verificationListDefaultLimit = 50
@@ -407,12 +399,6 @@ func newReadStore(pool *pgxpool.Pool) *readStore {
 	return &readStore{pool: pool}
 }
 
-// Ping probes the Postgres pool, backing the Server Settings status page's
-// "database" component.
-func (r *readStore) Ping(ctx context.Context) error {
-	return r.pool.Ping(ctx)
-}
-
 // AccountUsername is one collectible (Fragment-style) username a peer holds.
 //
 // Active mirrors the username#b4073647 flag: an inactive collectible is still
@@ -444,6 +430,7 @@ type AccountRow struct {
 	PremiumUntil int64
 	LastActiveAt time.Time
 	DeviceCount  int
+	LoginEmail   string
 }
 
 // accountCollectibleUsernamesColumn aggregates a peer's collectible usernames
@@ -471,9 +458,6 @@ type AccountDetail struct {
 	Fake           bool
 	Support        bool
 	Bot            bool
-	LoginEmail     string
-	StarsBalance   int64
-	StarsGranted   bool
 	Restriction    RestrictionRow
 	HasRestriction bool
 	Authorizations []AuthorizationRow
@@ -544,6 +528,11 @@ type AuditLogRow struct {
 	Error     string
 	Result    string
 	CreatedAt time.Time
+	// TargetType/TargetID are only populated by the global listing
+	// (auditLogsGlobal) -- the per-target views (auditLogs, channelAuditLogs)
+	// already know their own target from the page they're shown on.
+	TargetType string
+	TargetID   int64
 }
 
 type ChannelRow struct {
@@ -593,26 +582,25 @@ type StarGiftRow struct {
 	Birthday            bool
 	SupportOnly         bool
 	GiftID              int64 `json:"GiftID,string"`
-	RevisionID          int64 `json:"RevisionID,string"`
+	Enabled             bool
+	SortOrder           int
 	Revision            int
 	Title               string
 	Stars               int64 `json:"Stars,string"`
 	ConvertStars        int64 `json:"ConvertStars,string"`
-	Enabled             bool
-	SortOrder           int
 	DocumentID          int64 `json:"DocumentID,string"`
-	SourceName          string
 	SourceFormat        string
-	AnimationSHA        string
-	AnimationSize       int64 `json:"AnimationSize,string"`
 	Width               int
 	Height              int
-	FrameRate           float64
-	ReceivedCount       int64 `json:"ReceivedCount,string"`
 	Limited             bool
+	SoldOut             bool
+	Birthday            bool
+	RequirePremium      bool
 	AvailabilityTotal   int
 	AvailabilityRemains int
-	CreatedBy           string
+	Auction             bool
+	ReceivedCount       int64 `json:"ReceivedCount,string"`
+	CreatedAt           time.Time
 	UpdatedAt           time.Time
 }
 
@@ -631,10 +619,10 @@ WHERE c.enabled OR $2::boolean
 ORDER BY c.sort_order, c.gift_id
 LIMIT $1`, domain.MaxStarGiftCatalogSize, includeDisabled)
 	if err != nil {
-		return nil, fmt.Errorf("list star gifts: %w", err)
+		return nil, fmt.Errorf("list star gift catalog: %w", err)
 	}
 	defer rows.Close()
-	out := make([]StarGiftRow, 0)
+	out := make([]StarGiftCatalogRow, 0)
 	for rows.Next() {
 		var row StarGiftRow
 		if err := rows.Scan(
@@ -646,7 +634,7 @@ LIMIT $1`, domain.MaxStarGiftCatalogSize, includeDisabled)
 		); err != nil {
 			return nil, err
 		}
-		out = append(out, row)
+		out = append(out, item)
 	}
 	return out, rows.Err()
 }
@@ -718,44 +706,58 @@ WHERE c.enabled AND (r.auction OR r.locked_until_date > 0 OR a.gift_id IS NOT NU
 ORDER BY r.auction DESC, r.auction_start_date DESC, r.locked_until_date DESC, c.gift_id
 LIMIT $1`, domain.MaxStarGiftCatalogSize)
 	if err != nil {
-		return nil, fmt.Errorf("list star gift auctions: %w", err)
-	}
-	defer rows.Close()
-	out := make([]StarGiftAuctionRow, 0)
-	for rows.Next() {
-		var row StarGiftAuctionRow
-		if err := rows.Scan(
-			&row.GiftID, &row.Title, &row.Stars, &row.Enabled,
-			&row.IsAuction, &row.Slug,
-			&row.AvailabilityTotal, &row.AvailabilityRemains, &row.GiftsPerRound,
-			&row.AuctionStartDate, &row.AuctionRoundDuration, &row.LockedUntilDate,
-			&row.Materialized,
-			&row.Status, &row.StartDate, &row.EndDate,
-			&row.RoundDuration, &row.TotalRounds, &row.CurrentRound,
-			&row.NextRoundAt, &row.GiftsLeft, &row.LastGiftNum,
-			&row.MinBidAmount,
-			&row.ActiveBids, &row.TopBid, &row.BidTotal,
-			&row.UpdatedAt,
-		); err != nil {
-			return nil, err
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
 		}
-		out = append(out, row)
+		return nil, fmt.Errorf("sticker set documents: %w", err)
 	}
-	return out, rows.Err()
+	var ids []int64
+	if raw != "" && raw != "[]" {
+		if err := json.Unmarshal([]byte(raw), &ids); err != nil {
+			return nil, fmt.Errorf("sticker set documents: %w", err)
+		}
+	}
+	out := make([]string, len(ids))
+	for i, id := range ids {
+		out[i] = strconv.FormatInt(id, 10)
+	}
+	return out, nil
 }
 
-func (s *readStore) SearchAccounts(ctx context.Context, q string) ([]AccountRow, error) {
+// SearchAccounts matches by exact id, phone prefix (uses users_phone_prefix_idx),
+// or substring on username/display name (uses the users_username_lower_trgm_idx
+// and users_name_lower_trgm_idx GIN indexes -- those existed unused by this
+// query before; exact-only matching made "search" effectively useless for
+// anything but a fully-known id/phone/username). Keyset-paginated exactly
+// like ListAccounts so results beyond the page limit are reachable instead of
+// being silently dropped.
+// AccountFilter narrows an account list on the server, so a filter applies to
+// every account and paging walks the filtered set -- not page by page.
+type AccountFilter struct {
+	Premium  bool // premium that has not expired
+	Verified bool
+	Frozen   bool
+	HasEmail bool // a login email is set
+}
+
+func (s *readStore) SearchAccounts(ctx context.Context, q string, f AccountFilter, beforeActiveUS, beforeID int64, limit int) ([]AccountRow, bool, error) {
 	q = strings.TrimSpace(q)
 	if q == "" {
-		return nil, nil
+		return nil, false, nil
+	}
+	if limit <= 0 {
+		limit = accountListDefaultLimit
+	}
+	if limit > accountListMaxLimit {
+		limit = accountListMaxLimit
 	}
 	id := int64(-1)
 	if n, err := strconv.ParseInt(q, 10, 64); err == nil {
 		id = n
 	}
-	phone := strings.TrimPrefix(strings.ReplaceAll(q, " ", ""), "+")
-	phoneRaw := strings.TrimSpace(q)
-	username := strings.ToLower(strings.TrimPrefix(q, "@"))
+	phonePrefix := strings.TrimPrefix(strings.ReplaceAll(q, " ", ""), "+") + "%"
+	term := strings.ToLower(strings.TrimPrefix(q, "@"))
+	substring := "%" + term + "%"
 	rows, err := s.pool.Query(ctx, `
 WITH auth AS (
 	SELECT user_id, max(active_at) AS last_active_at, count(*)::int AS device_count
@@ -766,34 +768,247 @@ SELECT u.id, u.phone, u.username, u.first_name, u.last_name, u.created_at, u.upd
 	COALESCE(r.frozen, false), COALESCE(r.reason, ''), u.verified, u.scam, u.fake,
 	COALESCE(EXTRACT(EPOCH FROM u.premium_expires_at), 0)::bigint,
 	COALESCE(a.last_active_at, '0001-01-01 00:00:00+00'::timestamptz), COALESCE(a.device_count, 0)::int,
-	COALESCE(NULLIF(u.username, ''), p.username_lower, '') AS display_username
+	COALESCE(NULLIF(u.username, ''), p.username_lower, '') AS display_username,
+	COALESCE(ap.login_email, '')
 FROM users u
 LEFT JOIN account_restrictions r ON r.user_id = u.id
 LEFT JOIN peer_usernames p ON p.peer_type = 'user' AND p.peer_id = u.id AND p.editable
 LEFT JOIN auth a ON a.user_id = u.id
-WHERE u.id = $1 OR u.phone = $2 OR u.phone = $3 OR lower(u.username) = $4 OR p.username_lower = $4
-ORDER BY u.id
-LIMIT $5`, id, phone, phoneRaw, username, accountSearchLimit)
+LEFT JOIN account_passwords ap ON ap.user_id = u.id
+WHERE NOT u.is_bot
+	AND NOT (u.id = ANY($8::bigint[]))
+	AND (
+		u.id = $1
+		OR u.phone LIKE $2
+		OR lower((u.username)::text) LIKE $3
+		OR p.username_lower = $4
+		OR lower(TRIM(BOTH FROM ((u.first_name)::text || ' '::text || (u.last_name)::text))) LIKE $3
+		OR lower(COALESCE(ap.login_email, '')) LIKE $3
+	)
+	AND (NOT $9::bool OR u.premium_expires_at > now())
+	AND (NOT $10::bool OR u.verified)
+	AND (NOT $11::bool OR COALESCE(r.frozen, false))
+	AND (NOT $12::bool OR COALESCE(ap.login_email, '') <> '')
+	AND ($5::bigint = 0 OR (COALESCE(a.last_active_at, '0001-01-01 00:00:00+00'::timestamptz), u.id) < (to_timestamp(($5::double precision) / 1000000.0), $6::bigint))
+ORDER BY COALESCE(a.last_active_at, '0001-01-01 00:00:00+00'::timestamptz) DESC, u.id DESC
+LIMIT $7`, id, phonePrefix, substring, term, beforeActiveUS, beforeID, limit+1, domain.SystemUserIDs(),
+		f.Premium, f.Verified, f.Frozen, f.HasEmail)
 	if err != nil {
-		return nil, fmt.Errorf("search accounts: %w", err)
+		return nil, false, fmt.Errorf("search accounts: %w", err)
 	}
 	defer rows.Close()
-	out := make([]AccountRow, 0)
+	out := make([]AccountRow, 0, limit+1)
 	for rows.Next() {
 		var item AccountRow
-		if err := rows.Scan(&item.ID, &item.Phone, &item.Username, &item.FirstName, &item.LastName, &item.CreatedAt, &item.UpdatedAt, &item.Frozen, &item.Reason, &item.Verified, &item.Scam, &item.Fake, &item.PremiumUntil, &item.LastActiveAt, &item.DeviceCount, &item.Username); err != nil {
-			return nil, err
+		if err := rows.Scan(&item.ID, &item.Phone, &item.Username, &item.FirstName, &item.LastName, &item.CreatedAt, &item.UpdatedAt, &item.Frozen, &item.Reason, &item.Verified, &item.Scam, &item.Fake, &item.PremiumUntil, &item.LastActiveAt, &item.DeviceCount, &item.Username, &item.LoginEmail); err != nil {
+			return nil, false, err
 		}
 		out = append(out, item)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	hasMore := len(out) > limit
+	if hasMore {
+		out = out[:limit]
+	}
+	return out, hasMore, nil
+}
+
+// systemAccountIDs excludes telesrv's built-in accounts (domain.SystemUserByID)
+// from counts meant to reflect real end users. BotFather/Stickers/ChatBot are
+// already is_bot=true and excluded that way, but the official 777000 service
+// account is deliberately NOT flagged is_bot (see domain.OfficialSystemUser)
+// so it still needs an explicit exclusion here.
+var systemAccountIDs = []int64{
+	domain.OfficialSystemUserID,
+	domain.BotFatherUserID,
+	domain.StickersBotUserID,
+	domain.ChatBotUserID,
+}
+
+// CountAccounts returns the total number of real (non-bot, non-system) user accounts.
+// AccountFilterCounts is how many accounts each list filter matches across
+// the whole server -- the numbers on the Accounts page's filter chips.
+type AccountFilterCounts struct {
+	Premium  int64 `json:"premium"`
+	Verified int64 `json:"verified"`
+	Frozen   int64 `json:"frozen"`
+	HasEmail int64 `json:"has_email"`
+}
+
+func (s *readStore) CountAccountFilters(ctx context.Context) (AccountFilterCounts, error) {
+	var c AccountFilterCounts
+	if err := s.pool.QueryRow(ctx, `
+SELECT
+	count(*) FILTER (WHERE u.premium_expires_at > now()),
+	count(*) FILTER (WHERE u.verified),
+	count(*) FILTER (WHERE COALESCE(r.frozen, false)),
+	count(*) FILTER (WHERE COALESCE(ap.login_email, '') <> '')
+FROM users u
+LEFT JOIN account_restrictions r ON r.user_id = u.id
+LEFT JOIN account_passwords ap ON ap.user_id = u.id
+WHERE NOT u.is_bot AND NOT (u.id = ANY($1::bigint[]))`, domain.SystemUserIDs()).Scan(&c.Premium, &c.Verified, &c.Frozen, &c.HasEmail); err != nil {
+		return AccountFilterCounts{}, fmt.Errorf("count account filters: %w", err)
+	}
+	return c, nil
+}
+
+func (s *readStore) CountAccounts(ctx context.Context) (int64, error) {
+	var n int64
+	if err := s.pool.QueryRow(ctx, `
+SELECT count(*) FROM users WHERE NOT is_bot AND id <> ALL($1::bigint[])`,
+		systemAccountIDs).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count accounts: %w", err)
+	}
+	return n, nil
+}
+
+// ListAllAccountIDs resolves a "broadcast to all users" target into an
+// explicit id list -- the same real-account exclusion CountAccounts uses
+// (no bots, no built-in system accounts), so a broadcast never targets
+// @BotFather/@Stickers/@ChatBot or 777000 itself.
+func (s *readStore) ListAllAccountIDs(ctx context.Context) ([]int64, error) {
+	rows, err := s.pool.Query(ctx, `
+SELECT id FROM users WHERE NOT is_bot AND id <> ALL($1::bigint[])`, systemAccountIDs)
+	if err != nil {
+		return nil, fmt.Errorf("list all account ids: %w", err)
+	}
+	defer rows.Close()
+	out := make([]int64, 0, 256)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan account id: %w", err)
+		}
+		out = append(out, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate account ids: %w", err)
+	}
+	return out, nil
+}
+
+// CountOnlineAccounts counts accounts the live server currently considers
+// online. Presence itself lives only in the live server's in-process
+// presenceTracker (internal/rpc/presence.go), unreachable from this
+// out-of-process admin panel, but that tracker persists users.last_seen_at
+// continuously (at most every lastSeenPersistDebounce=25s) while a session
+// stays online -- unlike authorizations.active_at, which is only touched at
+// new-session/layer-negotiation time and goes stale for a long-lived
+// connection. last_seen_at within the same userOnlineTTL=5m window the
+// server itself uses is therefore the closest DB-side proxy available.
+func (s *readStore) CountOnlineAccounts(ctx context.Context) (int64, error) {
+	var n int64
+	if err := s.pool.QueryRow(ctx, `
+SELECT count(*)
+FROM users
+WHERE NOT is_bot
+  AND id <> ALL($1::bigint[])
+  AND last_seen_at > extract(epoch FROM now() - interval '5 minutes')::bigint`,
+		systemAccountIDs).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count online accounts: %w", err)
+	}
+	return n, nil
+}
+
+// DashboardCounts is the entity/queue counts shown on the admin panel's
+// overview page. Each field is its own COUNT(*)/GROUP BY against an indexed
+// column, run sequentially -- this endpoint is opened occasionally by an
+// operator, not on a request hot path, so the extra round trips cost far
+// less than the complexity of parallelizing them.
+type DashboardCounts struct {
+	Users                int64
+	OnlineUsers          int64
+	Bots                 int64
+	BroadcastChannels    int64
+	Supergroups          int64
+	StickerSets          int64
+	EmojiSets            int64
+	Gifs                 int64
+	PendingReports       int64
+	PendingVerifications int64
+}
+
+// DashboardCounts gathers every headline number on the admin overview.
+//
+// The queries are independent, so they run concurrently: this used to be eight
+// round trips in series and the page waited for their sum. errgroup cancels the
+// rest as soon as one fails, and each goroutine writes to its own field of
+// `out`, so no locking is needed.
+func (s *readStore) DashboardCounts(ctx context.Context) (DashboardCounts, error) {
+	var out DashboardCounts
+	g, gctx := errgroup.WithContext(ctx)
+
+	g.Go(func() error {
+		v, err := s.CountAccounts(gctx)
+		out.Users = v
+		return err
+	})
+	g.Go(func() error {
+		v, err := s.CountOnlineAccounts(gctx)
+		out.OnlineUsers = v
+		return err
+	})
+	g.Go(func() error {
+		if err := s.pool.QueryRow(gctx, `
+SELECT count(*) FROM users WHERE is_bot AND deleted_at IS NULL`).Scan(&out.Bots); err != nil {
+			return fmt.Errorf("count bots: %w", err)
+		}
+		return nil
+	})
+	g.Go(func() error {
+		if err := s.pool.QueryRow(gctx, `
+SELECT count(*) FILTER (WHERE broadcast), count(*) FILTER (WHERE megagroup)
+FROM channels WHERE NOT deleted AND NOT monoforum`).Scan(&out.BroadcastChannels, &out.Supergroups); err != nil {
+			return fmt.Errorf("count channels: %w", err)
+		}
+		return nil
+	})
+	g.Go(func() error {
+		if err := s.pool.QueryRow(gctx, `
+SELECT count(*) FILTER (WHERE set_kind = 'stickers'), count(*) FILTER (WHERE set_kind = 'emoji')
+FROM sticker_sets WHERE deleted = false`).Scan(&out.StickerSets, &out.EmojiSets); err != nil {
+			return fmt.Errorf("count sticker sets: %w", err)
+		}
+		return nil
+	})
+	g.Go(func() error {
+		// There's no global GIF catalog -- a GIF is just a document a user saved
+		// to their personal collection (messages.saveGif). This counts distinct
+		// documents saved by anyone, the closest thing to "how many GIFs does
+		// this server know about."
+		if err := s.pool.QueryRow(gctx, `
+SELECT count(DISTINCT document_id) FROM user_sticker_collections WHERE kind = 'gif'`).Scan(&out.Gifs); err != nil {
+			return fmt.Errorf("count gifs: %w", err)
+		}
+		return nil
+	})
+	g.Go(func() error {
+		if err := s.pool.QueryRow(gctx, `
+SELECT count(*) FROM moderation_cases WHERE status NOT IN ('resolved', 'dismissed')`).Scan(&out.PendingReports); err != nil {
+			return fmt.Errorf("count pending moderation cases: %w", err)
+		}
+		return nil
+	})
+	g.Go(func() error {
+		if err := s.pool.QueryRow(gctx, `
+SELECT count(*) FROM verification_applications WHERE status IN ('submitted', 'in_review')`).Scan(&out.PendingVerifications); err != nil {
+			return fmt.Errorf("count pending verification applications: %w", err)
+		}
+		return nil
+	})
+
+	if err := g.Wait(); err != nil {
+		return DashboardCounts{}, err
+	}
+	return out, nil
 }
 
 type BotRow struct {
 	ID          int64
 	Username    string
 	FirstName   string
-	LastName    string
 	Verified    bool
 	Scam        bool
 	Fake        bool
@@ -811,10 +1026,41 @@ type BotDetail struct {
 	AuditLogs     []AuditLogRow
 }
 
+// BotFilter narrows the bot list in SQL, so paging walks the filtered set.
+// System and UserMade are opposites; both on matches nothing.
+type BotFilter struct {
+	Verified bool
+	System   bool // built-in service bots (domain.SystemUserIDs)
+	UserMade bool
+}
+
+// BotFilterCounts is how many bots each filter matches across the server.
+type BotFilterCounts struct {
+	Verified int64 `json:"verified"`
+	System   int64 `json:"system"`
+	UserMade int64 `json:"user"`
+}
+
+// CountBotFilters counts the bot list's filters; excludeID (0 for none) is a
+// bot the list hides, kept out of the numbers too.
+func (s *readStore) CountBotFilters(ctx context.Context, excludeID int64) (BotFilterCounts, error) {
+	var c BotFilterCounts
+	if err := s.pool.QueryRow(ctx, `
+SELECT
+	count(*) FILTER (WHERE u.verified),
+	count(*) FILTER (WHERE u.id = ANY($1::bigint[])),
+	count(*) FILTER (WHERE NOT (u.id = ANY($1::bigint[])))
+FROM users u
+WHERE u.is_bot AND u.deleted_at IS NULL AND u.id <> $2`, domain.SystemUserIDs(), excludeID).Scan(&c.Verified, &c.System, &c.UserMade); err != nil {
+		return BotFilterCounts{}, fmt.Errorf("count bot filters: %w", err)
+	}
+	return c, nil
+}
+
 // ListBots pages over live bot accounts (users.is_bot, not tombstoned) by
 // descending id. Bots are excluded from ListAccounts, so this is the dedicated
 // projection for them.
-func (s *readStore) ListBots(ctx context.Context, beforeID int64, limit int) ([]BotRow, bool, error) {
+func (s *readStore) ListBots(ctx context.Context, f BotFilter, beforeID int64, limit int) ([]BotRow, bool, error) {
 	if limit <= 0 {
 		limit = accountListDefaultLimit
 	}
@@ -822,14 +1068,17 @@ func (s *readStore) ListBots(ctx context.Context, beforeID int64, limit int) ([]
 		limit = accountListMaxLimit
 	}
 	rows, err := s.pool.Query(ctx, `
-SELECT u.id, COALESCE(NULLIF(u.username, ''), p.username_lower, ''), u.first_name, u.last_name, u.verified, u.scam, u.fake,
+SELECT u.id, COALESCE(NULLIF(u.username, ''), p.username_lower, ''), u.first_name, u.verified, u.scam, u.fake,
 	COALESCE(b.owner_user_id, 0), u.created_at, u.updated_at
 FROM users u
 LEFT JOIN bots b ON b.bot_user_id = u.id
 LEFT JOIN peer_usernames p ON p.peer_type = 'user' AND p.peer_id = u.id AND p.editable
 WHERE u.is_bot AND u.deleted_at IS NULL AND ($1::bigint = 0 OR u.id < $1)
+	AND (NOT $4::bool OR u.verified)
+	AND (NOT $5::bool OR u.id = ANY($3::bigint[]))
+	AND (NOT $6::bool OR NOT (u.id = ANY($3::bigint[])))
 ORDER BY u.id DESC
-LIMIT $2`, beforeID, limit+1)
+LIMIT $2`, beforeID, limit+1, domain.SystemUserIDs(), f.Verified, f.System, f.UserMade)
 	if err != nil {
 		return nil, false, fmt.Errorf("list bots: %w", err)
 	}
@@ -837,7 +1086,7 @@ LIMIT $2`, beforeID, limit+1)
 	out := make([]BotRow, 0, limit+1)
 	for rows.Next() {
 		var item BotRow
-		if err := rows.Scan(&item.ID, &item.Username, &item.FirstName, &item.LastName, &item.Verified, &item.Scam, &item.Fake, &item.OwnerUserID, &item.CreatedAt, &item.UpdatedAt); err != nil {
+		if err := rows.Scan(&item.ID, &item.Username, &item.FirstName, &item.Verified, &item.Scam, &item.Fake, &item.OwnerUserID, &item.CreatedAt, &item.UpdatedAt); err != nil {
 			return nil, false, err
 		}
 		item.System = domain.IsSystemUserID(item.ID)
@@ -853,7 +1102,7 @@ LIMIT $2`, beforeID, limit+1)
 	return out, hasMore, nil
 }
 
-func (s *readStore) SearchBots(ctx context.Context, q string) ([]BotRow, error) {
+func (s *readStore) SearchBots(ctx context.Context, q string, f BotFilter) ([]BotRow, error) {
 	q = strings.TrimSpace(q)
 	if q == "" {
 		return nil, nil
@@ -864,14 +1113,17 @@ func (s *readStore) SearchBots(ctx context.Context, q string) ([]BotRow, error) 
 	}
 	username := strings.ToLower(strings.TrimPrefix(q, "@"))
 	rows, err := s.pool.Query(ctx, `
-SELECT u.id, COALESCE(NULLIF(u.username, ''), p.username_lower, ''), u.first_name, u.last_name, u.verified, u.scam, u.fake,
+SELECT u.id, COALESCE(NULLIF(u.username, ''), p.username_lower, ''), u.first_name, u.verified, u.scam, u.fake,
 	COALESCE(b.owner_user_id, 0), u.created_at, u.updated_at
 FROM users u
 LEFT JOIN bots b ON b.bot_user_id = u.id
 LEFT JOIN peer_usernames p ON p.peer_type = 'user' AND p.peer_id = u.id AND p.editable
 WHERE u.is_bot AND u.deleted_at IS NULL AND (u.id = $1 OR lower(u.username) = $2 OR p.username_lower = $2)
+	AND (NOT $5::bool OR u.verified)
+	AND (NOT $6::bool OR u.id = ANY($4::bigint[]))
+	AND (NOT $7::bool OR NOT (u.id = ANY($4::bigint[])))
 ORDER BY u.id DESC
-LIMIT $3`, id, username, accountSearchLimit)
+LIMIT $3`, id, username, accountSearchLimit, domain.SystemUserIDs(), f.Verified, f.System, f.UserMade)
 	if err != nil {
 		return nil, fmt.Errorf("search bots: %w", err)
 	}
@@ -879,7 +1131,7 @@ LIMIT $3`, id, username, accountSearchLimit)
 	out := make([]BotRow, 0)
 	for rows.Next() {
 		var item BotRow
-		if err := rows.Scan(&item.ID, &item.Username, &item.FirstName, &item.LastName, &item.Verified, &item.Scam, &item.Fake, &item.OwnerUserID, &item.CreatedAt, &item.UpdatedAt); err != nil {
+		if err := rows.Scan(&item.ID, &item.Username, &item.FirstName, &item.Verified, &item.Scam, &item.Fake, &item.OwnerUserID, &item.CreatedAt, &item.UpdatedAt); err != nil {
 			return nil, err
 		}
 		item.System = domain.IsSystemUserID(item.ID)
@@ -891,14 +1143,14 @@ LIMIT $3`, id, username, accountSearchLimit)
 func (s *readStore) BotDetail(ctx context.Context, botUserID int64) (BotDetail, error) {
 	var out BotDetail
 	err := s.pool.QueryRow(ctx, `
-SELECT u.id, COALESCE(NULLIF(u.username, ''), p.username_lower, ''), u.first_name, u.last_name, u.about, u.verified, u.scam, u.fake,
+SELECT u.id, COALESCE(NULLIF(u.username, ''), p.username_lower, ''), u.first_name, u.about, u.verified, u.scam, u.fake,
 	COALESCE(b.owner_user_id, 0), COALESCE(b.description, ''),
 	u.created_at, u.updated_at
 FROM users u
 LEFT JOIN bots b ON b.bot_user_id = u.id
 LEFT JOIN peer_usernames p ON p.peer_type = 'user' AND p.peer_id = u.id AND p.editable
 WHERE u.id = $1 AND u.is_bot AND u.deleted_at IS NULL`, botUserID).Scan(
-		&out.Bot.ID, &out.Bot.Username, &out.Bot.FirstName, &out.Bot.LastName, &out.About, &out.Bot.Verified, &out.Bot.Scam, &out.Bot.Fake,
+		&out.Bot.ID, &out.Bot.Username, &out.Bot.FirstName, &out.About, &out.Bot.Verified, &out.Bot.Scam, &out.Bot.Fake,
 		&out.Bot.OwnerUserID, &out.Description, &out.Bot.CreatedAt, &out.Bot.UpdatedAt,
 	)
 	if err != nil {
@@ -924,7 +1176,36 @@ WHERE u.id = $1`, out.Bot.OwnerUserID).Scan(&ownerUsername); err != nil && err !
 	return out, nil
 }
 
-func (s *readStore) SearchChannels(ctx context.Context, q string) ([]ChannelRow, error) {
+// ChannelFilter narrows the channel list in SQL, so paging walks the
+// filtered set instead of filtering one loaded page.
+type ChannelFilter struct {
+	Channels bool // broadcast channels
+	Groups   bool // supergroups
+	Verified bool
+}
+
+// ChannelFilterCounts is how many chats each filter matches across the server.
+type ChannelFilterCounts struct {
+	Channels int64 `json:"channels"`
+	Groups   int64 `json:"groups"`
+	Verified int64 `json:"verified"`
+}
+
+func (s *readStore) CountChannelFilters(ctx context.Context) (ChannelFilterCounts, error) {
+	var c ChannelFilterCounts
+	if err := s.pool.QueryRow(ctx, `
+SELECT
+	count(*) FILTER (WHERE c.broadcast AND NOT c.megagroup),
+	count(*) FILTER (WHERE c.megagroup),
+	count(*) FILTER (WHERE c.verified)
+FROM channels c
+WHERE NOT c.deleted AND NOT c.monoforum AND (c.broadcast OR c.megagroup)`).Scan(&c.Channels, &c.Groups, &c.Verified); err != nil {
+		return ChannelFilterCounts{}, fmt.Errorf("count channel filters: %w", err)
+	}
+	return c, nil
+}
+
+func (s *readStore) SearchChannels(ctx context.Context, q string, f ChannelFilter) ([]ChannelRow, error) {
 	q = strings.TrimSpace(q)
 	if q == "" {
 		return nil, nil
@@ -952,8 +1233,11 @@ WHERE NOT c.deleted
 		OR p.username_lower = $2
 		OR lower(c.title) LIKE '%' || $2 || '%'
 	)
+	AND (NOT $4::bool OR (c.broadcast AND NOT c.megagroup))
+	AND (NOT $5::bool OR c.megagroup)
+	AND (NOT $6::bool OR c.verified)
 ORDER BY c.updated_at DESC, c.id DESC
-LIMIT $3`, id, username, channelSearchLimit)
+LIMIT $3`, id, username, channelSearchLimit, f.Channels, f.Groups, f.Verified)
 	if err != nil {
 		return nil, fmt.Errorf("search channels: %w", err)
 	}
@@ -961,7 +1245,7 @@ LIMIT $3`, id, username, channelSearchLimit)
 	return scanChannelRows(rows)
 }
 
-func (s *readStore) ListChannels(ctx context.Context, beforeUpdatedUS, beforeID int64, limit int) ([]ChannelRow, bool, error) {
+func (s *readStore) ListChannels(ctx context.Context, f ChannelFilter, beforeUpdatedUS, beforeID int64, limit int) ([]ChannelRow, bool, error) {
 	if limit <= 0 {
 		limit = channelListDefaultLimit
 	}
@@ -981,8 +1265,11 @@ WHERE NOT c.deleted
 	AND NOT c.monoforum
 	AND (c.broadcast OR c.megagroup)
 	AND ($1::bigint = 0 OR (c.updated_at, c.id) < (to_timestamp(($1::double precision) / 1000000.0), $2::bigint))
+	AND (NOT $4::bool OR (c.broadcast AND NOT c.megagroup))
+	AND (NOT $5::bool OR c.megagroup)
+	AND (NOT $6::bool OR c.verified)
 ORDER BY c.updated_at DESC, c.id DESC
-LIMIT $3`, beforeUpdatedUS, beforeID, limit+1)
+LIMIT $3`, beforeUpdatedUS, beforeID, limit+1, f.Channels, f.Groups, f.Verified)
 	if err != nil {
 		return nil, false, fmt.Errorf("list channels: %w", err)
 	}
@@ -1061,7 +1348,7 @@ func channelScanDestWithRaw(item *ChannelRow, raw *[]byte) []any {
 	return append(dest, raw)
 }
 
-func (s *readStore) ListAccounts(ctx context.Context, beforeActiveUS, beforeID int64, limit int) ([]AccountRow, bool, error) {
+func (s *readStore) ListAccounts(ctx context.Context, f AccountFilter, beforeActiveUS, beforeID int64, limit int) ([]AccountRow, bool, error) {
 	if limit <= 0 {
 		limit = accountListDefaultLimit
 	}
@@ -1077,17 +1364,25 @@ WITH auth AS (
 SELECT u.id, u.phone, u.username, u.first_name, u.last_name, u.created_at, u.updated_at,
 	COALESCE(r.frozen, false), COALESCE(r.reason, ''), u.verified, u.scam, u.fake,
 	COALESCE(EXTRACT(EPOCH FROM u.premium_expires_at), 0)::bigint,
-	auth.last_active_at, auth.device_count,
+	COALESCE(auth.last_active_at, u.created_at), COALESCE(auth.device_count, 0),
 	COALESCE(NULLIF(u.username, ''), p.username_lower, '') AS display_username,
+	COALESCE(ap.login_email, ''),
 	`+accountCollectibleUsernamesColumn+` AS collectibles
 FROM users u
-JOIN auth ON auth.user_id = u.id
+LEFT JOIN auth ON auth.user_id = u.id
 LEFT JOIN account_restrictions r ON r.user_id = u.id
 LEFT JOIN peer_usernames p ON p.peer_type = 'user' AND p.peer_id = u.id AND p.editable
+LEFT JOIN account_passwords ap ON ap.user_id = u.id
 WHERE NOT u.is_bot
-	AND ($1::bigint = 0 OR (auth.last_active_at, u.id) < (to_timestamp(($1::double precision) / 1000000.0), $2::bigint))
-ORDER BY auth.last_active_at DESC, u.id DESC
-LIMIT $3`, beforeActiveUS, beforeID, limit+1)
+	AND NOT (u.id = ANY($4::bigint[]))
+	AND (NOT $5::bool OR u.premium_expires_at > now())
+	AND (NOT $6::bool OR u.verified)
+	AND (NOT $7::bool OR COALESCE(r.frozen, false))
+	AND (NOT $8::bool OR COALESCE(ap.login_email, '') <> '')
+	AND ($1::bigint = 0 OR (COALESCE(auth.last_active_at, u.created_at), u.id) < (to_timestamp(($1::double precision) / 1000000.0), $2::bigint))
+ORDER BY COALESCE(auth.last_active_at, u.created_at) DESC, u.id DESC
+LIMIT $3`, beforeActiveUS, beforeID, limit+1, domain.SystemUserIDs(),
+		f.Premium, f.Verified, f.Frozen, f.HasEmail)
 	if err != nil {
 		return nil, false, fmt.Errorf("list accounts: %w", err)
 	}
@@ -1095,7 +1390,7 @@ LIMIT $3`, beforeActiveUS, beforeID, limit+1)
 	out := make([]AccountRow, 0, limit+1)
 	for rows.Next() {
 		var item AccountRow
-		if err := rows.Scan(&item.ID, &item.Phone, &item.Username, &item.FirstName, &item.LastName, &item.CreatedAt, &item.UpdatedAt, &item.Frozen, &item.Reason, &item.Verified, &item.Scam, &item.Fake, &item.PremiumUntil, &item.LastActiveAt, &item.DeviceCount, &item.Username, &item.Collectibles); err != nil {
+		if err := rows.Scan(&item.ID, &item.Phone, &item.Username, &item.FirstName, &item.LastName, &item.CreatedAt, &item.UpdatedAt, &item.Frozen, &item.Reason, &item.Verified, &item.Scam, &item.Fake, &item.PremiumUntil, &item.LastActiveAt, &item.DeviceCount, &item.Username, &item.LoginEmail, &item.Collectibles); err != nil {
 			return nil, false, err
 		}
 		out = append(out, item)
@@ -1192,6 +1487,66 @@ ORDER BY g.last_active_at DESC, g.device_model, g.system_version, g.platform, g.
 	return groups, hasMore, nil
 }
 
+// BroadcastRow is one system-broadcast campaign. SentCount/FailedCount/
+// MaterializedCount are maintained incrementally by the delivery worker as
+// it closes out each recipient row (see internal/app/broadcast); for an
+// "all"-mode campaign still enumerating, TargetCount grows until
+// EnumerationDone.
+type BroadcastRow struct {
+	ID                int64
+	Message           string
+	TargetMode        string
+	TargetCount       int64
+	MaterializedCount int64
+	SentCount         int64
+	FailedCount       int64
+	EnumerationDone   bool
+	CreatedBy         string
+	CreatedAt         time.Time
+}
+
+const broadcastRowColumns = `
+	b.id, b.message, b.target_mode, b.target_count, b.materialized_count,
+	b.sent_count, b.failed_count, b.enumeration_done, b.created_by, b.created_at`
+
+func scanBroadcastRow(row interface{ Scan(...any) error }, item *BroadcastRow) error {
+	return row.Scan(&item.ID, &item.Message, &item.TargetMode, &item.TargetCount, &item.MaterializedCount,
+		&item.SentCount, &item.FailedCount, &item.EnumerationDone, &item.CreatedBy, &item.CreatedAt)
+}
+
+// ListBroadcasts pages campaigns newest-first.
+func (s *readStore) ListBroadcasts(ctx context.Context, beforeID int64, limit int) ([]BroadcastRow, bool, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.pool.Query(ctx, `
+SELECT `+broadcastRowColumns+`
+FROM broadcasts b
+WHERE $1::bigint = 0 OR b.id < $1
+ORDER BY b.id DESC
+LIMIT $2`, beforeID, limit+1)
+	if err != nil {
+		return nil, false, fmt.Errorf("list broadcasts: %w", err)
+	}
+	defer rows.Close()
+	out := make([]BroadcastRow, 0, limit+1)
+	for rows.Next() {
+		var item BroadcastRow
+		if err := scanBroadcastRow(rows, &item); err != nil {
+			return nil, false, fmt.Errorf("scan broadcast: %w", err)
+		}
+		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, fmt.Errorf("iterate broadcasts: %w", err)
+	}
+	hasMore := len(out) > limit
+	if hasMore {
+		out = out[:limit]
+	}
+	return out, hasMore, nil
+}
+
 func (s *readStore) AccountDetail(ctx context.Context, userID int64) (AccountDetail, error) {
 	var out AccountDetail
 	err := s.pool.QueryRow(ctx, `
@@ -1199,19 +1554,15 @@ SELECT u.id, u.phone, u.username, u.first_name, u.last_name, u.created_at, u.upd
 	u.about, u.last_seen_at, u.verified, u.scam, u.fake, u.support, u.is_bot,
 	COALESCE(r.frozen, false), COALESCE(r.reason, ''),
 	COALESCE(EXTRACT(EPOCH FROM u.premium_expires_at), 0)::bigint,
-	COALESCE(sb.balance, 0)::bigint, COALESCE(sb.granted, false),
-	COALESCE(ap.login_email, ''),
 	COALESCE(NULLIF(u.username, ''), p.username_lower, '') AS display_username,
 	`+accountCollectibleUsernamesColumn+` AS collectibles
 FROM users u
 LEFT JOIN account_restrictions r ON r.user_id = u.id
-LEFT JOIN stars_balances sb ON sb.user_id = u.id
-LEFT JOIN account_passwords ap ON ap.user_id = u.id
 LEFT JOIN peer_usernames p ON p.peer_type = 'user' AND p.peer_id = u.id AND p.editable
 WHERE u.id = $1`, userID).Scan(
 		&out.Account.ID, &out.Account.Phone, &out.Account.Username, &out.Account.FirstName, &out.Account.LastName,
 		&out.Account.CreatedAt, &out.Account.UpdatedAt, &out.About, &out.LastSeenAt, &out.Verified, &out.Scam, &out.Fake, &out.Support, &out.Bot,
-		&out.Account.Frozen, &out.Account.Reason, &out.Account.PremiumUntil, &out.StarsBalance, &out.StarsGranted, &out.LoginEmail, &out.Account.Username,
+		&out.Account.Frozen, &out.Account.Reason, &out.Account.PremiumUntil, &out.Account.Username,
 		&out.Account.Collectibles,
 	)
 	if err != nil {
@@ -1289,6 +1640,44 @@ LIMIT 30`, userID)
 		var result []byte
 		if err := rows.Scan(&a.ID, &a.CommandID, &a.Actor, &a.Action, &a.DryRun, &a.Reason, &a.Status, &a.Error, &result, &a.CreatedAt); err != nil {
 			return nil, err
+		}
+		a.Result = prettyJSON(result)
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// auditLogsGlobal is the global counterpart of auditLogs/channelAuditLogs
+// above: it walks the whole table instead of one target's slice of it, for
+// permissionAuditRead holders who need to see the console's whole action
+// trail rather than one account/channel/bot's own history. Filters are
+// optional and combined; empty means "any".
+func (s *readStore) auditLogsGlobal(ctx context.Context, actor, action, status string, limit int) ([]AuditLogRow, error) {
+	rows, err := s.pool.Query(ctx, `
+SELECT id, command_id, actor, action, dry_run, reason, status, error, result, created_at,
+	CASE WHEN target_user_id <> 0 THEN 'user' ELSE NULLIF(target_peer_type, '') END,
+	CASE WHEN target_user_id <> 0 THEN target_user_id ELSE target_peer_id END
+FROM admin_audit_logs
+WHERE ($1 = '' OR actor = $1)
+  AND ($2 = '' OR action = $2)
+  AND ($3 = '' OR status = $3)
+ORDER BY id DESC
+LIMIT $4`, actor, action, status, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list global audit logs: %w", err)
+	}
+	defer rows.Close()
+	out := make([]AuditLogRow, 0, limit)
+	for rows.Next() {
+		var a AuditLogRow
+		var result []byte
+		var targetType *string
+		if err := rows.Scan(&a.ID, &a.CommandID, &a.Actor, &a.Action, &a.DryRun, &a.Reason,
+			&a.Status, &a.Error, &result, &a.CreatedAt, &targetType, &a.TargetID); err != nil {
+			return nil, err
+		}
+		if targetType != nil {
+			a.TargetType = *targetType
 		}
 		a.Result = prettyJSON(result)
 		out = append(out, a)
@@ -1617,92 +2006,6 @@ func prettyJSON(raw []byte) string {
 		return string(raw)
 	}
 	return string(out)
-}
-
-type StickerSetRow struct {
-	// ID must round-trip through JSON as a string: these are Telegram-style
-	// snowflake ids, well past JS's 2^53 safe-integer limit.
-	ID        int64 `json:"ID,string"`
-	ShortName string
-	Title     string
-	Count     int
-	Kind      string
-	SystemKey string
-	Official  bool
-	Archived  bool
-	Installed bool
-	SortOrder int
-	CreatedAt time.Time
-	// CoverDocumentID is the first document in the set, used as a small
-	// thumbnail in the admin list. It is extracted from jsonb as text so it
-	// never passes through a JavaScript number.
-	CoverDocumentID string
-}
-
-// ListStickerSets lists non-system sticker/emoji sets. An empty kind lists all
-// non-system kinds; "system" packs stay hidden because dice/default/internal
-// resources are not hand-edited from this page.
-func (s *readStore) ListStickerSets(ctx context.Context, kind string) ([]StickerSetRow, error) {
-	kind = strings.TrimSpace(kind)
-	switch kind {
-	case "", string(domain.StickerSetKindStickers), string(domain.StickerSetKindEmoji), string(domain.StickerSetKindMasks):
-	default:
-		return nil, fmt.Errorf("invalid sticker set kind")
-	}
-	rows, err := s.pool.Query(ctx, `
-SELECT id, short_name, title, count, set_kind, system_key, official, archived, installed, sort_order, created_at,
-       COALESCE(document_ids->>0, '')
-FROM sticker_sets
-WHERE deleted = false AND set_kind <> 'system'
-  AND ($1 = '' OR set_kind = $1)
-ORDER BY set_kind, sort_order, id`, kind)
-	if err != nil {
-		return nil, fmt.Errorf("list sticker sets: %w", err)
-	}
-	defer rows.Close()
-	out := make([]StickerSetRow, 0)
-	for rows.Next() {
-		var item StickerSetRow
-		if err := rows.Scan(
-			&item.ID, &item.ShortName, &item.Title, &item.Count, &item.Kind, &item.SystemKey,
-			&item.Official, &item.Archived, &item.Installed, &item.SortOrder, &item.CreatedAt,
-			&item.CoverDocumentID,
-		); err != nil {
-			return nil, fmt.Errorf("scan sticker set: %w", err)
-		}
-		out = append(out, item)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate sticker sets: %w", err)
-	}
-	return out, nil
-}
-
-// StickerSetDocumentIDs returns document ids as strings, not int64, so the
-// browser cannot silently round 18-19 digit Telegram document ids.
-func (s *readStore) StickerSetDocumentIDs(ctx context.Context, setID int64) ([]string, error) {
-	var raw string
-	err := s.pool.QueryRow(ctx, `
-SELECT document_ids::text
-FROM sticker_sets
-WHERE id = $1 AND deleted = false`, setID).Scan(&raw)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("sticker set documents: %w", err)
-	}
-	var ids []int64
-	if raw != "" && raw != "[]" {
-		if err := json.Unmarshal([]byte(raw), &ids); err != nil {
-			return nil, fmt.Errorf("decode sticker set documents: %w", err)
-		}
-	}
-	out := make([]string, len(ids))
-	for i, id := range ids {
-		out[i] = strconv.FormatInt(id, 10)
-	}
-	return out, nil
 }
 
 // EmojiRow is a custom-emoji document projection for the admin emoji browser.
@@ -2067,436 +2370,6 @@ LIMIT $2`, collectibleID, collectibleTransferLimit)
 			&item.ToPeerType, &item.ToPeerID, &item.ToUsername,
 			&item.Currency, &item.Amount, &item.Actor, &item.Reason, &item.CommandKey, &item.CreatedAt,
 		); err != nil {
-			return nil, err
-		}
-		out = append(out, item)
-	}
-	return out, rows.Err()
-}
-
-// AccountRatingRow is one user's composite rating projection with the account
-// resolved for display. The score and every component are int64 decimal strings
-// for the same exactness reason as the collectible amounts.
-type AccountRatingRow struct {
-	UserID            int64 `json:"UserID,string"`
-	Username          string
-	FirstName         string
-	Level             int
-	Stars             int64 `json:"Stars,string"`
-	CurrentLevelStars int64 `json:"CurrentLevelStars,string"`
-	NextLevelStars    int64 `json:"NextLevelStars,string"`
-	HasNextLevel      bool
-	StarsComponent    int64 `json:"StarsComponent,string"`
-	ActivityComponent int64 `json:"ActivityComponent,string"`
-	PenaltyComponent  int64 `json:"PenaltyComponent,string"`
-	ManualComponent   int64 `json:"ManualComponent,string"`
-	PendingStars      int64 `json:"PendingStars,string"`
-	PendingDate       time.Time
-	ComputedAt        time.Time
-	UpdatedAt         time.Time
-	Version           int64 `json:"Version,string"`
-	// Computed is false for an account that has no stored projection yet. The
-	// detail view still renders it, so the operator can trigger the first
-	// recompute instead of facing a dead end.
-	Computed bool
-}
-
-// AccountRatingEventRow is one contribution ledger entry.
-type AccountRatingEventRow struct {
-	ID         int64 `json:"ID,string"`
-	UserID     int64 `json:"UserID,string"`
-	Kind       string
-	Amount     int64 `json:"Amount,string"`
-	Reason     string
-	Actor      string
-	CommandKey string
-	CreatedAt  time.Time
-}
-
-// AccountRatingDetail is the projection plus the ledger that explains it.
-type AccountRatingDetail struct {
-	Rating AccountRatingRow
-	Events []AccountRatingEventRow
-}
-
-const accountRatingSelectColumns = `r.user_id,
-	COALESCE(NULLIF(u.username, ''), p.username_lower, '') AS display_username,
-	COALESCE(u.first_name, ''),
-	r.level, r.stars, r.current_level_stars, r.next_level_stars,
-	r.stars_component, r.activity_component, r.penalty_component, r.manual_component,
-	r.pending_stars, r.pending_date, r.computed_at, r.updated_at, r.version`
-
-const accountRatingJoins = `
-FROM account_rating r
-LEFT JOIN users u ON u.id = r.user_id
-LEFT JOIN peer_usernames p ON p.peer_type = 'user' AND p.peer_id = r.user_id AND p.editable`
-
-func scanAccountRatingRow(scan func(dest ...any) error, item *AccountRatingRow) error {
-	// next_level_stars and pending_date are nullable: the first is NULL at the top
-	// level, the second whenever no score is parked.
-	var nextLevelStars *int64
-	var pendingDate *time.Time
-	if err := scan(
-		&item.UserID, &item.Username, &item.FirstName,
-		&item.Level, &item.Stars, &item.CurrentLevelStars, &nextLevelStars,
-		&item.StarsComponent, &item.ActivityComponent, &item.PenaltyComponent, &item.ManualComponent,
-		&item.PendingStars, &pendingDate, &item.ComputedAt, &item.UpdatedAt, &item.Version,
-	); err != nil {
-		return err
-	}
-	// A NULL next threshold is the maxed-out level: the TL flag is omitted, so the
-	// panel must render "no next level" instead of a next level of zero.
-	item.HasNextLevel = nextLevelStars != nil
-	if nextLevelStars != nil {
-		item.NextLevelStars = *nextLevelStars
-	}
-	if pendingDate != nil {
-		item.PendingDate = pendingDate.UTC()
-	}
-	item.Computed = true
-	return nil
-}
-
-// ListAccountRatings pages the leaderboard. Ordering and the keyset predicate
-// mirror the rating store exactly -- (level DESC, stars DESC, user_id) with the
-// cursor row resolved from beforeID -- so both surfaces page identically.
-// ListAccountRatings pages the leaderboard. query is a free-text operator search:
-// it matches a username prefix (editable or collectible), a first/last name
-// prefix, and -- when the term is numeric -- the user id, so an operator can find
-// an account the same way they do on the accounts tab.
-func (s *readStore) ListAccountRatings(ctx context.Context, minLevel int, userID, beforeID int64, limit int, query string) ([]AccountRatingRow, bool, error) {
-	if limit <= 0 {
-		limit = ratingListDefaultLimit
-	}
-	if limit > ratingListMaxLimit {
-		limit = ratingListMaxLimit
-	}
-	if minLevel < 0 {
-		minLevel = 0
-	}
-	if minLevel > domain.MaxAccountRatingLevel {
-		minLevel = domain.MaxAccountRatingLevel
-	}
-	query = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(query), "@"))
-	pattern := ""
-	queryUserID := int64(0)
-	if query != "" {
-		pattern = strings.ToLower(escapeLikePattern(query)) + "%"
-		if parsed, err := strconv.ParseInt(query, 10, 64); err == nil && parsed > 0 {
-			queryUserID = parsed
-		}
-	}
-	rows, err := s.pool.Query(ctx, `
-WITH cursor_row AS (
-	SELECT level AS c_level, stars AS c_stars, user_id AS c_user_id
-	FROM account_rating WHERE $3::bigint <> 0 AND user_id = $3
-)
-SELECT `+accountRatingSelectColumns+accountRatingJoins+`
-LEFT JOIN cursor_row c ON true
-WHERE r.level >= $1
-	AND ($2::bigint = 0 OR r.user_id = $2)
-	AND ($5::text = '' OR (
-		($6::bigint <> 0 AND r.user_id = $6)
-		OR lower(COALESCE(u.username, '')) LIKE $5
-		OR lower(COALESCE(u.first_name, '')) LIKE $5
-		OR lower(COALESCE(u.last_name, '')) LIKE $5
-		OR EXISTS (
-			SELECT 1 FROM peer_usernames pu
-			WHERE pu.peer_type = 'user' AND pu.peer_id = r.user_id
-				AND pu.username_lower LIKE $5
-		)
-	))
-	AND (
-		c.c_user_id IS NULL
-		OR r.level < c.c_level
-		OR (r.level = c.c_level AND r.stars < c.c_stars)
-		OR (r.level = c.c_level AND r.stars = c.c_stars AND r.user_id > c.c_user_id)
-	)
-ORDER BY r.level DESC, r.stars DESC, r.user_id
-LIMIT $4`, minLevel, userID, beforeID, limit+1, pattern, queryUserID)
-	if err != nil {
-		return nil, false, fmt.Errorf("list account ratings: %w", err)
-	}
-	defer rows.Close()
-	out := make([]AccountRatingRow, 0, limit+1)
-	for rows.Next() {
-		var item AccountRatingRow
-		if err := scanAccountRatingRow(rows.Scan, &item); err != nil {
-			return nil, false, err
-		}
-		out = append(out, item)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, false, err
-	}
-	hasMore := len(out) > limit
-	if hasMore {
-		out = out[:limit]
-	}
-	return out, hasMore, nil
-}
-
-// AccountRatingDetail returns one user's projection with its contribution
-// ledger.
-//
-// An account that exists but was never computed is answered with a zero-valued
-// projection carrying Computed=false, because the recompute command lives on this
-// very page: reporting "not found" for a real account would leave the operator
-// with no way to create the first projection. Only an unknown account is a 404.
-func (s *readStore) AccountRatingDetail(ctx context.Context, userID int64) (AccountRatingDetail, error) {
-	var out AccountRatingDetail
-	row := s.pool.QueryRow(ctx, `
-SELECT `+accountRatingSelectColumns+accountRatingJoins+`
-WHERE r.user_id = $1`, userID)
-	err := scanAccountRatingRow(row.Scan, &out.Rating)
-	switch {
-	case err == nil:
-	case errors.Is(err, pgx.ErrNoRows):
-		placeholder, uncomputedErr := s.uncomputedAccountRating(ctx, userID)
-		if uncomputedErr != nil {
-			return out, uncomputedErr
-		}
-		out.Rating = placeholder
-	default:
-		return out, fmt.Errorf("get account rating: %w", err)
-	}
-	events, err := s.accountRatingEvents(ctx, userID)
-	if err != nil {
-		return out, err
-	}
-	out.Events = events
-	return out, nil
-}
-
-// uncomputedAccountRating renders the projection an account would start from,
-// derived through the same threshold policy the store persists, so the panel's
-// level maths does not have to special-case a missing row.
-func (s *readStore) uncomputedAccountRating(ctx context.Context, userID int64) (AccountRatingRow, error) {
-	var row AccountRatingRow
-	err := s.pool.QueryRow(ctx, `
-SELECT u.id, COALESCE(NULLIF(u.username, ''), p.username_lower, ''), u.first_name
-FROM users u
-LEFT JOIN peer_usernames p ON p.peer_type = 'user' AND p.peer_id = u.id AND p.editable
-WHERE u.id = $1`, userID).Scan(&row.UserID, &row.Username, &row.FirstName)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return row, errReadNotFound
-		}
-		return row, fmt.Errorf("get account for rating: %w", err)
-	}
-	level, current, next, hasNext := domain.AccountRatingLevelForStars(0)
-	row.Level = level
-	row.CurrentLevelStars = current
-	row.NextLevelStars = next
-	row.HasNextLevel = hasNext
-	return row, nil
-}
-
-// StarsAccountRow is one account's current Stars position plus the size of its
-// ledger. The row only exists once an account has any Stars (credits create the
-// balance row), so a drained balance of zero is still visible and findable: an
-// audit has to see the accounts the dupe-paying bug handed stars to even after
-// they spent them. Granted tells whether the starting grant was ever paid out.
-type StarsAccountRow struct {
-	UserID    int64 `json:"UserID,string"`
-	Phone     string
-	Username  string
-	FirstName string
-	LastName  string
-	Balance   int64 `json:"Balance,string"`
-	Granted   bool
-	UpdatedAt time.Time
-	TxnCount  int64 `json:"TxnCount,string"`
-}
-
-// StarsLedgerEntryRow is one signed Stars entry, newest first: positive amounts
-// are credits, negative amounts debits. Reason is the stored reason string
-// ("grant", "topup", "gift", "adjust" for admin grants/debits, ...) and peer is
-// the counterparty when the entry moved stars between two accounts.
-type StarsLedgerEntryRow struct {
-	ID          int64 `json:"ID,string"`
-	Amount      int64 `json:"Amount,string"`
-	Date        int64 `json:"Date,string"`
-	Reason      string
-	Title       string
-	Description string
-	PeerType    string
-	PeerID      int64 `json:"PeerID,string"`
-}
-
-// starsAccountSelectColumns is shared by the leaderboard and the account ledger
-// so both surfaces render the same identity. The transaction-count subquery runs
-// against the (user_id, id DESC) index, so it is cheap on both.
-const starsAccountSelectColumns = `u.id,
-	COALESCE(u.phone, ''),
-	COALESCE(NULLIF(u.username, ''), p.username_lower, '') AS display_username,
-	COALESCE(u.first_name, ''),
-	COALESCE(u.last_name, ''),
-	sb.balance,
-	sb.granted,
-	sb.updated_at,
-	(SELECT count(*) FROM stars_transactions st WHERE st.user_id = sb.user_id)`
-
-const starsAccountFrom = `
-FROM stars_balances sb
-JOIN users u ON u.id = sb.user_id
-LEFT JOIN peer_usernames p ON p.peer_type = 'user' AND p.peer_id = sb.user_id AND p.editable`
-
-func scanStarsAccountRow(scan func(dest ...any) error, item *StarsAccountRow) error {
-	return scan(&item.UserID, &item.Phone, &item.Username, &item.FirstName, &item.LastName,
-		&item.Balance, &item.Granted, &item.UpdatedAt, &item.TxnCount)
-}
-
-// ListStarsTopAccounts pages the Stars leaderboard by current balance, ordered
-// balance DESC with the user id as the stable tie-break. The keyset cursor is the
-// last row's user id, resolved back to its (balance, user_id) position from the
-// balances table in a CTE, exactly like the account-ratings leaderboard.
-//
-// The optional free-text query matches a username prefix (editable or
-// collectible), a first/last name or phone prefix, and a bare number as the user
-// id, mirroring the accounts tab. It also widens the pool: with an empty query
-// the page is the leaderboard proper (balance > 0 only), but once an operator
-// types a search every account that ever had a Stars row is matchable, so a
-// balance spent down to zero is still found during an audit.
-func (s *readStore) ListStarsTopAccounts(ctx context.Context, beforeID int64, limit int, query string) ([]StarsAccountRow, bool, error) {
-	if limit <= 0 {
-		limit = starsListDefaultLimit
-	}
-	if limit > starsListMaxLimit {
-		limit = starsListMaxLimit
-	}
-	query = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(query), "@"), "+"))
-	pattern := ""
-	queryUserID := int64(0)
-	if query != "" {
-		pattern = strings.ToLower(escapeLikePattern(query)) + "%"
-		if parsed, err := strconv.ParseInt(query, 10, 64); err == nil && parsed > 0 {
-			queryUserID = parsed
-		}
-	}
-	rows, err := s.pool.Query(ctx, `
-WITH cursor_row AS (
-	SELECT balance AS c_balance, user_id AS c_user_id
-	FROM stars_balances WHERE $1::bigint <> 0 AND user_id = $1
-)
-SELECT `+starsAccountSelectColumns+starsAccountFrom+`
-LEFT JOIN cursor_row c ON true
-WHERE (($3::text = '' AND sb.balance > 0) OR ($3::text <> '' AND (
-	($4::bigint <> 0 AND sb.user_id = $4)
-	OR lower(COALESCE(u.username, '')) LIKE $2::text
-	OR lower(COALESCE(u.first_name, '')) LIKE $2::text
-	OR lower(COALESCE(u.last_name, '')) LIKE $2::text
-	OR lower(COALESCE(u.phone, '')) LIKE $2::text
-	OR EXISTS (
-		SELECT 1 FROM peer_usernames pu
-		WHERE pu.peer_type = 'user' AND pu.peer_id = sb.user_id
-			AND pu.username_lower LIKE $2::text
-	)
-)))
-AND (
-	c.c_user_id IS NULL
-	OR sb.balance < c.c_balance
-	OR (sb.balance = c.c_balance AND sb.user_id > c.c_user_id)
-)
-ORDER BY sb.balance DESC, sb.user_id
-LIMIT $5::int`, beforeID, pattern, query, queryUserID, limit+1)
-	if err != nil {
-		return nil, false, fmt.Errorf("list stars top accounts: %w", err)
-	}
-	defer rows.Close()
-	out := make([]StarsAccountRow, 0, limit+1)
-	for rows.Next() {
-		var item StarsAccountRow
-		if err := scanStarsAccountRow(rows.Scan, &item); err != nil {
-			return nil, false, err
-		}
-		out = append(out, item)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, false, err
-	}
-	hasMore := len(out) > limit
-	if hasMore {
-		out = out[:limit]
-	}
-	return out, hasMore, nil
-}
-
-// starsAccount resolves one account's current Stars position. An account that
-// never had a Stars row reports errReadNotFound so the API answers 404: there is
-// no ledger to audit and the panel has to say so instead of drawing an empty one.
-func (s *readStore) starsAccount(ctx context.Context, userID int64) (StarsAccountRow, error) {
-	var out StarsAccountRow
-	err := scanStarsAccountRow(s.pool.QueryRow(ctx,
-		`SELECT `+starsAccountSelectColumns+starsAccountFrom+` WHERE sb.user_id = $1`, userID).Scan, &out)
-	switch {
-	case err == nil:
-		return out, nil
-	case errors.Is(err, pgx.ErrNoRows):
-		return out, errReadNotFound
-	default:
-		return out, fmt.Errorf("get stars account: %w", err)
-	}
-}
-
-// StarsAccountLedger returns one account's signed history, newest first, paged
-// by keyset on the transaction id (beforeID = "everything older than this id").
-// The account summary rides along so the detail page renders identity, current
-// balance and ledger size together without a second query.
-func (s *readStore) StarsAccountLedger(ctx context.Context, userID, beforeID int64, limit int) (StarsAccountRow, []StarsLedgerEntryRow, bool, error) {
-	if limit <= 0 {
-		limit = starsHistoryDefaultLimit
-	}
-	if limit > starsHistoryMaxLimit {
-		limit = starsHistoryMaxLimit
-	}
-	account, err := s.starsAccount(ctx, userID)
-	if err != nil {
-		return account, nil, false, err
-	}
-	rows, err := s.pool.Query(ctx, `
-SELECT id, amount, date, reason, title, description, peer_type, COALESCE(peer_id, 0)
-FROM stars_transactions
-WHERE user_id = $1 AND ($2::bigint = 0 OR id < $2)
-ORDER BY id DESC
-LIMIT $3`, userID, beforeID, limit+1)
-	if err != nil {
-		return account, nil, false, fmt.Errorf("list stars ledger: %w", err)
-	}
-	defer rows.Close()
-	out := make([]StarsLedgerEntryRow, 0, limit+1)
-	for rows.Next() {
-		var item StarsLedgerEntryRow
-		if err := rows.Scan(&item.ID, &item.Amount, &item.Date, &item.Reason, &item.Title, &item.Description, &item.PeerType, &item.PeerID); err != nil {
-			return account, nil, false, err
-		}
-		out = append(out, item)
-	}
-	if err := rows.Err(); err != nil {
-		return account, nil, false, err
-	}
-	hasMore := len(out) > limit
-	if hasMore {
-		out = out[:limit]
-	}
-	return account, out, hasMore, nil
-}
-
-func (s *readStore) accountRatingEvents(ctx context.Context, userID int64) ([]AccountRatingEventRow, error) {
-	rows, err := s.pool.Query(ctx, `
-SELECT id, user_id, kind, amount, reason, actor, COALESCE(command_key, ''), created_at
-FROM account_rating_events
-WHERE user_id = $1
-ORDER BY id DESC
-LIMIT $2`, userID, ratingEventLimit)
-	if err != nil {
-		return nil, fmt.Errorf("list account rating events: %w", err)
-	}
-	defer rows.Close()
-	out := make([]AccountRatingEventRow, 0)
-	for rows.Next() {
-		var item AccountRatingEventRow
-		if err := rows.Scan(&item.ID, &item.UserID, &item.Kind, &item.Amount, &item.Reason, &item.Actor, &item.CommandKey, &item.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, item)

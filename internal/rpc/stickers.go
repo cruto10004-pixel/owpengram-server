@@ -3,6 +3,7 @@ package rpc
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"hash/fnv"
 
 	"github.com/owpengram/owpengram-td/tg"
@@ -12,8 +13,9 @@ import (
 	"telesrv/internal/domain"
 )
 
-// 本文件把 reaction / sticker 资源 RPC 接到真实 seed 数据（documents / sticker_sets /
-// available_reactions）；Files 服务缺失或资源未导入时回退到 tdesktop 兼容 stub。
+// This file wires the reaction / sticker resource RPCs to real seed data (documents /
+// sticker_sets / available_reactions); when the Files service is missing or the
+// resources are not imported, it falls back to the tdesktop compatibility stub.
 
 func (r *Router) onMessagesGetAvailableReactions(ctx context.Context, hash int) (tg.MessagesAvailableReactionsClass, error) {
 	if r.deps.Files == nil {
@@ -38,8 +40,10 @@ func (r *Router) onMessagesGetAvailableReactions(ctx context.Context, hash int) 
 	return tgAvailableReactions(reactions, docByID, catalogHash), nil
 }
 
-// onMessagesGetAvailableEffects 返回消息发送特效目录(全局静态,seed 进内存)。镜像
-// getAvailableReactions:文档批量预加载后由 tgAvailableEffects 组装,hash 命中回 NotModified。
+// onMessagesGetAvailableEffects returns the message-effects catalog (global static,
+// seeded into memory). It mirrors getAvailableReactions: documents are batch
+// preloaded and assembled by tgAvailableEffects, and a hash match returns
+// NotModified.
 func (r *Router) onMessagesGetAvailableEffects(ctx context.Context, hash int) (tg.MessagesAvailableEffectsClass, error) {
 	empty := func() *tg.MessagesAvailableEffects {
 		return &tg.MessagesAvailableEffects{Hash: 0, Effects: []tg.AvailableEffect{}, Documents: []tg.DocumentClass{}}
@@ -54,8 +58,8 @@ func (r *Router) onMessagesGetAvailableEffects(ctx context.Context, hash int) (t
 	if len(effects) == 0 {
 		return empty(), nil
 	}
-	// catalogHash 在 seed 时算好(全局静态),命中即零查库返回 NotModified——必须在
-	// GetDocuments(唯一打 PG 的点)之前。
+	// catalogHash is computed at seed time (global static); a hit returns NotModified
+	// with zero DB queries - and must come before GetDocuments (the only PG hit).
 	if hash == catalogHash {
 		return &tg.MessagesAvailableEffectsNotModified{}, nil
 	}
@@ -67,6 +71,14 @@ func (r *Router) onMessagesGetAvailableEffects(ctx context.Context, hash int) (t
 }
 
 func (r *Router) onMessagesGetStickerSet(ctx context.Context, req *tg.MessagesGetStickerSetRequest) (tg.MessagesStickerSetClass, error) {
+	dice := false
+	if req != nil {
+		_, dice = req.Stickerset.(*tg.InputStickerSetDice)
+	}
+	if dice && r.deps.Files == nil {
+		return nil, tgerr400("STICKERSET_INVALID")
+	}
+
 	if req == nil || r.deps.Files == nil {
 		return tdesktop.StickerSet(req), nil
 	}
@@ -78,8 +90,10 @@ func (r *Router) onMessagesGetStickerSet(ctx context.Context, req *tg.MessagesGe
 	if err != nil {
 		return nil, internalErr()
 	}
-	// 观测：量化客户端反复请求哪些集（同集重试 vs 大量不同集）。未 seed 集走 stub，
-	// 由 ResolveStickerSet 的负缓存短路 PG；这里只记 ref 与命中情况。
+	// Observability: measure which sets clients repeatedly request (retries of the same
+	// set vs many distinct sets). Unseeded sets go to the stub, with
+	// ResolveStickerSet's negative cache short-circuiting PG; here we only log the
+	// ref and the hit outcome.
 	if r.log != nil {
 		r.log.Debug("getStickerSet",
 			zap.String("ref_kind", string(ref.Kind)),
@@ -89,6 +103,9 @@ func (r *Router) onMessagesGetStickerSet(ctx context.Context, req *tg.MessagesGe
 			zap.Bool("found", found),
 			zap.Int("request_hash", req.Hash),
 		)
+	}
+	if dice && (!found || !completeDiceStickerSet(set, docs, req.Stickerset.(*tg.InputStickerSetDice).Emoticon)) {
+		return nil, tgerr400("STICKERSET_INVALID")
 	}
 	if !found {
 		if fallbackSet, fallbackDocs, fallbackFound, fallbackErr := r.resolvePlaceholderStickerSet(ctx, ref); fallbackErr != nil {
@@ -108,7 +125,8 @@ func (r *Router) onMessagesGetStickerSet(ctx context.Context, req *tg.MessagesGe
 			}
 			return tgMessagesStickerSet(fallbackSet, fallbackDocs), nil
 		}
-		// 未 seed 的系统集 / 未知短名：回退兼容 stub，避免破坏客户端。
+		// Unseeded system set / unknown short name: fall back to the compatibility
+		// stub to avoid breaking clients.
 		return tdesktop.StickerSet(req), nil
 	}
 	if req.Hash != 0 && req.Hash == set.Hash {
@@ -146,8 +164,9 @@ func (r *Router) resolvePlaceholderStickerSet(ctx context.Context, ref domain.St
 
 const androidPlaceholderStickerDocumentLimit = 7
 
-// Android 的两个内建 placeholder 名称没有独立 seed。兼容投影使用稳定的独立
-// identity，避免复用 AnimatedEmoji 的 set id/hash 后与真正的 598 文档缓存互相覆盖。
+// Android's two built-in placeholder names have no dedicated seed. The compatibility
+// projection uses a stable, distinct identity so that reusing AnimatedEmoji's set
+// id/hash does not make it overwrite the real 598-document cache.
 var clientPlaceholderStickerSets = []domain.StickerSet{
 	{
 		ID:         7_776_100_000_000_001,
@@ -319,7 +338,8 @@ func (r *Router) allStickersForKind(ctx context.Context, hash int64, kind domain
 		return nil, err
 	}
 	if !handled {
-		// 兼容无 per-user 安装态的测试/旧内存路径：从目录缓存读全局 installed 标志。
+		// Compatibility for tests / the old in-memory path without per-user install
+		// state: read the global installed flag from the catalog cache.
 		sets = installedGlobalStickerSets(r.stickerCatalogSets(ctx, kind))
 	}
 	if len(sets) == 0 {
@@ -433,7 +453,8 @@ func installedGlobalStickerSets(sets []domain.StickerSet) []domain.StickerSet {
 	return out
 }
 
-// featuredCoversPerSet 限制每个 featured 集解析的封面贴纸数量（trending 预览用）。
+// featuredCoversPerSet bounds the number of cover stickers resolved per featured set
+// (for the trending preview).
 const featuredCoversPerSet = 5
 
 func (r *Router) onMessagesGetFeaturedStickers(ctx context.Context, hash int64) (tg.MessagesFeaturedStickersClass, error) {
@@ -448,53 +469,128 @@ func (r *Router) onMessagesGetOldFeaturedStickers(ctx context.Context, req *tg.M
 	if req == nil {
 		return r.onMessagesGetFeaturedStickers(ctx, 0)
 	}
-	return r.onMessagesGetFeaturedStickers(ctx, req.Hash)
+	full, err := r.onMessagesGetFeaturedStickers(ctx, req.Hash)
+	if err != nil {
+		return nil, err
+	}
+	// offset/limit page through the full featured list; the hash still covers
+	// the whole list, so a paged request never answers NotModified.
+	featured, ok := full.(*tg.MessagesFeaturedStickers)
+	if !ok || req.Offset <= 0 && req.Limit <= 0 {
+		return full, nil
+	}
+	offset := req.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > len(featured.Sets) {
+		offset = len(featured.Sets)
+	}
+	end := len(featured.Sets)
+	if req.Limit > 0 && offset+req.Limit < end {
+		end = offset + req.Limit
+	}
+	featured.Sets = featured.Sets[offset:end]
+	return featured, nil
 }
 
-// featuredStickersForKind 把已 seed 的（未归档）贴纸/emoji 集作为 trending 呈现。
-// 性能：先用集目录 hash 比对，命中即返回 *NotModified——封面文档解析只在 cache-miss
-// 时发生（一次批量 GetDocuments），避免每次请求都解析封面。
+// featuredStickersForKind presents the seeded (non-archived) sticker/emoji sets as
+// trending. Performance: first compare the set-catalog hash; a hit returns
+// *NotModified, and cover-document resolution only happens on a cache miss (one
+// batch GetDocuments), avoiding resolving covers on every request.
 func (r *Router) featuredStickersForKind(ctx context.Context, hash int64, kind domain.StickerSetKind) (tg.MessagesFeaturedStickersClass, error) {
-	if r.deps.Files == nil {
-		return messagesFeaturedStickersEmpty(hash), nil
+	// perf: read the sets from the catalog cache (a hash hit within the TTL avoids PG,
+	// and covers are resolved only on a cache miss).
+	sets, err := r.loadStickerCatalogSets(ctx, kind)
+	if err != nil {
+		return nil, internalErr()
 	}
-	// perf：从目录缓存读集（TTL 内 hash 命中不打 PG，封面仅 cache-miss 解析）。
-	sets := r.stickerCatalogSets(ctx, kind)
-	visible := make([]domain.StickerSet, 0, len(sets))
-	for _, s := range sets {
-		if s.ID == 0 || s.Archived {
-			continue
-		}
-		visible = append(visible, s)
-	}
+	visible := domain.SearchStickerSets(sets, kind, "")
 	if len(visible) == 0 {
 		return messagesFeaturedStickersEmpty(hash), nil
 	}
-	var err error
 	visible, err = r.stickerSetsWithViewerInstallState(ctx, kind, visible)
 	if err != nil {
 		return nil, err
 	}
 	catalogHash := featuredStickerSetsHash(visible)
-	if hash != 0 && hash == catalogHash {
-		// 关键 perf 短路：目录未变直接返回，不解析任何封面文档。
+	viewerUserID, _ := UserIDFrom(ctx)
+	unread, err := r.featuredStickerUnreadIDs(ctx, viewerUserID, visible)
+	if err != nil {
+		return nil, internalErr()
+	}
+	responseHash := featuredStickersHashWithUnread(catalogHash, unread)
+	if hash != 0 && hash == responseHash {
+		// Critical perf short-circuit: the catalog and read state are unchanged,
+		// so return directly without resolving any cover documents.
 		return &tg.MessagesFeaturedStickersNotModified{Count: len(visible)}, nil
 	}
-	covers := r.resolveFeaturedCovers(ctx, visible)
+	covers, err := r.resolveFeaturedCovers(ctx, visible)
+	if err != nil {
+		return nil, internalErr()
+	}
 	covered := make([]tg.StickerSetCoveredClass, 0, len(visible))
 	for _, s := range visible {
 		covered = append(covered, featuredCoveredSet(s, covers))
 	}
 	return &tg.MessagesFeaturedStickers{
-		Hash:   catalogHash,
+		Hash:   responseHash,
 		Count:  len(visible),
 		Sets:   covered,
-		Unread: []int64{},
+		Unread: unread,
 	}, nil
 }
 
-// resolveFeaturedCovers 批量解析所有 featured 集的前若干封面文档（一次查询）。
-func (r *Router) resolveFeaturedCovers(ctx context.Context, sets []domain.StickerSet) map[int64]domain.Document {
+const maxFeaturedStickerReadIDs = 10000
+
+func (r *Router) featuredStickerUnreadIDs(ctx context.Context, userID int64, sets []domain.StickerSet) ([]int64, error) {
+	unread := make([]int64, 0, len(sets))
+	if userID == 0 {
+		return unread, nil
+	}
+	read := make(map[int64]struct{})
+	if r.deps.FeaturedStickers != nil {
+		ids, err := r.deps.FeaturedStickers.ListFeaturedStickerReadIDs(ctx, userID, maxFeaturedStickerReadIDs)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range ids {
+			read[id] = struct{}{}
+		}
+	}
+	for _, set := range sets {
+		if set.ID == 0 || set.Archived {
+			continue
+		}
+		if _, ok := read[set.ID]; !ok {
+			unread = append(unread, set.ID)
+		}
+	}
+	return unread, nil
+}
+
+func (r *Router) markFeaturedStickersRead(ctx context.Context, userID int64, ids []int64) error {
+	if r == nil || userID == 0 || len(ids) == 0 || r.deps.FeaturedStickers == nil {
+		return nil
+	}
+	return r.deps.FeaturedStickers.MarkFeaturedStickersRead(ctx, userID, ids)
+}
+
+func featuredStickersHashWithUnread(catalogHash int64, unread []int64) int64 {
+	if len(unread) == 0 {
+		return catalogHash
+	}
+	h := fnv.New64a()
+	fmt.Fprintf(h, "catalog=%d:unread=", catalogHash)
+	for _, id := range unread {
+		fmt.Fprintf(h, "%d,", id)
+	}
+	return int64(h.Sum64())
+}
+
+// resolveFeaturedCovers batch-resolves the first few cover documents of every
+// featured set (one query).
+func (r *Router) resolveFeaturedCovers(ctx context.Context, sets []domain.StickerSet) (map[int64]domain.Document, error) {
 	ids := make([]int64, 0, len(sets)*featuredCoversPerSet)
 	for _, s := range sets {
 		for i, id := range s.DocumentIDs {
@@ -507,16 +603,17 @@ func (r *Router) resolveFeaturedCovers(ctx context.Context, sets []domain.Sticke
 		}
 	}
 	if len(ids) == 0 {
-		return nil
+		return nil, nil
 	}
 	docs, err := r.deps.Files.GetDocuments(ctx, ids)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	return documentsByID(docs)
+	return documentsByID(docs), nil
 }
 
-// featuredCoveredSet 用已解析的封面构造 covered set；无封面时回退 noCovered。
+// featuredCoveredSet builds a covered set from the resolved covers; falls back to
+// noCovered when there are none.
 func featuredCoveredSet(s domain.StickerSet, covers map[int64]domain.Document) tg.StickerSetCoveredClass {
 	out := make([]tg.DocumentClass, 0, featuredCoversPerSet)
 	for i, id := range s.DocumentIDs {
@@ -645,4 +742,56 @@ func tdesktopHashUpdate(hash uint64, value int64) uint64 {
 	hash ^= hash >> 4
 	hash += uint64(value)
 	return hash
+}
+
+// Dice renderers address every final result; casino additionally uses fixed document offsets.
+// An incomplete success prevents clients from retrying and can leave an endless animation.
+func completeDiceStickerSet(set domain.StickerSet, docs []domain.Document, emoticon string) bool {
+	emoticon = normalizeDiceEmoticon(emoticon)
+	sides, ok := diceValueSides(emoticon)
+	if !ok {
+		return false
+	}
+	valid := make(map[int64]bool, len(docs))
+	for _, doc := range docs {
+		valid[doc.ID] = doc.IsSticker() && doc.MimeType == "application/x-tgsticker" && doc.Size > 0
+	}
+	if emoticon == "🎰" {
+		if len(docs) < 21 || len(set.DocumentIDs) < 21 {
+			return false
+		}
+		for i := 0; i < 21; i++ {
+			if !valid[docs[i].ID] || docs[i].ID != set.DocumentIDs[i] {
+				return false
+			}
+		}
+		return true
+	}
+	covered := make([]bool, sides+1)
+	for _, pack := range set.Packs {
+		if len(pack.Emoticon) == 0 {
+			continue
+		}
+		index := -1
+		if pack.Emoticon[0] == '#' {
+			index = 0
+		} else if pack.Emoticon[0] >= '1' && pack.Emoticon[0] <= '6' {
+			index = int(pack.Emoticon[0] - '0')
+		}
+		if index < 0 || index > sides {
+			continue
+		}
+		for _, id := range pack.DocumentIDs {
+			if valid[id] {
+				covered[index] = true
+				break
+			}
+		}
+	}
+	for _, present := range covered {
+		if !present {
+			return false
+		}
+	}
+	return true
 }

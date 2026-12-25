@@ -1,13 +1,15 @@
-// Package config 负责 telesrv 运行配置的加载与校验。
+// Package config loads and validates telesrv's runtime configuration.
 package config
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
-	"net"
+	"math"
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +21,7 @@ import (
 	"telesrv/internal/domain"
 	"telesrv/internal/embeddedpg"
 	"telesrv/internal/links"
+	"telesrv/internal/ton"
 )
 
 // Storage retention modes for TELESRV_STORAGE_RETENTION_MODE. See
@@ -34,26 +37,67 @@ const (
 	defaultCountryCode = "CN"
 )
 
-// Config 是 telesrv 的运行配置。
+// Configuration modes selected by TELESRV_CONFIG_MODE (docs/configuration-center.md §4.1).
+const (
+	// ConfigModeDevelopment keeps the legacy behaviour: `.env` is read and the
+	// .env editor is available.
+	ConfigModeDevelopment = "development"
+	// ConfigModeProduction ignores `.env`, requires secrets to be delivered by
+	// the platform (Vault Agent/VSO), and hides the .env editor.
+	ConfigModeProduction = "production"
+)
+
+// configModeFromEnv validates TELESRV_CONFIG_MODE. An unset value defaults to
+// development; any value outside the two modes fails startup.
+func configModeFromEnv() (string, error) {
+	raw := strings.TrimSpace(os.Getenv("TELESRV_CONFIG_MODE"))
+	switch raw {
+	case "":
+		return ConfigModeDevelopment, nil
+	case ConfigModeDevelopment, ConfigModeProduction:
+		return raw, nil
+	default:
+		return "", fmt.Errorf("TELESRV_CONFIG_MODE must be %q or %q, got %q", ConfigModeDevelopment, ConfigModeProduction, raw)
+	}
+}
+
+// OnrampProviderConfig declares one wallet on-ramp gateway. It is parsed from
+// the TELESRV_ONRAMP_PROVIDERS JSON array. It carries only gateway metadata plus
+// the server-side TON price; createOnrampSession opens a wallet_topup payment
+// intent through the paymentproviders stack, so no invoice gateway is attached
+// here.
+type OnrampProviderConfig struct {
+	ID        string   `json:"id"`
+	Name      string   `json:"name"`
+	Currency  string   `json:"currency"`
+	Crypto    []string `json:"crypto"`
+	Base      []string `json:"base"`
+	MinAmount string   `json:"min_amount"`
+	MaxAmount string   `json:"max_amount"`
+	Methods   []string `json:"methods"`
+	// NanotonPerUnit is the nanoton credited per whole base-currency unit for a
+	// wallet top-up. It is the server-side price that sizes the credit; zero
+	// leaves wallet top-ups failing closed.
+	NanotonPerUnit int64 `json:"nanoton_per_unit"`
+}
+
+// Config is telesrv's runtime configuration.
 type Config struct {
-	// ListenAddr 是 MTProto TCP 监听地址。
-	// 需与 TDesktop patch 指向的自建 DC 地址/端口一致（记录于 docs/tdesktop-patch-notes.md）。
+	// ListenAddr is the MTProto TCP listen address.
+	// It must match the self-hosted DC address/port the TDesktop patch points at (recorded in docs/tdesktop-patch-notes.md).
 	ListenAddr string
-	// WebSocketEnable 在同一端口启用 MTProto-over-WebSocket 分流（WebA/telegram-tt）。
+	// WebSocketEnable enables MTProto-over-WebSocket multiplexing on the same port (WebA/telegram-tt).
 	WebSocketEnable bool
-	// WebSocketAllowedOrigins 是允许浏览器发起 WS upgrade 的页面 origin；"*" 仅用于临时调试。
+	// WebSocketAllowedOrigins lists page origins allowed to initiate a browser WS upgrade; "*" is only for temporary debugging.
 	WebSocketAllowedOrigins []string
-	// WebClientEnable serves the web client embedded in the binary (see
-	// internal/webclient) on the same port. Needs WebSocketEnable.
-	WebClientEnable bool
-	// AdvertiseIP 是写入 help.getConfig DCOptions 的对外可达 IP（客户端据此连接本 DC）。
+	// AdvertiseIP is the externally reachable IP written into help.getConfig DCOptions (clients use it to connect to this DC).
 	AdvertiseIP string
-	// RSAKeyPath 是 server RSA 私钥的 PEM 路径；不存在时自动生成。
+	// RSAKeyPath is the PEM path of the server RSA private key; generated automatically when missing.
 	RSAKeyPath string
-	// DC 是本 server 的 DC ID。
+	// DC is this server's DC ID.
 	DC int
-	// DefaultCountryCode 是 help.getNearestDc 返回的 ISO 3166-1 alpha-2 国家码。
-	// 客户端登录页据此预选国家和国际电话区号；例如 CN 对应 +86。
+	// DefaultCountryCode is the ISO 3166-1 alpha-2 country code returned by help.getNearestDc.
+	// The client login page preselects the country and international dialing code from it; e.g. CN maps to +86.
 	DefaultCountryCode string
 	// StrictDCCheck turns on exact DC-ID validation for the permanent-key
 	// exchange (default off = lenient). See mtprotoedge.Options.StrictDC doc
@@ -62,15 +106,37 @@ type Config struct {
 	// so a mismatched client-chosen dc_id is expected, not an attack — strict
 	// mode exists only for a hypothetical future real multi-DC deployment.
 	StrictDCCheck bool
-	// MTProtoMaxConnections / PerIP 覆盖 raw Accept、codec sniff、握手到认证 session
-	// 的完整物理连接生命周期；负数关闭对应 admission 上限。
+	// LogLevel is the zap level of the process logger (debug|info|warn|error).
+	// It is a Hot setting: a change is applied to the live logger without a
+	// restart (see cmd/telesrv's config reloader).
+	LogLevel string
+	// ConfigMode is TELESRV_CONFIG_MODE: development (default) keeps the .env
+	// loader; production ignores .env and expects platform-delivered secrets.
+	ConfigMode string
+	// Vault bootstrap (L0) for the Configuration Center's secret store. These
+	// are read the same way as every other setting (process env, then .env in
+	// development) so a deployment can inject them either way.
+	VaultAddr       string
+	VaultRole       string
+	VaultNamespace  string
+	VaultCACert     string
+	VaultAuthMount  string
+	VaultToken      string
+	VaultTokenFile  string
+	VaultSecretPath string
+	// CheckNumberFormat requires ordinary phone numbers to pass assigned-range validation. Off by default,
+	// so a 4-32 digit, non-zero-leading number a national numbering plan cannot describe may still be used as
+	// a login identity. +888 virtual numbers and reserved system numbers keep their own separate rules.
+	CheckNumberFormat bool
+	// MTProtoMaxConnections / PerIP cover the full physical connection lifecycle from raw Accept, codec sniff
+	// and handshake to authenticated session; a negative value disables the corresponding admission limit.
 	MTProtoMaxConnections      int
 	MTProtoMaxConnectionsPerIP int
-	// MTProtoMaxConcurrentHandshakes 限制昂贵 RSA/DH exchange 并发；负数关闭。
+	// MTProtoMaxConcurrentHandshakes limits concurrency of the expensive RSA/DH exchange; a negative value disables it.
 	MTProtoMaxConcurrentHandshakes int
-	// MTProto RPC 使用 Server 共享公平调度器；per-connection 与 global 预算共同限制
-	// goroutine、排队任务和 request memory charge。legacy charge 等于 copied body，
-	// exact charge 是 typed decode 前的保守 materialization 上界，不等同 wire bytes。
+	// MTProto RPC uses the Server's shared fair scheduler; the per-connection and global budgets together limit
+	// goroutines, queued tasks and request memory charge. legacy charge equals the copied body, while
+	// exact charge is a conservative materialization upper bound before typed decode and is not equal to wire bytes.
 	MTProtoRPCMaxInflight    int
 	MTProtoRPCQueueSize      int
 	MTProtoRPCTimeout        time.Duration
@@ -88,30 +154,88 @@ type Config struct {
 	MTProtoRPCExecutionAuthMaxEntries    int
 	MTProtoRPCExecutionSessionMaxEntries int
 	MTProtoRPCExecutionPendingPerAuth    int
-	// MTProtoInboundFrameGlobalMaxBytes 是 transport wire + 最大解密 plaintext 的
-	// 进程级在途预算；frame 长度读出后、payload 分配前预留。
+	// MTProtoInboundFrameGlobalMaxBytes is the process-wide in-flight budget for transport wire + maximum
+	// decrypted plaintext; it is reserved after the frame length is read and before the payload is allocated.
 	MTProtoInboundFrameGlobalMaxBytes int64
-	// MTProto outbound mailbox 按连接有界；resend pending body 另受 Server 全局预算约束。
-	MTProtoOutboundQueueSize             int
-	MTProtoOutboundControlQueueSize      int
-	MTProtoOutboundTrackedGlobalMaxBytes int64
-	MTProtoOutboundWriteGlobalMaxBytes   int64
+	// The MTProto outbound mailbox is bounded per connection; the resend pending body is separately constrained by the Server's global budget.
+	MTProtoOutboundQueueSize              int
+	MTProtoOutboundControlQueueSize       int
+	MTProtoOutboundTrackedGlobalMaxBytes  int64
+	MTProtoOutboundCriticalGlobalMaxBytes int64
+	MTProtoOutboundWriteGlobalMaxBytes    int64
 
-	// DebugAddr 是 net/http/pprof 调试端点监听地址（CPU/heap/goroutine/mutex/block 剖析）。
-	// telesrv 是宿主进程、不在 docker 内，docker stats 看不到它，性能定位主要靠此端点。
-	// 默认仅绑 127.0.0.1，避免 profile 数据对外暴露；置空关闭。生产需远程抓取时走 SSH 隧道，
-	// 不要改成 0.0.0.0。
+	// DebugAddr is the listen address of the net/http/pprof debug endpoint (CPU/heap/goroutine/mutex/block profiling).
+	// telesrv is a host process, not inside docker, so docker stats cannot see it and performance analysis relies
+	// mainly on this endpoint. It binds only 127.0.0.1 by default to avoid exposing profile data; empty disables it.
+	// For remote captures in production use an SSH tunnel; do not change it to 0.0.0.0.
 	DebugAddr string
-	// BotAPIAddr 是最小 HTTP Bot API 网关监听地址；为空关闭。该网关复用 MTProto
-	// app/store 事实源，不维护独立 bot 状态。
+	// BotAPIAddr is the listen address of the minimal HTTP Bot API gateway; empty disables it. The gateway reuses
+	// the MTProto app/store source of truth and keeps no separate bot state.
 	BotAPIAddr string
-	// AdminAPIAddr 是 telesrv 进程内管理写 API 监听地址；为空关闭。
+	// BotAPIWebhookAllowPrivateNetworks permits webhooks to access internal services.
+	// Enable only when all bots are trusted. Proxies remain disabled.
+	BotAPIWebhookAllowPrivateNetworks bool
+	// BotAPIPublicURL is the client-reachable Bot API base URL that BotFather
+	// shows next to a token; empty shows none.
+	BotAPIPublicURL string
+	// ServerlessEnabled mounts the optional Telegram Serverless (tgcloud)
+	// management API on the public-link listener so the official @tgcloud/cli
+	// can deploy bot projects to this server. Disabled by default; nothing is
+	// mounted and no state is allocated while it is false.
+	ServerlessEnabled bool
+	// ServerlessBasePath is the URL path prefix the management API is served
+	// under. The CLI's TG_CLOUD_API_URL must include it, e.g.
+	// https://example.net/serverless.
+	ServerlessBasePath string
+	// ServerlessPublicBaseURL is advertised to the CLI as the origin of hosted
+	// Mini App static sites (e.g. https://example.net). Empty disables site URLs.
+	ServerlessPublicBaseURL string
+	// ServerlessToken is an optional bootstrap CLI access token of the form
+	// app<id>:<secret>. It pre-registers one serverless app at startup so the
+	// feature can be evaluated before BotFather token provisioning exists.
+	ServerlessToken string
+	// ServerlessBotID is the numeric bot user id bound to ServerlessToken. It is
+	// carried to the runtime and unused by the stub engine.
+	ServerlessBotID int64
+	// ServerlessEngine selects the module runtime: "stub" (no JavaScript, the
+	// default) or "node" (isolated V8 via the embedded Node worker).
+	ServerlessEngine string
+	// ServerlessNodePath is the Node.js executable for the "node" engine; empty
+	// means "node" on PATH.
+	ServerlessNodePath string
+	// ServerlessRuntimeRoot is a directory whose node_modules contains
+	// isolated-vm, resolved by the "node" engine's worker.
+	ServerlessRuntimeRoot string
+	// ServerlessDataDir holds one SQLite database file per serverless app.
+	ServerlessDataDir string
+	// ServerlessSiteBasePath is the URL path prefix hosted Mini App sites are
+	// served under, e.g. /app.
+	ServerlessSiteBasePath string
+	// ServerlessStore selects the project store: "memory" (default, resets on
+	// restart) or "postgres".
+	ServerlessStore string
+	// GramsrvBotChatIDs is the exact private-chat allowlist for the built-in
+	// @gramsrv operator bot. Values are numeric user/chat IDs, never usernames.
+	GramsrvBotChatIDs         []int64
+	StarGiftCrossCraftUserIDs []int64
+	// AdminAPIAddr is the listen address of the in-process telesrv admin write API; empty disables it.
 	AdminAPIAddr string
-	// AdminAPIToken 是 Admin API bearer token；开启 AdminAPIAddr 时必须显式配置。
+	// AdminAPIToken is the Admin API bearer token; it must be configured explicitly when AdminAPIAddr is enabled.
 	AdminAPIToken string
-	// PublicBaseURL 是所有客户端可见 telesrv 链接的公开根 URL。
-	// 生产默认 https://owpengram.org；本地可设为 http://127.0.0.1:2401。
+	// PublicBaseURL is the public root URL of every client-visible telesrv link.
+	// Production defaults to https://telesrv.net; locally it can be http://127.0.0.1:2401.
 	PublicBaseURL string
+	// StatsTokenSecret signs statistics zoom/async graph tokens. Multi-instance
+	// deployments must configure the same value on every node; empty uses a
+	// per-process random key (single-instance use only).
+	StatsTokenSecret string
+	// ContactTokenSecret signs contacts.exportContactToken URLs. Multi-instance
+	// deployments must configure the same value on every node; empty uses a
+	// per-process random key (single-instance use only).
+	ContactTokenSecret string
+	// Branding is the process-level read-only snapshot of every client-visible product name; protocol
+	// identifiers, client-detection tokens and compatibility headers are not part of the branding config.
+	Branding branding.Config
 	// UpdatePublicURL is advertised to native clients through
 	// help.getConfig.autoupdate_url_prefix. Empty disables desktop updates.
 	UpdatePublicURL string
@@ -119,38 +243,81 @@ type Config struct {
 	// help.getAppUpdate responses. It defaults to UpdatePublicURL when enabled.
 	UpdateServiceURL     string
 	UpdateRequestTimeout time.Duration
-	// PublicAppScheme 是公开落地页自动唤起自建客户端时使用的 URL scheme。
-	// 必须与 TDesktop/Android 客户端构建时注册的 scheme 一致，且不能占用 tg/http/https。
+	// PublicAppScheme is the URL scheme used by the public landing page to auto-launch the self-hosted client.
+	// It must match the scheme registered when the TDesktop/Android client was built, and must not occupy tg/http/https.
 	PublicAppScheme string
-	// PublicAppLinkBase 是可选的 host-based 自建客户端链接根，例如
-	// owpg://example.com。为空时继续生成 PublicAppScheme://<route>；非空时
-	// 生成 <base>/<route>，同时保留旧 scheme 作为服务端输入兼容。
+	// PublicAppLinkBase is the optional host-based self-hosted-client link root, e.g.
+	// owpg://example.com. When empty it keeps generating PublicAppScheme://<route>; when non-empty it
+	// generates <base>/<route> while retaining the old scheme for server-side input compatibility.
 	PublicAppLinkBase string
-	// PublicWebBaseURL 是公开 username 页面“Open in Web”按钮指向的 Web 客户端根 URL。
+	// PublicWebBaseURL is the Web client root URL the "Open in Web" button on the public username page points to.
 	PublicWebBaseURL string
-	// PublicAppName 是公开落地页展示的产品名，不参与协议路由。
+	// PublicAppName is the product name shown on the public landing page; it does not participate in protocol routing.
 	PublicAppName string
-	// PublicDownloadURL 是公开落地页头部“Download”按钮指向的产品官网/下载页 URL。
-	PublicDownloadURL string
-	// ScamWarning / FakeWarning override the profile warning text injected into
-	// getFullUser/getFullChannel About for scam/fake peers. Empty keeps the
-	// built-in per-peer-type English defaults. Clients cannot localize
-	// server-provided text, so operators set these to their audience language.
-	ScamWarning string
-	FakeWarning string
-	// ReservedUsernames blocks self-service username registration/changes
-	// (account.updateUsername, channels.updateUsername) from claiming any
-	// of these, case-insensitively -- brand-adjacent or staff-sounding
-	// handles (owpengram, admin, support), or the operator's own real name,
-	// so a user can't squat an identity that would read as official.
-	// Admin-panel-driven username assignment bypasses this deliberately: an
-	// operator setting one of these on an account on purpose is not the
-	// squatting this exists to stop.
-	ReservedUsernames []string
-	// PublicLinkWebAddr 是公开链接落地页监听地址；为空关闭。
-	// 生产应只监听 loopback，并由 nginx 将 /<username>、/addstickers/、/addemoji/、
-	// /addlist/ 与 hash-only /appeal/ 路由反代到该地址。
+	// PublicWebLanguage is the fallback language for the public pages when the
+	// visitor's Accept-Language names no supported language. Supported: en, ru,
+	// zh. Empty means "en".
+	PublicWebLanguage string
+	// PublicLinkWebAddr is the listen address of the public-link landing page; empty disables it.
+	// Production should listen only on loopback, with nginx reverse-proxying /<username>, /addstickers/, /addemoji/,
+	// /addlist/ and the hash-only /appeal/ route to this address.
 	PublicLinkWebAddr string
+	// CustomDir points at an operator-managed directory whose templates/
+	// subdirectory overrides the embedded public web pages file-by-file. Loaded
+	// from TELESRV_CUSTOM; the --custom-path server flag overrides it.
+	CustomDir string
+	// CustomFragment enables mainnet withdrawal of unique Gramsrv gifts. The
+	// mint authority key is file-backed; the server never exposes it to the Web
+	// App. Username minting is intentionally out of scope.
+	CustomFragmentEnabled bool
+	// CustomFragmentPublicBaseURL may use a host distinct from PublicBaseURL so
+	// native clients open withdrawal capabilities in a browser instead of
+	// interpreting their path as an internal username link.
+	CustomFragmentPublicBaseURL       string
+	CustomFragmentSigningKeyFile      string
+	CustomFragmentGiftCollection      string
+	CustomFragmentCollectionName      string
+	CustomFragmentMintAmountNanoton   int64
+	CustomFragmentSubwalletID         int
+	CustomFragmentAuthorizationTTL    time.Duration
+	CustomFragmentLiteserverConfigURL string
+	// CustomFragmentABI is the mint message set the configured collection
+	// speaks. The zero value (unset) is v1.
+	CustomFragmentABI ton.ABIVersion
+	// StarGiftClaim exposes the @claim Mini App. Telegram init data binds the
+	// Gramsrv profile; TON Proof plus a lite-server read binds the current wallet
+	// and NFT owner before host_id is updated.
+	StarGiftClaimEnabled           bool
+	StarGiftClaimPublicBaseURL     string
+	StarGiftClaimBotToken          string
+	StarGiftClaimTestEnabled       bool
+	StarGiftClaimTestPublicBaseURL string
+	StarGiftClaimTestBotToken      string
+	StarGiftClaimChallengeTTL      time.Duration
+	StarGiftClaimProofTTL          time.Duration
+	StarGiftClaimInitDataTTL       time.Duration
+	// AllowDevPayments enables the local dev/fiat Stars/Premium checkout
+	// (/payments/dev-stars). Denied by default; enable only in dev/test
+	// environments so production never mints Stars or Premium without a real
+	// XTR payment.
+	AllowDevPayments bool
+	// External payment providers for Stars/Premium fiat checkouts. Each is
+	// enabled by its own credentials; PaymentProviderOrder selects which
+	// configured provider serves the displayed Stars catalog first.
+	PaymentProviderOrder     []string
+	PaymentUSDToRUB          float64
+	PaymentUSDToEUR          float64
+	PaymentUSDToCNY          float64
+	StarsTopupTiers          []domain.StarsTopupTier
+	PaymentIntentTTL         time.Duration
+	PaymentReconcileInterval time.Duration
+	PaymentReconcileAttempts int
+	PaymentIntentRetention   time.Duration
+	// PaymentProviderConfigs are the external gateways enabled through
+	// TELESRV_PAYMENT_PROVIDERS, each carrying its TELESRV_PAYMENT_<NAME>_*
+	// settings. Using one shape for every gateway keeps the config in step with
+	// the provider registry instead of growing a field per gateway.
+	PaymentProviderConfigs []PaymentProviderConfig
 	// TelegramLoginEnabled mounts the self-hosted Telegram Login/OIDC provider
 	// on PublicLinkWebAddr. Secrets are file-backed so they are not exposed in
 	// process listings or accidentally copied into tracked .env templates.
@@ -166,10 +333,49 @@ type Config struct {
 	TelegramLoginCodeTTL           time.Duration
 	TelegramLoginIDTokenTTL        time.Duration
 	TelegramLoginTrustedProxyCIDRs []string
-	TelegramLoginRetention         time.Duration
-	TelegramLoginSweepInterval     time.Duration
-	TelegramLoginSweepBatch        int
-	// Admin UI 独立进程配置项保留在统一配置中，cmd/telesrv-admin 也按同名 env 读取。
+	// TrustedProxyCIDRs lists extra reverse-proxy CIDRs trusted by HTTP
+	// adapters (admin panel login rate limiting, CustomFragment and Gift Claim
+	// client IP resolution). Loopback is always trusted; add the proxy address
+	// when nginx runs in another container or host.
+	TrustedProxyCIDRs          []string
+	TelegramLoginRetention     time.Duration
+	TelegramLoginSweepInterval time.Duration
+	TelegramLoginSweepBatch    int
+	// WalletStateDir is the private state directory for the Layer 230 in-app TON wallet: one 0600 JSON
+	// per account (challenge + verified address binding); the directory must have no group/other permissions.
+	// Empty disables the wallet, in which case wallet.* returns WALLET_UNAVAILABLE.
+	WalletStateDir string
+	// WalletInternalTransfers explicitly enables password-authorized ledger transfers.
+	WalletInternalTransfers bool
+	// WalletKeyFile is the AES-256-GCM master key file for the wallet private key. When missing, a 0600
+	// file is generated on first startup; like the MTProto RSA identity key it is a "must back up" file under data/.
+	WalletKeyFile string
+	// WalletToncenterAPIKey is optional. Empty means the HTTP provider is not
+	// configured; when a TON chain is enabled the wallet serves the account reads
+	// from the chain, and only then does toncenter.performApiRequest fall back to
+	// WALLET_PROVIDER_UNAVAILABLE.
+	WalletToncenterAPIKey string
+	// OnrampProviders are the configured wallet on-ramp gateways. Empty keeps
+	// payments.getOnramp*/createOnrampSession fail-closed.
+	OnrampProviders []OnrampProviderConfig
+	// TONEnabled switches the wallet from telesrv's fictional nanoton ledger to
+	// the real TON blockchain. When false (the default) balances and transfers
+	// stay local and offline, exactly as before.
+	TONEnabled bool
+	// TON is the real-chain configuration (network, lite servers, gas policy).
+	// It is validated even while disabled so a typo surfaces at startup, but it
+	// is only connected to when TONEnabled is set.
+	TON ton.Config
+	// TONOffline selects the in-memory chain simulator instead of a live network.
+	// It is for development and tests: the wallet runs the full path with no
+	// internet connection. Requires TONEnabled.
+	TONOffline bool
+	// TONAuctionOwnerUserID is the account whose custodial wallet owns the
+	// configured name-auction contract (TELESRV_TON_AUCTION_ADDRESS). The
+	// reconciler opens and settles auctions from that wallet, so it must be the
+	// contract's owner. Zero leaves the escrow unmanaged (no on-chain writes).
+	TONAuctionOwnerUserID int64
+	// The admin UI's standalone-process config items are kept in the unified config, and cmd/telesrv-admin reads them under the same env names.
 	AdminUIAddr     string
 	AdminUIPassword string
 	AdminUIToken    string
@@ -188,95 +394,114 @@ type Config struct {
 	// granting or dropping rights.
 	AdminScopedTokens []AdminScopedToken
 
-	// PostgresMode is "embedded" (a PostgreSQL that owpengram-ctl starts and stops
-	// itself, see internal/embeddedpg) or "external" (the server in PostgresDSN,
-	// which the operator runs). Set with TELESRV_POSTGRES_MODE; when unset it is
-	// inferred so an install made before the setting existed keeps working: the
-	// retired TELESRV_EDITION=portable means embedded, and a TELESRV_POSTGRES_DSN
-	// with no mode means external. With embedded, PostgresDSN is replaced by the
-	// connection string of that embedded server.
-	PostgresMode string
-	// EmbeddedPostgresDataDir is where the embedded PostgreSQL keeps its files
-	// (relative paths resolve against the working directory like the other
-	// data/* paths). Unused with an external PostgreSQL.
-	EmbeddedPostgresDataDir string
-	// EmbeddedPostgresPort is the local port the embedded PostgreSQL listens on,
-	// kept apart from 5432 so it does not collide with a PostgreSQL already
-	// running on the machine.
-	EmbeddedPostgresPort int
-	// PostgresDSN 是业务数据（auth_key / user / authorization 等）持久化的 PostgreSQL 连接串。
-	// Used as is only with PostgresMode "external"; 职责划分见 docs/persistence-layer.md。
+	// GeoIP* controls resolution of the session country/region text in account.getAuthorizations. The
+	// protocol layer has no equivalent of help.requestIpAddress, so without these items configured
+	// country/region keeps returning the "Unknown" placeholder text, exactly as before enabling it.
+	//
+	// GeoIPEndpoints is the failover backend list in order: each element is a URL template containing the
+	// {ip} placeholder, the first is primary, and if the previous one finds nothing or is currently
+	// unavailable the resolver falls through to the next. An empty list means disabled.
+	//
+	// A single backend inevitably leaves some sessions showing Unknown; measured in 2026-09 the four
+	// providers fail in different ways: reallyfreegeoip.org returns 429 after a few consecutive requests
+	// (recovering in ~60s); geojs.io only covers ASN level, and an address like 1.1.1.1 does not even have
+	// a country field; hackmyip.com intermittently returns 400; ipapi.is returns is_bogon for reserved
+	// ranges. So caching and the circuit breaker are necessities rather than optimizations; lowering
+	// CacheTTL or NegativeTTL markedly raises the rate-limit probability.
+	GeoIPEndpoints          []string
+	GeoIPTimeout            time.Duration
+	GeoIPConcurrency        int
+	GeoIPCacheTTL           time.Duration
+	GeoIPNegativeTTL        time.Duration
+	GeoIPCacheSize          int
+	GeoIPRateLimitThreshold int
+	GeoIPRateLimitCooldown  time.Duration
+	GeoIPDownThreshold      int
+	GeoIPDownCooldown       time.Duration
+
+	// PostgresDSN is the PostgreSQL connection string persisting business data (auth_key / user / authorization, etc.).
+	// Its dependencies are started by deploy/docker-compose.yml; see docs/persistence-layer.md for the responsibility split.
 	PostgresDSN string
-	// PostgresMaxConns 是 pgxpool 最大连接数。<=0 用 pgx 默认（max(4, NumCPU)，生产偏小）。
-	// 需覆盖发送事务 + outbox worker 并发 + RPC 读，过小会在高并发下排队（表现为尾延迟突刺）。
+	// PostgresMaxConns is the pgxpool maximum connection count. <=0 uses the pgx default (max(4, NumCPU), small for production).
+	// It must cover send transactions + outbox worker concurrency + RPC reads; too small queues under high concurrency (showing up as tail-latency spikes).
 	PostgresMaxConns int
-	// PostgresMinConns 是启动时预热的 pgxpool 连接数，降低 TDesktop 冷启动并发 RPC 的建连等待。
+	// PostgresMinConns is the number of pgxpool connections pre-warmed at startup, reducing connection-establishment wait for TDesktop's cold-start concurrent RPCs.
 	PostgresMinConns int
-	// DevAuthCode 是开发固定验证码；生产短信/风控不在当前范围内。
+	// RedisAddr is the Redis address for high-frequency volatile state (verification codes, rate-limit counters, update queues).
+	RedisAddr string
+	// RedisPassword is the Redis password; empty by default in development.
+	RedisPassword string
+	// RedisDB is the Redis logical database number.
+	RedisDB int
+
+	// DevAuthCode is the fixed development verification code; production SMS/anti-fraud is out of current scope.
 	DevAuthCode string
-	// WelcomeMessagePhoneTemplate/WelcomeMessageEmailTemplate are the
-	// fallback templates for the 777000 login-notification message sent on
-	// every completed phone/email sign-in (see
-	// domain.ResolveWelcomeMessageTemplate), used whenever the admin panel
-	// hasn't set an override in internal/identity.Store. Support the
-	// {{server_name}} placeholder. Defaults to the compiled-in copy in
-	// domain.DefaultWelcomeMessage{Phone,Email}Template.
-	WelcomeMessagePhoneTemplate string
-	WelcomeMessageEmailTemplate string
-	// LoginCodeMessageTemplate is the fallback template for the 777000
-	// login-code delivery message sent for every login code, regardless of
-	// channel (see domain.ResolveLoginCodeMessageTemplate), used whenever
-	// the admin panel hasn't set an override in internal/identity.Store.
-	// Supports {{server_name}} and requires the {{code}} placeholder
-	// exactly once. Defaults to the compiled-in copy in
-	// domain.DefaultLoginCodeMessageTemplate.
-	LoginCodeMessageTemplate string
-	// AuthCodeTTL 是登录/注册/邮箱验证 code 的有效期。
+	// AllowInsecureDevelopmentAuth explicitly opts into the fixed development
+	// verification code (PhoneCodeDeliveryProvider=development). Without it the
+	// server refuses to start in that mode, and production configuration mode
+	// always refuses it.
+	AllowInsecureDevelopmentAuth bool
+	// AuthCodeTTL is the validity period of the login/register/email verification code.
 	AuthCodeTTL time.Duration
-	// PhoneCodeLength 是使用外部 provider 时生成的短信验证码长度。development
-	// provider 继续使用 DevAuthCode 原样，不受此字段影响。
+	// PhoneCodeLength is the length of the SMS verification code generated when an external provider is used. The
+	// development provider keeps using DevAuthCode as-is and is unaffected by this field.
 	PhoneCodeLength int
-	// AuthCodeMaxAttempts 是同一 phone_code_hash / email verification code 的最大错误次数。
-	// 达到上限后验证码立即失效，用户必须重发。
+	// AuthCodeMaxAttempts is the maximum number of wrong attempts for the same phone_code_hash / email verification code.
+	// Once the limit is reached the code is invalidated immediately and the user must resend.
 	AuthCodeMaxAttempts int
-	// AuthCodePhoneRateLimit / AuthCodeAuthKeyRateLimit 对未授权验证码签发按规范化手机号摘要
-	// 与连接实际 raw auth_key 分别限流。两个维度共用 AuthCodeRateWindow；<=0 关闭对应维度。
-	// 手机号只以 SHA-256 摘要进入限流 key，禁止把原文写入限流 key 或日志。
+	// AuthCodePhoneRateLimit / AuthCodeAuthKeyRateLimit rate-limit unauthorized code issuance separately by
+	// normalized phone-number digest and by the connection's actual raw auth_key. Both dimensions share
+	// AuthCodeRateWindow; <=0 disables the corresponding dimension. The phone number enters the rate-limit key
+	// only as a SHA-256 digest; the plaintext must never be written to a Redis key or a log.
 	AuthCodePhoneRateLimit   int
 	AuthCodeAuthKeyRateLimit int
 	AuthCodeRateWindow       time.Duration
-	// LoginEmailEnable 启用手机号登录流程中的邮箱验证码投递。
+	// LoginEmailEnable enables email verification-code delivery in the phone login flow.
 	LoginEmailEnable bool
-	// LoginEmailRequireSetup 为 true 时，没有登录邮箱的账号/新手机号会要求先设置邮箱。
+	// When LoginEmailRequireSetup is true, a new phone number signing up without a login email must verify one before the account is created. Existing accounts are never forced through a pre-authentication setup step; after proving phone OTP they can set a login email from the signed-in account flow.
 	LoginEmailRequireSetup bool
-	// LoginEmailCodeLength 是邮箱验证码长度。
+	// LoginEmailCodeLength is the email verification-code length.
 	LoginEmailCodeLength int
-	// EmailSignupEnable 启用「邮箱作为账号身份」模式：客户端用邮箱注册/登录，服务端把邮箱
-	// 编码进一个 888 前缀的合成号码复用现有 phone 全流程（sendCode/signUp/signIn/changePhone
-	// 不变），验证码通过登录邮箱同一投递通道（PhoneCodeDeliveryProvider/smtp 或 webhook）
-	// 发到解码出的邮箱而非发短信。要求该通道配置可用（与 LoginEmailEnable 共用同一组
-	// TELESRV_SMTP_* / TELESRV_OTP_WEBHOOK_* 变量）。
-	EmailSignupEnable bool
-	// EmailSignupPhonePrefixes 是账号实际可见的 users.phone 短号码
-	// （domain.NewEmailSignupDisplayPhone）随机选用的号段前缀列表，逗号分隔，
-	// 默认仅 "888"。注意这与合成 wire 号码（domain.EncodeEmailPhone，sendCode
-	// 阶段用于携带邮箱本身）无关——那个前缀恒为 "888" 且从不下发给客户端；
-	// 这里只影响注册后账号真正落库/展示的号码好不好看，可通过
-	// help.getAppConfig 的 email_signup_phone_prefixes 下发给客户端，管理员
-	// 改动此列表不需要客户端升级。
-	EmailSignupPhonePrefixes []string
-	// PhoneCodeDeliveryProvider 选择普通登录/注册与改号验证码的投递方式：
-	// development 保留固定码与 777000 app-code；webhook 使用随机 SMS code。
+	// WelcomeMessagePhoneTemplate/WelcomeMessageEmailTemplate are the fallback templates for the 777000 welcome message
+	// after a successful login (sent each time a phone/email login completes) -- effective only when the admin panel
+	// has not set an override in internal/identity.Store (see domain.ResolveWelcomeMessageTemplate). They support the
+	// {{server_name}} placeholder; the default is domain.DefaultWelcomeMessage{Phone,Email}Template.
+	WelcomeMessagePhoneTemplate string
+	WelcomeMessageEmailTemplate string
+	// LoginCodeMessageTemplate is the fallback template for the 777000 login-code delivery message (the login code is
+	// channel-independent and singular, see domain.ResolveLoginCodeMessageTemplate), effective only when the admin
+	// panel has not set an override in internal/identity.Store. It supports {{server_name}} and requires the {{code}}
+	// placeholder to appear exactly once; the default is domain.DefaultLoginCodeMessageTemplate.
+	LoginCodeMessageTemplate string
+	// PhoneCodeDeliveryProvider selects the delivery method for ordinary login/registration and number-change codes:
+	// development keeps the fixed code and 777000 app-code; webhook uses a random SMS code.
 	PhoneCodeDeliveryProvider string
-	// EmailCodeDeliveryProvider 选择登录邮箱与邮箱 setup/change 的投递方式
-	// （login email 与 email-signup 共用同一个开关，见 EmailSignupEnable）。
+	// NewsFeed is the News feed availability published to clients as the app-config news_feed key and enforced
+	// server-side on feed.* and channels.joinChannel for_news: enabled (every account), premium (active Premium
+	// subscribers only) or disabled (off for everyone). Leave unset for the enabled default; an unrecognised
+	// value is rejected by Load (and, defensively, resolved to disabled by the serving paths).
+	NewsFeed domain.NewsFeedMode
+	// SIMBind enables the Layer 237 account SIM-bind family. It is off by default:
+	// this deployment has no telephony backend, so a bind verifies the fixed
+	// development code, and enabling it lets any authenticated session claim the
+	// per-account SIM state. Turn it on only for development/testing.
+	SIMBind bool
+	// SIMBindProjectPrimary additionally allows a successful bind to project
+	// authorization.sim_bind_primary onto the binding session. It requires a real
+	// verification channel; with the development code it stays off by default so a
+	// well-known code cannot claim the primary-SIM authorization flag.
+	SIMBindProjectPrimary bool
+	// EmailCodeDeliveryProvider selects the delivery method for the login email and email setup/change.
 	EmailCodeDeliveryProvider string
-	// OTPWebhook* 定义固定 v1 webhook 协议的端点、HMAC secret 与请求超时。
+	// OTPWebhook* define the endpoint, HMAC secret and request timeout of the fixed v1 webhook protocol.
 	OTPWebhookURL     string
 	OTPWebhookSecret  string
 	OTPWebhookTimeout time.Duration
-	// SMTP* 是登录邮箱验证码的出站邮件配置。LoginEmailEnable=true 或
-	// EmailSignupEnable=true 且 provider=smtp 时使用。
+	// ASRURL/ASRTimeout point at the local ASR HTTP backend (whisper-server's /inference).
+	// If URL is empty speech-to-text is unavailable and messages.transcribeAudio returns TRANSCRIPTION_FAILED explicitly.
+	ASRURL     string
+	ASRTimeout time.Duration
+	// SMTP* is the outbound email config used when email provider=smtp.
 	SMTPHost     string
 	SMTPPort     int
 	SMTPUsername string
@@ -285,37 +510,42 @@ type Config struct {
 	SMTPFromName string
 	SMTPTLSMode  string
 	SMTPTimeout  time.Duration
-	// MapboxToken 是服务端代理地图缩略图（upload.getWebFile）请求 Mapbox Static Images API
-	// 的 access token；为空则关闭代理、回退确定性占位图。客户端选点器 token 经 appConfig
-	// `tdesktop_config_map` 下发（同源运行时配置）。
+	// MapboxToken is the access token the server uses to proxy map thumbnails (upload.getWebFile) to the Mapbox
+	// Static Images API; empty disables the proxy and falls back to a deterministic placeholder image. The client
+	// location-picker token is delivered via appConfig `tdesktop_config_map` (same-origin runtime config).
 	MapboxToken string
-	// MapTileCacheDir 是已抓取地图缩略图的磁盘缓存目录（保证分片续传字节一致 + 控制配额消耗）。
+	// MapTileCacheDir is the disk cache directory for fetched map thumbnails (ensuring byte-identical part resume + controlling quota consumption).
 	MapTileCacheDir string
-	// ExternalMediaEnable 控制是否启用外链媒体抓取（inputMediaPhoto/DocumentExternal）。
-	// 默认开启：服务端 SSRF 安全抓取用户 URL 并铸造 Photo/Document（含 SSRF 防护/大小/限速）。
+	// ExternalMediaEnable controls whether external-link media fetching is enabled (inputMediaPhoto/DocumentExternal).
+	// On by default: the server SSRF-safely fetches the user URL and mints a Photo/Document (with SSRF protection/size/rate limiting).
 	ExternalMediaEnable bool
-	// ExternalMediaMaxBytes 是单次外链抓取响应体上限；<=0 用默认 10MB。
+	// ExternalMediaMaxBytes is the response-body upper bound for a single external fetch; <=0 uses the default 10MB.
 	ExternalMediaMaxBytes int64
-	// ExternalMediaRatePerMin 是全局每分钟外链抓取上限（防放大攻击）；<=0 用默认。
+	// ExternalMediaRatePerMin is the global per-minute external-fetch limit (to prevent amplification attacks); <=0 uses the default.
 	ExternalMediaRatePerMin int
-	// WebPagePreviewEnable 控制是否启用链接预览抓取（messages.getWebPagePreview / 发送时挂卡片）。
-	// 默认开启：服务端 SSRF 安全抓取消息内 URL，解析 OG/Twitter/标题元数据并铸造预览卡片。
+	// WebPagePreviewEnable controls whether link-preview fetching is enabled (messages.getWebPagePreview / attaching a card on send).
+	// On by default: the server SSRF-safely fetches URLs inside messages, parses OG/Twitter/title metadata and mints the preview card.
 	WebPagePreviewEnable bool
-	// WebPagePreviewMaxBytes 是单次链接预览抓取响应体上限（HTML 与预览图共用）；<=0 用默认 5MB。
+	// WebPagePreviewMaxBytes is the response-body upper bound for a single link-preview fetch (shared by HTML and preview image); <=0 uses the default 5MB.
 	WebPagePreviewMaxBytes int64
-	// WebPagePreviewRatePerMin 是全局每分钟链接预览抓取上限；<=0 用默认。一次解析最多 2 次上游。
+	// WebPagePreviewRatePerMin is the global per-minute link-preview fetch limit; <=0 uses the default. One parse makes at most 2 upstream requests.
 	WebPagePreviewRatePerMin int
-	// LangPackSeedDir 是 TDesktop 语言包 .strings 种子目录。
+	// LangPackSeedDir is the TDesktop language-pack .strings seed directory.
 	LangPackSeedDir string
-	// BlobBackendKind 选择唯一永久 blob backend：localfs（默认）或 s3。
+	// OfficialGiftsDir is the read-only official gift snapshot directory generated by cmd/giftfetch.
+	OfficialGiftsDir string
+	// StarGiftTONStartingGrant is the nanoton granted on the first access to telesrv's internal TON ledger.
+	// That ledger is used only by the self-hosted server gift flow and connects to no external blockchain.
+	StarGiftTONStartingGrant int64
+	// BlobBackendKind selects the single permanent blob backend: localfs (default) or s3.
 	BlobBackendKind string
-	// BlobDir 是 localfs 永久媒体根目录。s3 模式不从这里回退读取。
+	// BlobDir is the localfs permanent media root directory. s3 mode does not fall back to reading from here.
 	BlobDir string
-	// BlobStagingDir 是 s3 模式的本地临时上传分片与写入 spool 根目录；
-	// 它不是永久 backend，成功组装后的媒体只存在 S3。
+	// BlobStagingDir is the local temp upload-part and write-spool root for s3 mode;
+	// it is not a permanent backend, and media is stored only in S3 once successfully assembled.
 	BlobStagingDir string
-	// S3* 配置 MinIO/AWS S3 兼容永久 backend。endpoint 不含 URL scheme；
-	// access key/secret 没有默认值，CreateBucket 默认关闭。
+	// S3* configures the MinIO/AWS S3-compatible permanent backend. endpoint has no URL scheme;
+	// the access key/secret have no defaults, and CreateBucket is off by default.
 	S3Endpoint        string
 	S3Region          string
 	S3Bucket          string
@@ -346,101 +576,50 @@ type Config struct {
 	// StorageUsageRefreshInterval is how often the cached free-space/budget
 	// usage gauge refreshes; <=0 uses a 1 minute default.
 	StorageUsageRefreshInterval time.Duration
-	// StorageRetentionMode selects the storage retention sweep behavior:
-	//   - "off" (default): no sweep at all.
-	//   - "orphan": safe mode -- deletes a document/photo's blob only once it
-	//     has had no live message/profile-photo/sticker-set reference for at
-	//     least StorageRetentionMaxAge. Never touches media still referenced,
-	//     regardless of age.
-	//   - "hard": aggressive mode -- deletes a document/photo's blob bytes
-	//     once the media itself (its upload/created time, not how long it's
-	//     been orphaned) is older than StorageRetentionMaxAge, REGARDLESS of
-	//     whether it's still referenced by a live message. Only the blob
-	//     bytes are removed; the document/photo metadata row is kept so the
-	//     message still renders (dimensions, mime type, filename) --
-	//     subsequent downloads get LOCATION_INVALID ("media no longer
-	//     available") instead of the message breaking outright. This is
-	//     irreversible and can surprise users if misunderstood: old media in
-	//     active conversations WILL disappear.
-	// Any other value fails config validation.
-	StorageRetentionMode string
-	// StorageRetentionMaxAge is the shared age threshold for both "orphan"
-	// and "hard" modes -- see StorageRetentionMode for how its meaning
-	// differs between them. Ignored when StorageRetentionMode is "off". <=0
-	// uses a 30 day default. The sweep itself runs on the shared
-	// RetentionInterval/RetentionBatch cadence alongside every other
-	// retention check (see maintenance.RetentionWorker).
-	StorageRetentionMaxAge time.Duration
-	// StorageRetentionMaxAgeByCategory overrides StorageRetentionMaxAge for
-	// one document media category (Photo/Video/RoundVideo/Gif/Music/Voice/
-	// File); a category absent from the map inherits the shared global age.
-	// Populated from TELESRV_STORAGE_RETENTION_MAX_AGE_<CATEGORY> env vars,
-	// one per category -- unset or non-positive means "inherit global" for
-	// that category (a document that hasn't been classified, e.g. a sticker,
-	// always uses the global age -- there is no override for that bucket).
-	// Avatar is not a domain.MediaCategory (a photo becomes/stops being an
-	// avatar via profile_photos, not a document attribute), so it gets its
-	// own StorageRetentionMaxAgeAvatar field instead of a map entry.
-	StorageRetentionMaxAgeByCategory map[domain.MediaCategory]time.Duration
-	// StorageRetentionMaxAgeAvatar overrides StorageRetentionMaxAge for
-	// photos currently active as someone's avatar (profile_photos.active).
-	// <=0 means "inherit global", same convention as
-	// StorageRetentionMaxAgeByCategory.
-	StorageRetentionMaxAgeAvatar time.Duration
-	// StorageEvictionEnable turns on active eviction: once the total physical
-	// blob bytes exceed StorageMaxTotalBytes, the oldest documents/photos
-	// (interleaved by created_at across both tables, regardless of category
-	// or age) are purged the same way "hard" retention mode purges blob
-	// bytes -- repeated until back under budget. Independent of
-	// StorageRetentionMode: eviction can run even when retention mode is
-	// "off". Default false (opt-in), since this changes what
-	// StorageMaxTotalBytes has meant so far (block new uploads only ->
-	// block-and-reclaim from existing ones too).
-	StorageEvictionEnable bool
-	// SecretChatDeleteFileAfterDownload deletes a secret-chat encrypted
-	// file's blob bytes (location_key "enc:<id>") as soon as the recipient
-	// has fully downloaded it. Secret chats are single-device on both ends
-	// (no multi-device sync), so once delivered there is no other device
-	// that will ever ask for it again -- unlike ordinary message media,
-	// which stays downloadable for re-fetch/sync/forward. Default true:
-	// none of the automatic retention/eviction machinery touches these
-	// blobs at all (they have no documents/photos row), so leaving this off
-	// means they simply accumulate forever with no way to reclaim the
-	// space -- an explicit TELESRV_SECRET_CHAT_DELETE_FILE_AFTER_DOWNLOAD=false
-	// opts back out for a self-hoster who wants the ciphertext kept around
-	// regardless.
-	SecretChatDeleteFileAfterDownload bool
-	// StickerSeedDir 是 reaction / sticker 资源种子目录（导入到 documents/sticker_sets + blob）。
+	// Abuse-hardening policies (see docs/abuse-hardening.md).
+	//
+	// FrozenAccountPolicy is "ban" (default: a frozen account is refused on every
+	// login path and every RPC) or "readonly" (Telegram-style read-only freeze).
+	FrozenAccountPolicy string
+	// StorageOpaqueUploadPolicy is block|log|off for uploads whose bytes have no
+	// recognized structure and look statistically random (client-side ciphertext).
+	StorageOpaqueUploadPolicy string
+	// StorageEncryptedContainerPolicy is block|log|off for recognized encrypted
+	// containers (password-protected archives, openssl/age/PGP/KeePass).
+	StorageEncryptedContainerPolicy string
+	// ChatTextPolicy is block|log|off for plain message text carrying the
+	// encryption-tool markers or bare public keys.
+	ChatTextPolicy string
+	// ContentPolicyAutoReport files automatic moderation reports for blocked
+	// content-policy hits.
+	ContentPolicyAutoReport bool
+	// StickerSeedDir is the reaction / sticker asset seed directory (imported into documents/sticker_sets + blob).
 	StickerSeedDir string
-	// StickerSeedMaxSets 限制导入的常规贴纸集数量（避免启动时导入过多包），<=0 表示不限。
-	StickerSeedMaxSets int
-	// PremiumPromoSeedDir 是 help.getPremiumPromo 视频与缩略图导出目录。
-	// 目录缺失时保留无视频兼容响应；目录存在但内容非法时启动失败。
-	PremiumPromoSeedDir string
-	// GifSeedDir is a directory of plain .gif/.mp4 files to import into the
-	// admin-curated GIF catalog on startup (files.Service.SeedGifs) -- unlike
-	// StickerSeedDir, this expects no export manifest, just raw files dropped
-	// in. Missing directory is skipped, not an error.
+	// GifSeedDir is an optional bounded .gif/.mp4 drop directory for @gif.
 	GifSeedDir string
-	// IdentityDir holds the admin-editable server identity (name/description
-	// in identity.json, icon as icon.<ext>) served over /owpengram/server-info
-	// and /owpengram/server-icon -- see internal/identity. Read fresh on every
-	// request, so admin edits apply immediately with no server restart.
+	// StickerSeedMaxSets limits the number of regular sticker sets imported (avoiding importing too many packs at startup); <=0 means unlimited.
+	StickerSeedMaxSets int
+	// PremiumPromoSeedDir is the export directory for help.getPremiumPromo videos and thumbnails.
+	// A missing directory keeps the video-less compatibility response; a present directory with invalid content fails startup.
+	PremiumPromoSeedDir string
+	// IdentityDir holds the admin-editable server identity (name/description in identity.json, icon.<ext>
+	// icon) -- see internal/identity. It is written by the cmd/telesrv-admin panel and read live before each
+	// use by cmd/telesrv, so edits take effect immediately with no server restart.
 	IdentityDir string
-	// BusinessAIProvider 控制服务端 Business automation 回复生成器。
-	// 空值/"echo" 回显触发私聊文本，用于跑通后续 AI provider 链路；
-	// "template" 使用 quick reply 模板。
+	// BusinessAIProvider controls the server-side Business automation reply generator.
+	// An empty value/"echo" echoes the triggering private text, used to exercise the downstream AI provider
+	// chain; "template" uses the quick reply template.
 	BusinessAIProvider string
-	// AIEnabled 控制客户端输入框 AI 改写/润色能力；关闭时 getTones 返回空集合以隐藏入口。
+	// AIEnabled controls the client input-box AI rewrite/polish capability; when off, getTones returns an empty set to hide the entry point.
 	AIEnabled bool
-	// AIProviders 是 compose AI provider 链路，按顺序尝试；默认 local，不出网。
+	// AIProviders is the compose AI provider chain, tried in order; local by default and does not leave the network.
 	AIProviders []AIProviderConfig
-	// AITimeout 是单次 provider 调用总超时。
+	// AITimeout is the total timeout for a single provider call.
 	AITimeout time.Duration
-	// AIRateLimit/AIRateWindow 是账号级 compose AI 限流。
+	// AIRateLimit/AIRateWindow is the account-level compose AI rate limit.
 	AIRateLimit  int
 	AIRateWindow time.Duration
-	// AIPrivacyLogContent 为 false 时日志只写长度/provider/状态，不写用户输入和生成文本。
+	// When AIPrivacyLogContent is false, logs record only length/provider/status, not user input or generated text.
 	AIPrivacyLogContent bool
 	// Translation* controls messages.translateText. Remote provider credentials
 	// are reused from AIProviders; TranslationProviders optionally selects names
@@ -450,13 +629,15 @@ type Config struct {
 	TranslationTimeout    time.Duration
 	TranslationRateLimit  int
 	TranslationRateWindow time.Duration
-	// TempKeyResolveCacheMaxEntries 是 Router temp→perm 解析缓存容量。
+	// TempKeyResolveCacheMaxEntries is the Router temp→perm resolution cache capacity.
 	TempKeyResolveCacheMaxEntries int
-	// TempKeyResolveCacheTTL 是 temp→perm 正绑定的进程内复核周期。bind 成功投影已提交
-	// 映射，revoke/destroy 精确失效；TTL 作为跨进程或异常路径兜底。
+	// TempKeyResolveCacheTTL is the in-process re-verification period for a positive temp→perm binding. A successful
+	// bind projects the committed mapping, and revoke/destroy invalidates exactly; the TTL is a fallback for
+	// cross-process or exceptional paths.
 	TempKeyResolveCacheTTL time.Duration
-	// ReadModelVersionCacheMaxEntries 是 durable read-model hash 的进程内 LRU
-	// 容量。它由统一 NOTIFY 流更新/失效；达到上限只逐项驱逐，禁止整表清空。
+	// ReadModelVersionCacheMaxEntries is the in-process LRU capacity for durable read-model hashes. It is
+	// updated/invalidated by the unified NOTIFY stream; on reaching the limit entries are only evicted one by
+	// one, never the whole table cleared.
 	ReadModelVersionCacheMaxEntries int
 	// ReadModelVersionBatch* bounds synchronous cross-request batching for exact
 	// cache misses. Each caller still waits for its complete durable hash set;
@@ -486,26 +667,28 @@ type Config struct {
 	// profile_photo NOTIFY is primary freshness; TTL is only a missed-event guard.
 	ProfilePhotoCacheMaxEntries int
 	ProfilePhotoCacheTTL        time.Duration
-	// PeerIdentityCacheMaxEntries 是合并后的 peer username/third-party
-	// verification viewer-independent 版本化 LRU 容量。
+	// PeerIdentityCacheMaxEntries is the capacity of the merged peer username/third-party
+	// verification viewer-independent versioned LRU.
 	PeerIdentityCacheMaxEntries int
-	// DialogPrivatePeerCache* 控制 private getPeerDialogs 结构事实缓存；频道
-	// projection 由独立 ChannelDialogCache 承载，禁止在 Service 复制。
+	// DialogPrivatePeerCache* controls the private getPeerDialogs structural fact cache; the channel
+	// projection is carried by the separate ChannelDialogCache and must not be duplicated in the Service.
 	DialogPrivatePeerCacheMaxEntries int
 	DialogPrivatePeerCacheMaxBytes   int64
-	// DialogDraftCache* 控制按 dialog_light 版本校验的 cloud-draft 正/负缓存。
+	// DialogDraftCache* controls the cloud-draft positive/negative cache validated against the dialog_light version.
 	DialogDraftCacheMaxEntries int
 	DialogDraftCacheMaxBytes   int64
-	// UserProjectionFactCacheMaxEntries 是 freeze 与 collectible-phone
-	// viewer-independent durable fact 两个 LRU 各自的条目上限。
+	// UserProjectionFactCacheMaxEntries is the entry limit for each of the two LRs for freeze and
+	// collectible-phone viewer-independent durable facts.
 	UserProjectionFactCacheMaxEntries int
-	// StoryActivePeerCacheMaxEntries 控制共享 active-story candidate；hidden
-	// preference 按 viewer 稀疏集合缓存，并同时受条目与估算字节上限约束。
+	// StoryActivePeerCacheMaxEntries controls the shared active-story candidate; the hidden
+	// preference is cached as a per-viewer sparse set and is bounded by both an entry limit and an
+	// estimated-byte limit.
 	StoryActivePeerCacheMaxEntries int
 	StoryHiddenListCacheMaxEntries int
 	StoryHiddenListCacheMaxBytes   int64
-	// DialogListSnapshotCache* 控制 materialized owner dialog 工作集。条目数与
-	// header-equivalent 总权重同时受限，避免 10k owner 或单个超大账号把 heap 推成无界。
+	// DialogListSnapshotCache* controls the materialized owner dialog working set. The entry count and
+	// the total header-equivalent weight are bounded together, so 10k owners or a single very large
+	// account cannot push the heap to unbounded size.
 	DialogListSnapshotCacheMaxEntries int
 	DialogListSnapshotCacheMaxHeaders int64
 	DialogListSnapshotCacheTTL        time.Duration
@@ -547,152 +730,246 @@ type Config struct {
 	PresenceLastSeenBatchTimeout time.Duration
 	PresenceLastSeenDrainTimeout time.Duration
 
-	// ChannelRowCacheMaxEntries 是「共享频道行」进程内缓存容量(channelID→domain.Channel)。
-	// 由 channels 表 LISTEN/NOTIFY 触发器实时失效(强一致、零 TTL)。<=0 禁用缓存与监听。
+	// ChannelRowCacheMaxEntries is the in-process "shared channel row" cache capacity (channelID→domain.Channel).
+	// It is invalidated live by channels-table LISTEN/NOTIFY triggers (strong consistency, zero TTL). <=0 disables the cache and listener.
 	ChannelRowCacheMaxEntries int
-	// ChannelTopMessageCacheMaxEntries 是 dialog 顶部频道消息共享缓存容量。
-	// viewer 的 read/reaction overlay 不入缓存；channel_base 事件按频道失效。
+	// ChannelTopMessageCacheMaxEntries is the shared cache capacity for the channel message at the top of a dialog.
+	// The viewer's read/reaction overlay does not enter the cache; channel_base events invalidate per channel.
 	ChannelTopMessageCacheMaxEntries int
-	// ChannelMemberCacheMaxEntries 是频道成员/访问态 read-model 缓存容量((channelID,userID)→member)。
-	// 由 read_model_versions 统一通知实时失效。<=0 禁用缓存。
+	// ChannelMemberCacheMaxEntries is the channel member/access-state read-model cache capacity ((channelID,userID)→member).
+	// It is invalidated live by the unified read_model_versions notification. <=0 disables the cache.
 	ChannelMemberCacheMaxEntries int
-	// ChannelDialogCacheMaxEntries 是频道 dialog 读投影缓存容量((viewerUserID,channelID)→dialog)。
-	// 由 channel_base/channel_member/dialog_light 统一通知实时失效。<=0 禁用缓存。
+	// ChannelDialogCacheMaxEntries is the channel dialog read-projection cache capacity ((viewerUserID,channelID)→dialog).
+	// It is invalidated live by the unified channel_base/channel_member/dialog_light notification. <=0 disables the cache.
 	ChannelDialogCacheMaxEntries int
-	// ChannelDifferenceCache* 控制 viewer-independent difference 基础页工作集。
-	// entry/估算 bytes 双重有界；TTL 只是带外写安全兜底，正常正确性由
-	// channel_base/channel_difference_base 通知与稳定切面 key 保证。
+	// ChannelDifferenceCache* controls the viewer-independent difference base-page working set.
+	// Bounded by both entry count and estimated bytes; the TTL is only an out-of-band write-safety fallback, while
+	// normal correctness is guaranteed by channel_base/channel_difference_base notifications and a stable facet key.
 	ChannelDifferenceCacheMaxEntries int
 	ChannelDifferenceCacheMaxBytes   int64
 	ChannelDifferenceCacheTTL        time.Duration
-	// ChannelBoostCacheMaxEntries 是频道 boost read-model 缓存容量，覆盖当前用户
-	// SelfBoostsApplied 与频道总 active boost 数两类投影。写入 channel_boost_slots
-	// 时精确失效，TTL 兜底自然过期。<=0 禁用缓存。
+	// ChannelBoostCacheMaxEntries is the channel boost read-model cache capacity, covering two projections: the
+	// current user's SelfBoostsApplied and the channel's total active boost count. It is invalidated exactly when
+	// channel_boost_slots is written, with TTL as a natural-expiry fallback. <=0 disables the cache.
 	ChannelBoostCacheMaxEntries int
-	// ChannelBoostCacheTTL 是 boost 读投影在未收到写侧通知时的最大陈旧窗口。
+	// ChannelBoostCacheTTL is the maximum staleness window of the boost read projection when no write-side notification is received.
 	ChannelBoostCacheTTL time.Duration
 
-	// OutboxWorkers 是并发 outbox worker 数。用户先稳定哈希到固定 logical shard，
-	// 每个 shard 只归一个 worker，故提高 worker 数不会破坏同一用户 pts 顺序。
+	// OutboxWorkers is the number of concurrent outbox workers. Users are first stably hashed to a fixed logical
+	// shard, and each shard belongs to only one worker, so raising the worker count does not break pts ordering
+	// for the same user.
 	OutboxWorkers int
-	// OutboxBatch 是 transactional outbox worker 每次 claim 的最大条数。
-	// 调大提升吞吐、增大单批 PG/推送压力；调小降低延迟抖动。配套压测见 docs/message-module.md。
+	// OutboxBatch is the maximum number of rows a transactional outbox worker claims per iteration.
+	// Larger raises throughput and increases per-batch PG/push pressure; smaller reduces latency jitter. See docs/message-module.md for the accompanying load test.
 	OutboxBatch int
-	// OutboxInterval 是 outbox worker 两次 claim 之间的轮询间隔。
+	// OutboxInterval is the polling interval between two claims by an outbox worker.
 	OutboxInterval time.Duration
-	// OutboxLeaseTimeout 是 'dispatching' 行被判定为租约过期、允许其它 worker 重新 claim 的时长。
-	// 取值需大于单批投递耗时，否则会重复推送；过大则 worker 崩溃后积压恢复变慢。
+	// OutboxLeaseTimeout is the duration after which a 'dispatching' row is deemed lease-expired and may be
+	// re-claimed by another worker. It must exceed the per-batch delivery time, otherwise pushes will be
+	// duplicated; too large and backlog recovery after a worker crash becomes slow.
 	OutboxLeaseTimeout time.Duration
-	// OutboxPoisonRetention 是 terminal failed outbox head 的隔离窗口。隔离期内保留
-	// last_error 供排障，期满只删除在线投递任务；durable user_update_events 仍保留，
-	// 客户端可经 updates.getDifference 恢复。
+	// OutboxPoisonRetention is the quarantine window for a terminal failed outbox head. During the window
+	// last_error is kept for troubleshooting, and on expiry only the online delivery task is deleted; the durable
+	// user_update_events are still retained, and the client can recover via updates.getDifference.
 	OutboxPoisonRetention time.Duration
-	// OutboxPoisonCleanupInterval 独立于大表 retention 周期清理 terminal failed head，
-	// 避免一条确定性坏事件长期冻结同账号更高 pts 的在线投递 lane。
+	// OutboxPoisonCleanupInterval cleans up terminal failed heads independently of the big-table retention cycle,
+	// preventing one deterministic bad event from long freezing the online delivery lane for higher pts of the same account.
 	OutboxPoisonCleanupInterval time.Duration
-	// OutboundPushTimeout 是 best-effort updates 推送等待 outbound 队列接受的最长时间。
+	// OutboundPushTimeout is the maximum time a best-effort updates push waits for the outbound queue to accept it.
 	OutboundPushTimeout time.Duration
-	// SendRateLimit 是账号级发送窗口内允许的消息条数；<=0 表示关闭发送限流。
+	// PushEnabled turns on device push notifications. When false (the default)
+	// account.registerDevice/unregisterDevice stay no-ops and no device token is
+	// stored, so a deployment that never opts in behaves exactly as before push
+	// support existed. The FCM/APNs sender settings are read only when this is true.
+	PushEnabled bool
+	// PushAlways pushes every new message even when the recipient has a live
+	// session. Off by default: an online client would then receive both the
+	// in-app update and a push.
+	PushAlways bool
+	// PushHideText drops the message body (keeping the sender/chat title) from the
+	// plaintext relays (Bark, ntfy). FCM and web push seal the payload with the
+	// device secret, so they always carry the text.
+	PushHideText bool
+	// PushFCMServiceAccountFile is the Firebase service-account JSON path. When
+	// empty, device tokens are still stored when PushEnabled, but no push is sent.
+	PushFCMServiceAccountFile string
+	// PushFCMProjectID overrides the service account's project_id.
+	PushFCMProjectID string
+	// PushFCMTokenURL overrides the OAuth2 token endpoint (tests/proxies).
+	PushFCMTokenURL string
+	// PushFCMScope overrides the OAuth2 scope.
+	PushFCMScope string
+	// PushDebounce coalesces a burst of outbox events into one push per user.
+	PushDebounce time.Duration
+	// PushSendTimeout bounds one provider HTTP request.
+	PushSendTimeout time.Duration
+	// PushWebPushVAPIDPrivateKey/PublicKey configure web push (token_type 10).
+	// The public key must equal the web client's VITE_PUSH_SERVER_KEY; both are
+	// base64url. Empty disables web push.
+	PushWebPushVAPIDPrivateKey string
+	PushWebPushVAPIDPublicKey  string
+	// PushWebPushSubject is the VAPID "sub" claim (e.g. mailto:admin@example.com).
+	PushWebPushSubject string
+	// PushWebPushTTL is the web push TTL in seconds.
+	PushWebPushTTL int
+	// PushBarkServer is a self-hosted Bark server base URL (e.g.
+	// https://bark.example.com). Empty disables Bark (token_type 14).
+	PushBarkServer string
+	// PushBarkSound/PushBarkGroup are defaults overridable by the token.
+	PushBarkSound string
+	PushBarkGroup string
+	// PushNtfyServer is a self-hosted ntfy base URL (e.g. https://ntfy.example.com).
+	// Empty disables ntfy (token_type 15).
+	PushNtfyServer string
+	// PushNtfyToken is an optional bearer token for a protected ntfy server.
+	PushNtfyToken string
+	// PushAPNsKeyFile is the Apple token-auth .p8 private key path. Empty
+	// disables native APNs (Bark/ntfy remain available for iOS).
+	PushAPNsKeyFile string
+	// PushAPNsKeyID/TeamID/Topic are the APNs key id, Apple team id and app
+	// bundle id (apns-topic).
+	PushAPNsKeyID  string
+	PushAPNsTeamID string
+	PushAPNsTopic  string
+	// PushAPNsBaseURL overrides https://api.push.apple.com (tests/proxies).
+	PushAPNsBaseURL string
+	// SendRateLimit is the number of messages allowed per account-level send window; <=0 disables send rate limiting.
 	SendRateLimit int
-	// SendRateWindow 是发送限流窗口。
+	// SendRateWindow is the send rate-limit window.
 	SendRateWindow time.Duration
-	// CatchupRateLimit 是 difference 类 catch-up RPC（getChannelDifference / getPeerDialogs）
-	// 每用户每窗口允许的次数；<=0 关闭（设计 fan-out Phase 2 / §10.3，放开大群 nudge 全速前置）。
+	// CatchupRateLimit is the number of difference-class catch-up RPCs (getChannelDifference / getPeerDialogs)
+	// allowed per user per window; <=0 disables it (fan-out design Phase 2 / §10.3, unblocking full-speed
+	// large-group nudge as a prerequisite).
 	CatchupRateLimit int
-	// CatchupRateWindow 是 catch-up 限流窗口。
+	// CatchupRateWindow is the catch-up rate-limit window.
 	CatchupRateWindow time.Duration
-	// ChannelNudgeMaxTargets 是一次 fan-out >cap nudge 的目标上限；<=0 用内置默认。
+	// SRPRateLimit bounds 2FA password verification RPCs per user (per auth key while pre-auth); <=0 disables.
+	SRPRateLimit int
+	// SRPRateWindow is the sliding window for SRPRateLimit.
+	SRPRateWindow time.Duration
+	// WithdrawalRateLimit bounds star-gift and Stars revenue withdrawal RPCs per user; <=0 disables.
+	WithdrawalRateLimit int
+	// WithdrawalRateWindow is the sliding window for WithdrawalRateLimit.
+	WithdrawalRateWindow time.Duration
+	// PaymentRateLimit bounds money-moving payments.* RPCs (forms, transfers, offers, bids, upgrades, crafting) per user; <=0 disables.
+	PaymentRateLimit int
+	// PaymentRateWindow is the sliding window for PaymentRateLimit.
+	PaymentRateWindow time.Duration
+	// ClaimAPIRateLimit bounds the claim Mini App proof/mint/admin API per client IP; <=0 disables.
+	ClaimAPIRateLimit int
+	// ClaimAPIRateWindow is the sliding window for ClaimAPIRateLimit.
+	ClaimAPIRateWindow time.Duration
+	// ClaimWithdrawRateLimit bounds the claim Mini App withdrawal/SRP password API per client IP; <=0 disables.
+	ClaimWithdrawRateLimit int
+	// ClaimWithdrawRateWindow is the sliding window for ClaimWithdrawRateLimit.
+	ClaimWithdrawRateWindow time.Duration
+	// ChannelNudgeMaxTargets is the target limit for one fan-out >cap nudge; <=0 uses the built-in default.
 	ChannelNudgeMaxTargets int
-	// UpdateEventRetention 是 durable update log 保留期；只清理已被水位/state 覆盖的事件。
+	// UpdateEventRetention is the durable update log retention period; only events already covered by the watermark/state are cleaned up.
 	UpdateEventRetention time.Duration
-	// BotAPIUpdateRetention 是 bot_api_updates 投递队列的最大保留期（官方 Bot API 语义 24h）；
-	// 已确认的行另按固定短宽限提前回收（性能审计 H1）。
+	// BotAPIUpdateRetention is the maximum retention period of the bot_api_updates delivery queue (official Bot API semantics, 24h);
+	// acknowledged rows are additionally reclaimed earlier under a fixed short grace period (performance audit H1).
 	BotAPIUpdateRetention time.Duration
-	// OrphanAuthKeyRetention 是握手已创建、但没有 authorization/temp binding/活跃连接的
-	// auth key 最短保留期。过期后由有界 GC 回收；客户端收到 -404 会重建 key。
+	// OrphanAuthKeyRetention is the minimum retention period for an auth key created by the handshake but with no
+	// authorization/temp binding/active connection. After expiry it is reclaimed by a bounded GC; a client receiving
+	// -404 will rebuild the key.
 	OrphanAuthKeyRetention time.Duration
-	// RetentionInterval 是 retention worker 的运行间隔。
+	// RetentionInterval is the run interval of the retention worker.
 	RetentionInterval time.Duration
-	// RetentionBatch 是单次 retention 最多删除的行数。
+	// RetentionBatch is the maximum number of rows deleted in one retention pass.
 	RetentionBatch int
-	// UploadPartTTL 是未组装上传分片的保留期。
+	// StatsRetention bounds stats-only history (daily channel rollups, expired
+	// rollup leases, and poll vote events). It must exceed the maximum
+	// current+previous channel stats query window.
+	StatsRetention time.Duration
+	// UploadPartTTL is the retention period for unassembled upload parts.
 	UploadPartTTL time.Duration
-	// UploadPartGCInterval 是 upload_parts GC worker 的运行间隔。
+	// UploadPartGCInterval is the run interval of the upload_parts GC worker.
 	UploadPartGCInterval time.Duration
-	// UploadPartGCBatch 是单次 upload_parts GC 最多删除的行数。
+	// UploadPartGCBatch is the maximum number of rows deleted in one upload_parts GC pass.
 	UploadPartGCBatch int
-	// UploadInFlightMaxBytes 是单用户未组装上传分片的字节上限；<=0 表示不限。
+	// UploadInFlightMaxBytes is the byte limit for a single user's unassembled upload parts; <=0 means unlimited.
 	UploadInFlightMaxBytes int64
-	// UploadInFlightMaxParts 是单用户未组装上传分片行数上限；<=0 表示不限。
+	// UploadInFlightMaxParts is the row limit for a single user's unassembled upload parts; <=0 means unlimited.
 	UploadInFlightMaxParts int
-	// UploadInFlightMaxFiles 是单用户未组装 file_id 数上限；<=0 表示不限。
+	// UploadInFlightMaxFiles is the limit on the number of a single user's unassembled file_ids; <=0 means unlimited.
 	UploadInFlightMaxFiles int
 
-	// CallRingTimeout 是私聊通话服务端兜底超时（振铃/Accepted 悬挂），与下发给
-	// 客户端的 callRingTimeoutMs（compat/tdesktop/config.go，90000ms）同源。
+	// CallRingTimeout is the server-side fallback timeout for a private call (ringing/Accepted hanging), sharing
+	// the same source as the callRingTimeoutMs delivered to clients (compat/tdesktop/config.go, 90000ms).
 	CallRingTimeout time.Duration
-	// CallTombstoneTTL 是终态通话 tombstone 保留期（幂等/晚到 RPC 吸收窗口）。
+	// CallTombstoneTTL is the retention period for a terminal call tombstone (the absorption window for idempotent/late RPCs).
 	CallTombstoneTTL time.Duration
-	// CallMaxActivePerUser 是单用户并发非终态通话上限。
+	// CallMaxActivePerUser is the limit on a single user's concurrent non-terminal calls.
 	CallMaxActivePerUser int
-	// CallRegistryMaxEntries 是进程内通话 registry 的全局硬上限。
+	// CallRegistryMaxEntries is the global hard limit of the in-process call registry.
 	CallRegistryMaxEntries int
-	// CallSignalingMaxBytes 是 phone.sendSignalingData 单条载荷上限。
+	// CallSignalingMaxBytes is the per-payload limit for phone.sendSignalingData.
 	CallSignalingMaxBytes int
-	// CallSignalingRate 是单通话每秒信令转发上限（超限静默丢弃）。
+	// CallSignalingRate is the per-second signaling-forward limit for a single call (excess is silently dropped).
 	CallSignalingRate int
-	// CallExpiryInterval 是通话超时兜底 dispatcher 的轮询间隔。
+	// CallExpiryInterval is the polling interval of the call-timeout fallback dispatcher.
 	CallExpiryInterval time.Duration
 
-	// PremiumGrantMonths 是新注册账号默认赠送的会员月数；0 关闭赠送。
-	// 存量账号的一次性赠送由迁移 0094 backfill，不受该配置影响。
+	// PremiumGrantMonths is the number of Premium months granted by default to a newly registered account; 0 disables the grant.
+	// The one-time grant to existing accounts is backfilled by migration 0094 and is unaffected by this setting.
 	PremiumGrantMonths int
+	// AutoSubscribeChannels lists the channel IDs every newly registered account joins automatically
+	// (TELESRV_AUTOSUBSCRIBE_CHANNELS, comma-separated). Empty disables the hook. Existing accounts are
+	// never retroactively joined by the server; scripts/fixsubscribe.sh (cmd/subscribebackfill) does that.
+	AutoSubscribeChannels []int64
+	// PremiumBotUsername is the public username advertised in app config and
+	// Premium deep links. The reserved bot id remains stable.
+	PremiumBotUsername string
+	PremiumBotUserID   int64
+	// PremiumPlans is the authoritative Stars catalog. Each entry carries a
+	// fixed month count, exact duration in days and Stars price.
+	PremiumPlans []domain.PremiumPlan
 
-	// DefaultStickerSetID 是新注册账号自动安装的默认贴纸集 id；<=0 关闭（默认关闭）。
-	// 曾经默认指向 UtyaDuck（Telegram 版权素材），迁移 20260721202007 backfill 过存量账号；
-	// 迁移 20260723150000 已撤销该 backfill。
-	DefaultStickerSetID int64
-
-	// PasskeyRPID 是 passkey(WebAuthn) relying-party id（域名）。服务端据此校验
-	// authData.rpIdHash；真机经 Android CredentialManager 时须与托管 assetlinks.json
-	// 的公网域名一致(详见 docs)。本地/软件 authenticator 验证用任意稳定值即可。
+	// PasskeyRPID is the passkey (WebAuthn) relying-party id (domain). The server validates
+	// authData.rpIdHash against it; on a real device via Android CredentialManager it must match the public
+	// domain hosting assetlinks.json (see docs). Any stable value works for local/software-authenticator
+	// verification.
 	PasskeyRPID string
-	// PasskeyAllowedOrigins 是允许的 WebAuthn origin 白名单；为空=不强校验 origin
-	//（服务端通常不预知 Android apk-key-hash origin）。
+	// PasskeyAllowedOrigins is the allowed WebAuthn origin allowlist; empty allows only the
+	// configured RPID origin (https://<rpID>, or localhost http for development). Platform
+	// origins such as android:apk-key-hash must be listed explicitly.
 	PasskeyAllowedOrigins []string
-	// StarsStartingGrant is the Stars local ledger's starting balance
-	// (applied lazily/idempotently on first read via the granted flag, so it
-	// covers both new and existing accounts without a backfill migration);
-	// 0 disables the automatic grant.
+	// StarsStartingGrant is the starting balance of the local Stars ledger (granted lazily on first read, the
+	// granted boolean is idempotent, covering new and old accounts with no backfill migration); 0 disables the automatic grant.
 	StarsStartingGrant int64
-	// StarsMonthlyClaimAmount is how many Stars the built-in @premiumbot's
-	// /claim command grants once per StarsMonthlyClaimInterval; <=0 disables
-	// the claim (the command answers that it's unavailable).
-	StarsMonthlyClaimAmount int64
-	// StarsMonthlyClaimInterval is the cooldown between successful /claim
-	// uses, counted from the previous successful claim.
-	StarsMonthlyClaimInterval time.Duration
-	// StarsAntiFarmGuardEnabled withholds the starting grant and /claim when
-	// the requesting device_model+system_version+platform+ip fingerprint
-	// already received one on a DIFFERENT account -- the same heuristic the
-	// admin panel's Shared Devices page already surfaces read-only, now
-	// enforced live. The abuse it targets: cheap alt accounts collecting
-	// free Stars, then consolidating them (via gifts) onto one account.
-	// True by default; an operator seeing false positives (a household on
-	// one router and phone model) can turn it off.
-	StarsAntiFarmGuardEnabled bool
-	// StarsAntiFarmGuardThreshold is how many OTHER accounts must already
-	// share an exact device+IP fingerprint (and have actually been credited
-	// a grant/claim) before the guard blocks a new one on it. 1 (the
-	// original default) turned out to be too trigger-happy against real
-	// production traffic: carrier-grade NAT put a dozen-plus distinct real
-	// users behind one public IP, and a reverse-proxy/NAT quirk made even
-	// the server's own address show up as the recorded "client" IP for a
-	// handful of genuine, distinct accounts. 3 tolerates an isolated
-	// coincidence (two unrelated users sharing a NAT'd IP and a common
-	// phone model/OS build) while still catching a fingerprint reused many
-	// times, which a real farm does.
-	StarsAntiFarmGuardThreshold int
+	// StartingGrantPepperFile is the raw 32-byte HMAC pepper that locks the
+	// one-time starting grants to one account per signup address. Generated on
+	// first boot when missing (like the RSA key); losing it only resets the lock.
+	StartingGrantPepperFile string
+	// StartingGrantMaxPerAddress is the most one-time starting grants one
+	// address (IPv4 host or IPv6 /64) may receive per StartingGrantWindow;
+	// 0 disables the address lock.
+	StartingGrantMaxPerAddress int
+	// StartingGrantWindow is the rolling period StartingGrantMaxPerAddress
+	// applies to.
+	StartingGrantWindow time.Duration
+	// PremiumSweepInterval is the polling interval of the Premium-expiry sweeper. Premium delivery correctness is
+	// derived live from the read path; the sweeper only cleans up expired rows and pushes updateUser notifications.
+	PremiumSweepInterval time.Duration
+	// PremiumSweepBatch is the maximum number of rows cleaned up in one expiry pass.
+	PremiumSweepBatch int
+	// StarGiftSweepInterval drives offer expiry/refunds, auction rounds and their
+	// durable notification/delivery outboxes. It is entirely server-local.
+	StarGiftSweepInterval time.Duration
+	// StarGiftSweepBatch bounds rows/aggregates claimed by one sweep.
+	StarGiftSweepBatch               int
+	StarGiftTransferStars            int64
+	StarGiftDropOriginalDetailsStars int64
+	StarGiftOfferMinStars            int
+	StarGiftStarsProceedsPermille    int
+	StarGiftTONProceedsPermille      int
+	StarGiftExportDelay              time.Duration
+	StarGiftTransferDelay            time.Duration
+	StarGiftResellDelay              time.Duration
+	StarGiftCraftDelay               time.Duration
+	StarGiftCraftChancePermille      int
+
 	// RatingEnabled controls the local admin-only composite account rating.
 	// Disabled keeps every local projection empty and refuses rating writes;
 	// no client-facing Telegram field changes in either mode.
@@ -726,30 +1003,19 @@ type Config struct {
 	// RatingActivityCap bounds the activity component so activity alone
 	// cannot outweigh Stars and moderation; 0 leaves it uncapped.
 	RatingActivityCap int64
-	// PremiumSweepInterval 是会员到期 sweeper 的轮询间隔。premium 下发正确性
-	// 由读取路径即时派生，sweeper 只负责清理过期行并推 updateUser 通知。
-	PremiumSweepInterval time.Duration
-	// PremiumSweepBatch 是单次到期清理的最大行数。
-	PremiumSweepBatch int
-	// DonationsEnabled turns the whole crypto donations feature (the
-	// custodial wallet, /deposit, every chain watcher) on or off. Disabling
-	// it skips wallet provisioning entirely and leaves @premiumbot's
-	// /deposit reporting itself unavailable -- an already-provisioned
-	// wallet and its funds are untouched, just dormant, so re-enabling
-	// later picks up exactly where it left off. True by default.
+	// DonationsEnabled is the master switch for crypto donations (deposit ->
+	// Stars). OFF by default, and that default is the point: the feature takes
+	// custody of real funds (a BIP39 mnemonic in the database, encrypted with a
+	// locally-managed key) and dials third-party chain endpoints, so neither
+	// should happen to a deployment that never asked for it. Turning it on
+	// provisions the wallet and starts a watcher per enabled chain; each chain
+	// still has to be enabled separately in the admin panel.
 	DonationsEnabled bool
-	// UpdateCheckEnabled lets the admin panel ask GitHub once a day whether a
-	// newer OwpenGram server release exists and show a banner if so
-	// (TELESRV_UPDATE_CHECK, default true). It is a single anonymous request
-	// for the public releases/latest document and sends nothing about this
-	// server; false makes the panel never contact GitHub. Nothing is ever
-	// downloaded or installed by it.
-	UpdateCheckEnabled bool
 	// DonationWalletKeyPath is where the crypto donations AES-256-GCM
-	// encryption key lives on disk -- generated automatically on first run,
-	// same "works out of the box" pattern as RSAKeyPath. The wallet mnemonic
-	// itself is generated automatically too, the first time the server
-	// starts with a store that doesn't have one yet. See docs/donations.md.
+	// encryption key lives on disk -- generated automatically the first time
+	// donations are enabled, same pattern as RSAKeyPath. Losing this file
+	// means losing the wallet: the encrypted seed in the database cannot be
+	// decrypted without it. See docs/donations.md.
 	DonationWalletKeyPath string
 	// DonationWalletKey, if set, overrides DonationWalletKeyPath with a
 	// literal 64-hex-char key instead of reading/generating a local file --
@@ -759,15 +1025,6 @@ type Config struct {
 	// DonationPollInterval is how often each enabled chain's watcher polls
 	// for new blocks.
 	DonationPollInterval time.Duration
-	// DonationPriceRefreshInterval is how often a chain configured with an
-	// automatic price source (CoinGecko) has its USD rate refreshed. One
-	// request covers every such chain, so this can be frequent without
-	// straining a free API.
-	DonationPriceRefreshInterval time.Duration
-	// StarsUSDPriceMicros is what one Star costs when bought with crypto,
-	// in micro-dollars. Default $0.005 (200 Stars per dollar) --
-	// deliberately ~4x cheaper than Telegram's own smallest pack.
-	StarsUSDPriceMicros int64
 	// VerificationEnabled controls official platform verification: the @verifybot
 	// application flow and the panel's review queue. Disabled refuses every
 	// verification use case explicitly; already-verified peers keep their badge,
@@ -798,6 +1055,23 @@ type Config struct {
 	// message send, so delivery cadence is a worker property.
 	VerificationNotifyInterval time.Duration
 	VerificationNotifyBatch    int
+	// ScamProfileWarning / FakeProfileWarning are the first line the server
+	// prepends to a peer's About in getFullUser / channels.getFullChannel and
+	// the chat-invite preview after an admin flags the peer SCAM/FAKE. Official
+	// clients render their own localized badge from the flag, but the badge is
+	// easy to miss; this text makes the mark part of the description itself,
+	// shown above the owner's own text. Empty keeps built-in English defaults
+	// (domain.ModerationProfileWarning). The stored description is never
+	// rewritten -- the warning lives only in the read projection.
+	ScamProfileWarning string
+	FakeProfileWarning string
+	// Broadcast worker enumerates all-user campaigns and delivers claimed
+	// recipients in bounded batches. Lease permits another instance to recover a
+	// claim after a crash; it is not a message timeout.
+	BroadcastWorkerInterval   time.Duration
+	BroadcastWorkerLease      time.Duration
+	BroadcastMaterializeBatch int
+	BroadcastDeliveryBatch    int
 	// VerificationMaxActivePerUser bounds how many applications one applicant may
 	// keep open at once; 0 disables the cap.
 	VerificationMaxActivePerUser int
@@ -860,53 +1134,65 @@ type Config struct {
 	// as the last path segment. No external marketplace is contacted.
 	CollectibleUsernameURLTemplate string
 
-	// GroupCallCheckTTL 是群通话参与者保活水位的过期阈值（客户端 Connecting 态
-	// 4s 一跳；M1 起 SFU liveness reporter 同样刷新该水位）。
+	// GroupCallCheckTTL is the expiry threshold for the group-call participant liveness watermark (the client in
+	// Connecting state ticks every 4s; from M1 the SFU liveness reporter also refreshes this watermark).
 	GroupCallCheckTTL time.Duration
-	// GroupCallSweepInterval 是幽灵参与者 sweeper 的轮询间隔。
+	// GroupCallSweepInterval is the polling interval of the ghost-participant sweeper.
 	GroupCallSweepInterval time.Duration
-	// GroupCallMaxParticipants 是单房间参与者上限（演示规模）。
+	// GroupCallMaxParticipants is the per-room participant limit (demo scale).
 	GroupCallMaxParticipants int
 
-	// TURNEnable 为 false 时私聊通话不下发中继（退回 P1 的 LAN 直连模式）。
+	// When TURNEnable is false, private calls do not deliver a relay (falling back to P1's direct-LAN mode).
 	TURNEnable bool
-	// TURNUDPPort 是内嵌 TURN/STUN 的监听端口（独立于 SFU 端口，两者都要独占
-	// 消费各自 socket 的 STUN 流量）。Windows 防火墙需放行。
+	// TURNUDPPort is the listen port of the embedded TURN/STUN (independent of the SFU port, since both must
+	// exclusively consume the STUN traffic on their own sockets). Must be opened in the Windows firewall.
 	TURNUDPPort int
-	// TURNAdvertiseIP 是写进 phoneConnectionWebrtc 与 relay 分配的客户端可达
-	// 地址，默认回落 SFUAdvertiseIP → AdvertiseIP。
+	// TURNAdvertiseIP is the client-reachable address written into phoneConnectionWebrtc and relay allocations,
+	// falling back by default to SFUAdvertiseIP → AdvertiseIP.
 	TURNAdvertiseIP string
-	// TURNSecret 是 TURN REST 凭据 HMAC 密钥；为空则进程级随机（单实例自洽，
-	// 多实例/外部 coturn 必须显式配置同一值）。
+	// TURNSecret is the HMAC key for TURN REST credentials; empty means a process-level random one (self-consistent
+	// for a single instance, while multi-instance/external coturn must configure the same value explicitly).
 	TURNSecret string
-	// TURNRelayMinPort/TURNRelayMaxPort 限定 relay 分配端口段（防火墙放行范围）。
+	// TURNRelayMinPort/TURNRelayMaxPort bound the UDP port range for relay allocations (the firewall opening range).
 	TURNRelayMinPort int
 	TURNRelayMaxPort int
-	// CallTURNCredentialTTL 是按通话签发的 TURN 凭据有效期。
+	// CallTURNCredentialTTL is the validity period of the TURN credential issued per call.
 	CallTURNCredentialTTL time.Duration
-	// CallForceRelay 强制 p2p_allowed=false（调试 TURN 中继路径用）。
+	// CallForceRelay forces p2p_allowed=false (for debugging the TURN relay path).
+	// Private-call P2P by default is limited to mutual contacts (an rpc-layer hard gate on mutual contacts +
+	// phone_p2p defaulting to AllowContacts); this switch forces the whole chain through the relay.
 	CallForceRelay bool
 
-	// LiveStreamEnable 为 true 时启用频道 RTMP 直播媒体面（内嵌 RTMP ingest + ffmpeg 切段）。
+	// When LiveStreamEnable is true, the channel RTMP livestream media plane is enabled (embedded RTMP ingest + ffmpeg segmenting).
 	LiveStreamEnable bool
-	// LiveStreamRtmpAddr 是 RTMP ingest 的 TCP 监听地址（默认 ":2400"）。
+	// LiveStreamRtmpAddr is the TCP listen address of RTMP ingest (default ":2400").
 	LiveStreamRtmpAddr string
-	// LiveStreamRtmpURL 是返回给推流端（OBS）的服务器地址；为空回落 rtmp://<AdvertiseIP>:2400/live。
+	// LiveStreamRtmpURL is the server address returned to the streaming-side (OBS); empty falls back to rtmp://<AdvertiseIP>:2400/live.
 	LiveStreamRtmpURL string
-	// LiveStreamFFmpegPath 是 ffmpeg 可执行路径（默认走 PATH 的 "ffmpeg"）。
+	// LiveStreamFFmpegPath is the ffmpeg executable path (defaults to "ffmpeg" from PATH).
 	LiveStreamFFmpegPath string
-	// LiveStreamWorkDir 是切段临时目录（默认系统临时目录）。
+	// LiveStreamWorkDir is the segmenting temp directory (defaults to the system temp directory).
 	LiveStreamWorkDir string
-	// LiveStreamSegmentKeep 是每路流内存保留的 segment 秒数（默认 32）。
+	// LiveStreamSegmentKeep is the number of segment seconds retained in memory per stream (default 32).
 	LiveStreamSegmentKeep int
 
-	// SFUEnable 为 false 时群通话只走信令（M0 模式，无媒体）。
+	// When SFUEnable is false, group calls carry only signaling (M0 mode, no media).
 	SFUEnable bool
-	// SFUUDPPort 是内嵌 SFU 的单 UDP 端口（pion ICE UDPMux）。Windows 防火墙需放行。
+	// SFUUDPPort is the embedded SFU's single UDP port (pion ICE UDPMux). Must be opened in the Windows firewall.
 	SFUUDPPort int
-	// SFUAdvertiseIP 是写进下行 candidate 的客户端可达地址，默认回落 AdvertiseIP。
-	// ⚠ 127.0.0.1 会让真机 ICE 永远连不上且无任何 RPC 错误（纯媒体面静默失败）。
+	// SFUAdvertiseIP is the client-reachable address written into downstream candidates, falling back to AdvertiseIP by default.
+	// ⚠ 127.0.0.1 makes ICE on real devices never connect and produces no RPC error at all (a pure media-plane silent failure).
 	SFUAdvertiseIP string
+}
+
+// PaymentProviderConfig is one external payment gateway resolved from
+// TELESRV_PAYMENT_<NAME>_<FIELD> environment variables. Name is the lowercase
+// provider id (for example "yookassa"); Settings maps the lowercased field
+// suffix to its value. Every gateway uses this one shape so the configuration
+// stays in step with the provider registry.
+type PaymentProviderConfig struct {
+	Name     string
+	Settings map[string]string
 }
 
 // AdminScopedToken is one adminapi bearer token restricted to a permission set.
@@ -930,33 +1216,16 @@ type AIProviderConfig struct {
 	Thinking        string
 }
 
-// Values of Config.PostgresMode.
-const (
-	PostgresModeEmbedded = "embedded"
-	PostgresModeExternal = "external"
-)
-
-// ResolvePostgresMode returns mode when it is set, and otherwise infers it from
-// what an older .env carries: edition "portable" means embedded, and a DSN with
-// no mode means external. With nothing configured at all it is embedded -- the
-// choice a fresh install starts from.
-func ResolvePostgresMode(mode, legacyEdition, dsn string) string {
-	if mode = strings.ToLower(strings.TrimSpace(mode)); mode != "" {
-		return mode
-	}
-	switch {
-	case strings.EqualFold(strings.TrimSpace(legacyEdition), "portable"):
-		return PostgresModeEmbedded
-	case strings.TrimSpace(dsn) != "":
-		return PostgresModeExternal
-	default:
-		return PostgresModeEmbedded
-	}
-}
-
-// Load 从环境变量与可选配置文件读取配置并填充默认值。环境变量优先于配置文件。
+// Load reads configuration from environment variables and an optional config file and fills in defaults. Environment variables take precedence over the config file.
 func Load() (Config, error) {
-	fileEnv, err := loadConfigEnv()
+	configMode, err := configModeFromEnv()
+	if err != nil {
+		return Config{}, err
+	}
+	if err := checkUnknownEnv(configMode); err != nil {
+		return Config{}, err
+	}
+	fileEnv, err := loadConfigEnvMode(configMode)
 	if err != nil {
 		return Config{}, err
 	}
@@ -974,6 +1243,34 @@ func Load() (Config, error) {
 	publicBaseURL, err := links.ValidateBaseURL(envOr("TELESRV_PUBLIC_BASE_URL", links.DefaultPublicBaseURL))
 	if err != nil {
 		return Config{}, fmt.Errorf("TELESRV_PUBLIC_BASE_URL: %w", err)
+	}
+	customFragmentPublicBaseURL, err := links.ValidateBaseURL(envOr("TELESRV_CUSTOM_FRAGMENT_PUBLIC_BASE_URL", publicBaseURL))
+	if err != nil {
+		return Config{}, fmt.Errorf("TELESRV_CUSTOM_FRAGMENT_PUBLIC_BASE_URL: %w", err)
+	}
+	customFragmentABI, err := ton.ParseABIVersion(envAllowEmptyOr("TELESRV_CUSTOM_FRAGMENT_ABI", ""))
+	if err != nil {
+		return Config{}, fmt.Errorf("TELESRV_CUSTOM_FRAGMENT_ABI: %w", err)
+	}
+	starGiftClaimPublicBaseURL, err := links.ValidateBaseURL(envOr("TELESRV_STAR_GIFT_CLAIM_PUBLIC_BASE_URL", publicBaseURL))
+	if err != nil {
+		return Config{}, fmt.Errorf("TELESRV_STAR_GIFT_CLAIM_PUBLIC_BASE_URL: %w", err)
+	}
+	brandConfig := branding.DefaultConfig()
+	brandConfig.ProductName = envOr("TELESRV_BRAND_PRODUCT_NAME", brandConfig.ProductName)
+	brandConfig.ProductUsername = envOr("TELESRV_BRAND_PRODUCT_USERNAME", brandConfig.ProductUsername)
+	brandConfig.DesktopAppName = envOr("TELESRV_BRAND_DESKTOP_APP_NAME", brandConfig.DesktopAppName)
+	brandConfig.AndroidAppName = envOr("TELESRV_BRAND_ANDROID_APP_NAME", brandConfig.AndroidAppName)
+	brandConfig.IOSAppName = envOr("TELESRV_BRAND_IOS_APP_NAME", brandConfig.IOSAppName)
+	brandConfig.MacOSAppName = envOr("TELESRV_BRAND_MACOS_APP_NAME", brandConfig.MacOSAppName)
+	brandConfig.WebAAppName = envOr("TELESRV_BRAND_WEB_A_APP_NAME", brandConfig.WebAAppName)
+	brandConfig.WebKAppName = envOr("TELESRV_BRAND_WEB_K_APP_NAME", brandConfig.WebKAppName)
+	brandConfig.PremiumName = envOr("TELESRV_BRAND_PREMIUM_NAME", brandConfig.PremiumName)
+	brandConfig.StarsName = envOr("TELESRV_BRAND_STARS_NAME", brandConfig.StarsName)
+	brandConfig.PublicBaseURL = publicBaseURL
+	brandConfig, err = branding.Validate(brandConfig)
+	if err != nil {
+		return Config{}, fmt.Errorf("brand configuration: %w", err)
 	}
 	updatePublicURL := strings.TrimSpace(envAllowEmptyOr("TELESRV_UPDATE_PUBLIC_URL", ""))
 	if updatePublicURL != "" {
@@ -1026,6 +1323,52 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	crossCraftUserIDs, err := parsePositiveInt64List(envListOr("TELESRV_STAR_GIFT_CROSS_CRAFT_USER_IDS", nil))
+	if err != nil {
+		return Config{}, fmt.Errorf("TELESRV_STAR_GIFT_CROSS_CRAFT_USER_IDS: %w", err)
+	}
+	gramsrvBotChatIDs, err := parsePositiveInt64List(envListOr("TELESRV_GRAMSRV_BOT_CHAT_IDS", nil))
+	if err != nil {
+		return Config{}, fmt.Errorf("TELESRV_GRAMSRV_BOT_CHAT_IDS: %w", err)
+	}
+	autoSubscribeChannelIDs, err := parsePositiveInt64List(envListOr("TELESRV_AUTOSUBSCRIBE_CHANNELS", nil))
+	if err != nil {
+		return Config{}, fmt.Errorf("TELESRV_AUTOSUBSCRIBE_CHANNELS: %w", err)
+	}
+	premiumBotUsername := strings.TrimPrefix(strings.TrimSpace(envOr("TELESRV_PREMIUM_BOT_USERNAME", "premiumbot")), "@")
+	if !domain.ValidBotUsername(premiumBotUsername) {
+		return Config{}, fmt.Errorf("TELESRV_PREMIUM_BOT_USERNAME must be a valid username")
+	}
+	premiumBotUserID := envInt64Or("TELESRV_PREMIUM_BOT_USER_ID", domain.PremiumBotUserID)
+	if !domain.ValidPremiumBotUserID(premiumBotUserID) {
+		return Config{}, fmt.Errorf("TELESRV_PREMIUM_BOT_USER_ID must be positive and must not collide with another system account")
+	}
+	premiumPlans, err := parsePremiumPlans(envOr("TELESRV_PREMIUM_PLANS", "3:90:750,6:180:1300,12:365:2400"))
+	if err != nil {
+		return Config{}, fmt.Errorf("TELESRV_PREMIUM_PLANS: %w", err)
+	}
+	starsTopupTiers, err := parseStarsTopupTiers(envOr("TELESRV_STARS_TOPUP_TIERS", "1000:99,2500:199,5000:399"))
+	if err != nil {
+		return Config{}, fmt.Errorf("TELESRV_STARS_TOPUP_TIERS: %w", err)
+	}
+	paymentProviderConfigs := loadPaymentProviderConfigs(fileEnv)
+	tonConfig, tonEnabled, err := parseTONConfig(fileEnv)
+	if err != nil {
+		return Config{}, err
+	}
+	tonAuctionOwnerUserID, err := envInt64Strict(fileEnv, "TELESRV_TON_AUCTION_OWNER_USER_ID", 0)
+	if err != nil {
+		return Config{}, err
+	}
+	onrampProviders, err := parseOnrampProviders(fileEnv)
+	if err != nil {
+		return Config{}, err
+	}
+	newsFeed, err := parseNewsFeedMode(envOr("TELESRV_NEWS_FEED", ""))
+	if err != nil {
+		return Config{}, err
+	}
+
 	cfg := Config{
 		ListenAddr:      envOr("TELESRV_LISTEN", "0.0.0.0:2398"),
 		WebSocketEnable: envBoolOr("TELESRV_WEBSOCKET_ENABLE", true),
@@ -1043,14 +1386,24 @@ func Load() (Config, error) {
 			"http://localhost:1234",
 			"http://127.0.0.1:1234",
 		}),
-		WebClientEnable: envBoolOr("TELESRV_WEB_CLIENT_ENABLE", true),
-		// help.getConfig 必须下发至少一个可重连的主 DC 地址；远端部署不能
-		// 沿用 loopback 默认值，需显式设置客户端实际可达的 IP。
+		// help.getConfig must deliver at least one reconnectable main DC address; a remote deployment must
+		// not reuse the loopback default and needs the client's actually reachable IP set explicitly.
 		AdvertiseIP:                       advertiseIP,
 		RSAKeyPath:                        envOr("TELESRV_RSA_KEY", "data/server_rsa.pem"),
 		DC:                                envIntOr("TELESRV_DC", 2),
 		DefaultCountryCode:                countryCode,
 		StrictDCCheck:                     envBoolOr("TELESRV_STRICT_DC_CHECK", false),
+		LogLevel:                          envOr("TELESRV_LOG_LEVEL", "info"),
+		ConfigMode:                        configMode,
+		VaultAddr:                         envAllowEmptyOr("TELESRV_VAULT_ADDR", ""),
+		VaultRole:                         envAllowEmptyOr("TELESRV_VAULT_ROLE", ""),
+		VaultNamespace:                    envAllowEmptyOr("TELESRV_VAULT_NAMESPACE", ""),
+		VaultCACert:                       envAllowEmptyOr("TELESRV_VAULT_CACERT", ""),
+		VaultAuthMount:                    envOr("TELESRV_VAULT_AUTH_MOUNT", "kubernetes"),
+		VaultToken:                        envAllowEmptyOr("TELESRV_VAULT_TOKEN", ""),
+		VaultTokenFile:                    envAllowEmptyOr("TELESRV_VAULT_TOKEN_FILE", ""),
+		VaultSecretPath:                   envOr("TELESRV_VAULT_SECRET_PATH", "telesrv/config"),
+		CheckNumberFormat:                 envBoolOr("TELESRV_CHECK_NUMBER_FORMAT", false),
 		MTProtoMaxConnections:             envIntOr("TELESRV_MTPROTO_MAX_CONNECTIONS", 200000),
 		MTProtoMaxConnectionsPerIP:        envIntOr("TELESRV_MTPROTO_MAX_CONNECTIONS_PER_IP", 4096),
 		MTProtoMaxConcurrentHandshakes:    envIntOr("TELESRV_MTPROTO_MAX_CONCURRENT_HANDSHAKES", 256),
@@ -1067,104 +1420,178 @@ func Load() (Config, error) {
 		MTProtoRPCExecutionSessionMaxEntries: envIntOr(
 			"TELESRV_MTPROTO_RPC_EXECUTION_SESSION_MAX_ENTRIES", 1<<14,
 		),
-		MTProtoRPCExecutionPendingPerAuth:    envIntOr("TELESRV_MTPROTO_RPC_EXECUTION_PENDING_PER_AUTH", 1<<11),
-		MTProtoInboundFrameGlobalMaxBytes:    envInt64Or("TELESRV_MTPROTO_INBOUND_FRAME_GLOBAL_MAX_BYTES", 512<<20),
-		MTProtoOutboundQueueSize:             envIntOr("TELESRV_MTPROTO_OUTBOUND_QUEUE_SIZE", 128),
-		MTProtoOutboundControlQueueSize:      envIntOr("TELESRV_MTPROTO_OUTBOUND_CONTROL_QUEUE_SIZE", 32),
-		MTProtoOutboundTrackedGlobalMaxBytes: envInt64Or("TELESRV_MTPROTO_OUTBOUND_TRACKED_GLOBAL_MAX_BYTES", 512<<20),
-		MTProtoOutboundWriteGlobalMaxBytes:   envInt64Or("TELESRV_MTPROTO_OUTBOUND_WRITE_GLOBAL_MAX_BYTES", 512<<20),
-		DebugAddr:                            envAllowEmptyOr("TELESRV_DEBUG_ADDR", "127.0.0.1:6060"),
-		BotAPIAddr:                           envAllowEmptyOr("TELESRV_BOT_API_ADDR", ""),
-		AdminAPIAddr:                         envAllowEmptyOr("TELESRV_ADMIN_API_ADDR", ""),
-		AdminAPIToken:                        envOr("TELESRV_ADMIN_API_TOKEN", ""),
-		PublicBaseURL:                        publicBaseURL,
-		UpdatePublicURL:                      updatePublicURL,
-		UpdateServiceURL:                     updateServiceURL,
-		UpdateRequestTimeout:                 envDurationOr("TELESRV_UPDATE_REQUEST_TIMEOUT", 2*time.Second),
-		PublicAppScheme:                      publicAppScheme,
-		PublicAppLinkBase:                    publicAppLinkBase,
-		PublicWebBaseURL:                     publicWebBaseURL,
-		PublicAppName:                        publicAppName,
-		PublicDownloadURL:                    publicDownloadURL,
-		ScamWarning:                          envAllowEmptyOr("TELESRV_SCAM_WARNING", ""),
-		FakeWarning:                          envAllowEmptyOr("TELESRV_FAKE_WARNING", ""),
-		ReservedUsernames: envListOr("TELESRV_RESERVED_USERNAMES", []string{
-			"owpengram", "admin", "administrator", "support", "staff", "moderator", "official", "root", "owner",
-		}),
-		PublicLinkWebAddr:              envAllowEmptyOr("TELESRV_PUBLIC_LINK_WEB_ADDR", ""),
-		TelegramLoginEnabled:           envBoolOr("TELESRV_TELEGRAM_LOGIN_ENABLE", false),
-		TelegramLoginIssuer:            strings.TrimSuffix(envOr("TELESRV_TELEGRAM_LOGIN_ISSUER", publicBaseURL), "/"),
-		TelegramLoginAllowHTTP:         envBoolOr("TELESRV_TELEGRAM_LOGIN_ALLOW_HTTP", false),
-		TelegramLoginSigningKeysFile:   envOr("TELESRV_TELEGRAM_LOGIN_SIGNING_KEYS_FILE", "data/telegram-login/signing-keys.json"),
-		TelegramLoginCodeKeysFile:      envOr("TELESRV_TELEGRAM_LOGIN_CODE_KEYS_FILE", "data/telegram-login/code-keys.json"),
-		TelegramLoginSecretPepperFile:  envOr("TELESRV_TELEGRAM_LOGIN_SECRET_PEPPER_FILE", "data/telegram-login/client-secret-pepper"),
-		TelegramLoginRequestTTL:        envDurationOr("TELESRV_TELEGRAM_LOGIN_REQUEST_TTL", 5*time.Minute),
-		TelegramLoginCodeTTL:           envDurationOr("TELESRV_TELEGRAM_LOGIN_CODE_TTL", 2*time.Minute),
-		TelegramLoginIDTokenTTL:        envDurationOr("TELESRV_TELEGRAM_LOGIN_ID_TOKEN_TTL", time.Hour),
-		TelegramLoginTrustedProxyCIDRs: envListOr("TELESRV_TELEGRAM_LOGIN_TRUSTED_PROXY_CIDRS", nil),
-		TelegramLoginRetention:         envDurationOr("TELESRV_TELEGRAM_LOGIN_RETENTION", 7*24*time.Hour),
-		TelegramLoginSweepInterval:     envDurationOr("TELESRV_TELEGRAM_LOGIN_SWEEP_INTERVAL", 5*time.Minute),
-		TelegramLoginSweepBatch:        envIntOr("TELESRV_TELEGRAM_LOGIN_SWEEP_BATCH", 500),
-		AdminUIPermissions:             envListOr("TELESRV_ADMIN_UI_PERMISSIONS", []string{adminPermissionAll}),
-		AdminScopedTokens:              adminScopedTokens,
-		AdminUIAddr:                    envOr("TELESRV_ADMIN_UI_ADDR", "127.0.0.1:2600"),
-		AdminUIPassword:                envOr("TELESRV_ADMIN_UI_PASSWORD", ""),
-		AdminUIToken:                   envOr("TELESRV_ADMIN_UI_TOKEN", ""),
-		AdminSessionKey:                envOr("TELESRV_ADMIN_SESSION_KEY", ""),
+		MTProtoRPCExecutionPendingPerAuth:     envIntOr("TELESRV_MTPROTO_RPC_EXECUTION_PENDING_PER_AUTH", 1<<11),
+		MTProtoInboundFrameGlobalMaxBytes:     envInt64Or("TELESRV_MTPROTO_INBOUND_FRAME_GLOBAL_MAX_BYTES", 512<<20),
+		MTProtoOutboundQueueSize:              envIntOr("TELESRV_MTPROTO_OUTBOUND_QUEUE_SIZE", 128),
+		MTProtoOutboundControlQueueSize:       envIntOr("TELESRV_MTPROTO_OUTBOUND_CONTROL_QUEUE_SIZE", 32),
+		MTProtoOutboundTrackedGlobalMaxBytes:  envInt64Or("TELESRV_MTPROTO_OUTBOUND_TRACKED_GLOBAL_MAX_BYTES", 512<<20),
+		MTProtoOutboundWriteGlobalMaxBytes:    envInt64Or("TELESRV_MTPROTO_OUTBOUND_WRITE_GLOBAL_MAX_BYTES", 512<<20),
+		DebugAddr:                             envAllowEmptyOr("TELESRV_DEBUG_ADDR", "127.0.0.1:6060"),
+		BotAPIAddr:                            envAllowEmptyOr("TELESRV_BOT_API_ADDR", ""),
+		BotAPIWebhookAllowPrivateNetworks:     envBoolOr("TELESRV_BOT_API_WEBHOOK_ALLOW_PRIVATE_NETWORKS", false),
+		BotAPIPublicURL:                       strings.TrimSpace(envOr("TELESRV_BOT_API_PUBLIC_URL", "")),
+		ServerlessEnabled:                     envBoolOr("TELESRV_SERVERLESS_ENABLE", false),
+		ServerlessBasePath:                    envOr("TELESRV_SERVERLESS_BASE_PATH", "/serverless"),
+		ServerlessPublicBaseURL:               strings.TrimSpace(envAllowEmptyOr("TELESRV_SERVERLESS_PUBLIC_BASE_URL", "")),
+		ServerlessToken:                       strings.TrimSpace(envAllowEmptyOr("TELESRV_SERVERLESS_TOKEN", "")),
+		ServerlessBotID:                       envInt64Or("TELESRV_SERVERLESS_BOT_ID", 0),
+		ServerlessEngine:                      envOr("TELESRV_SERVERLESS_ENGINE", "stub"),
+		ServerlessNodePath:                    strings.TrimSpace(envAllowEmptyOr("TELESRV_SERVERLESS_NODE_PATH", "")),
+		ServerlessRuntimeRoot:                 strings.TrimSpace(envAllowEmptyOr("TELESRV_SERVERLESS_RUNTIME_ROOT", "")),
+		ServerlessDataDir:                     envOr("TELESRV_SERVERLESS_DATA_DIR", "data/serverless"),
+		ServerlessSiteBasePath:                envOr("TELESRV_SERVERLESS_SITE_BASE_PATH", "/app"),
+		ServerlessStore:                       envOr("TELESRV_SERVERLESS_STORE", "memory"),
+		GramsrvBotChatIDs:                     gramsrvBotChatIDs,
+		StarGiftCrossCraftUserIDs:             crossCraftUserIDs,
+		AdminAPIAddr:                          envAllowEmptyOr("TELESRV_ADMIN_API_ADDR", ""),
+		AdminAPIToken:                         envOr("TELESRV_ADMIN_API_TOKEN", ""),
+		PublicBaseURL:                         publicBaseURL,
+		StatsTokenSecret:                      envAllowEmptyOr("TELESRV_STATS_TOKEN_SECRET", ""),
+		ContactTokenSecret:                    envAllowEmptyOr("TELESRV_CONTACT_TOKEN_SECRET", ""),
+		Branding:                              brandConfig,
+		UpdatePublicURL:                       updatePublicURL,
+		UpdateServiceURL:                      updateServiceURL,
+		UpdateRequestTimeout:                  envDurationOr("TELESRV_UPDATE_REQUEST_TIMEOUT", 2*time.Second),
+		PublicAppScheme:                       publicAppScheme,
+		PublicAppLinkBase:                     publicAppLinkBase,
+		PublicWebBaseURL:                      publicWebBaseURL,
+		PublicAppName:                         publicAppName,
+		PublicWebLanguage:                     envOr("TELESRV_PUBLIC_WEB_LANGUAGE", "en"),
+		PublicLinkWebAddr:                     envAllowEmptyOr("TELESRV_PUBLIC_LINK_WEB_ADDR", ""),
+		CustomDir:                             envAllowEmptyOr("TELESRV_CUSTOM", ""),
+		CustomFragmentEnabled:                 envBoolOr("TELESRV_CUSTOM_FRAGMENT_ENABLE", false),
+		CustomFragmentPublicBaseURL:           customFragmentPublicBaseURL,
+		CustomFragmentSigningKeyFile:          envAllowEmptyOr("TELESRV_CUSTOM_FRAGMENT_SIGNING_KEY_FILE", ""),
+		CustomFragmentGiftCollection:          envAllowEmptyOr("TELESRV_CUSTOM_FRAGMENT_GIFT_COLLECTION", ""),
+		CustomFragmentCollectionName:          envOr("TELESRV_CUSTOM_FRAGMENT_COLLECTION_NAME", "InvGram Gifts"),
+		CustomFragmentMintAmountNanoton:       envInt64Or("TELESRV_CUSTOM_FRAGMENT_MINT_AMOUNT_NANOTON", 80_000_000),
+		CustomFragmentSubwalletID:             envIntOr("TELESRV_CUSTOM_FRAGMENT_SUBWALLET_ID", 0x4752414d),
+		CustomFragmentAuthorizationTTL:        envDurationOr("TELESRV_CUSTOM_FRAGMENT_AUTHORIZATION_TTL", 5*time.Minute),
+		CustomFragmentLiteserverConfigURL:     envOr("TELESRV_CUSTOM_FRAGMENT_LITESERVER_CONFIG_URL", "https://ton-blockchain.github.io/global.config.json"),
+		CustomFragmentABI:                     customFragmentABI,
+		StarGiftClaimEnabled:                  envBoolOr("TELESRV_STAR_GIFT_CLAIM_ENABLE", false),
+		StarGiftClaimPublicBaseURL:            starGiftClaimPublicBaseURL,
+		StarGiftClaimBotToken:                 envAllowEmptyOr("TELESRV_STAR_GIFT_CLAIM_BOT_TOKEN", ""),
+		StarGiftClaimTestEnabled:              envBoolOr("TELESRV_STAR_GIFT_CLAIM_TEST_ENABLE", false),
+		StarGiftClaimTestPublicBaseURL:        envAllowEmptyOr("TELESRV_STAR_GIFT_CLAIM_TEST_PUBLIC_BASE_URL", ""),
+		StarGiftClaimTestBotToken:             envAllowEmptyOr("TELESRV_STAR_GIFT_CLAIM_TEST_BOT_TOKEN", ""),
+		StarGiftClaimChallengeTTL:             envDurationOr("TELESRV_STAR_GIFT_CLAIM_CHALLENGE_TTL", 5*time.Minute),
+		StarGiftClaimProofTTL:                 envDurationOr("TELESRV_STAR_GIFT_CLAIM_PROOF_TTL", 5*time.Minute),
+		StarGiftClaimInitDataTTL:              envDurationOr("TELESRV_STAR_GIFT_CLAIM_INIT_DATA_TTL", 15*time.Minute),
+		TelegramLoginEnabled:                  envBoolOr("TELESRV_TELEGRAM_LOGIN_ENABLE", false),
+		TelegramLoginIssuer:                   strings.TrimSuffix(envOr("TELESRV_TELEGRAM_LOGIN_ISSUER", publicBaseURL), "/"),
+		TelegramLoginAllowHTTP:                envBoolOr("TELESRV_TELEGRAM_LOGIN_ALLOW_HTTP", false),
+		TelegramLoginSigningKeysFile:          envOr("TELESRV_TELEGRAM_LOGIN_SIGNING_KEYS_FILE", "data/telegram-login/signing-keys.json"),
+		TelegramLoginCodeKeysFile:             envOr("TELESRV_TELEGRAM_LOGIN_CODE_KEYS_FILE", "data/telegram-login/code-keys.json"),
+		TelegramLoginSecretPepperFile:         envOr("TELESRV_TELEGRAM_LOGIN_SECRET_PEPPER_FILE", "data/telegram-login/client-secret-pepper"),
+		TelegramLoginRequestTTL:               envDurationOr("TELESRV_TELEGRAM_LOGIN_REQUEST_TTL", 5*time.Minute),
+		TelegramLoginCodeTTL:                  envDurationOr("TELESRV_TELEGRAM_LOGIN_CODE_TTL", 2*time.Minute),
+		TelegramLoginIDTokenTTL:               envDurationOr("TELESRV_TELEGRAM_LOGIN_ID_TOKEN_TTL", time.Hour),
+		TelegramLoginTrustedProxyCIDRs:        envListOr("TELESRV_TELEGRAM_LOGIN_TRUSTED_PROXY_CIDRS", nil),
+		TrustedProxyCIDRs:                     envListOr("TELESRV_TRUSTED_PROXY_CIDRS", nil),
+		TelegramLoginRetention:                envDurationOr("TELESRV_TELEGRAM_LOGIN_RETENTION", 7*24*time.Hour),
+		TelegramLoginSweepInterval:            envDurationOr("TELESRV_TELEGRAM_LOGIN_SWEEP_INTERVAL", 5*time.Minute),
+		TelegramLoginSweepBatch:               envIntOr("TELESRV_TELEGRAM_LOGIN_SWEEP_BATCH", 500),
+		WalletInternalTransfers:               envBoolOr("TELESRV_WALLET_INTERNAL_TRANSFERS", false),
+		WalletStateDir:                        strings.TrimSpace(envAllowEmptyOr("TELESRV_WALLET_STATE_DIR", "")),
+		WalletKeyFile:                         envOr("TELESRV_WALLET_KEY_FILE", "data/wallet/keys.key"),
+		WalletToncenterAPIKey:                 strings.TrimSpace(envAllowEmptyOr("TELESRV_WALLET_TONCENTER_API_KEY", "")),
+		OnrampProviders:                       onrampProviders,
+		TONEnabled:                            tonEnabled,
+		TON:                                   tonConfig,
+		TONOffline:                            tonEnabled && envBoolOr("TELESRV_TON_OFFLINE", false),
+		TONAuctionOwnerUserID:                 tonAuctionOwnerUserID,
+		AdminUIPermissions:                    envListOr("TELESRV_ADMIN_UI_PERMISSIONS", []string{adminPermissionAll}),
+		AdminScopedTokens:                     adminScopedTokens,
+		GeoIPEndpoints:                        envListOr("TELESRV_GEOIP_ENDPOINTS", nil),
+		GeoIPTimeout:                          envDurationOr("TELESRV_GEOIP_TIMEOUT", 2*time.Second),
+		GeoIPConcurrency:                      envIntOr("TELESRV_GEOIP_CONCURRENCY", 4),
+		GeoIPCacheTTL:                         envDurationOr("TELESRV_GEOIP_CACHE_TTL", 24*time.Hour),
+		GeoIPNegativeTTL:                      envDurationOr("TELESRV_GEOIP_NEGATIVE_TTL", 5*time.Minute),
+		GeoIPCacheSize:                        envIntOr("TELESRV_GEOIP_CACHE_SIZE", 4096),
+		GeoIPRateLimitThreshold:               envIntOr("TELESRV_GEOIP_RATE_LIMIT_THRESHOLD", 3),
+		GeoIPRateLimitCooldown:                envDurationOr("TELESRV_GEOIP_RATE_LIMIT_COOLDOWN", 2*time.Minute),
+		GeoIPDownThreshold:                    envIntOr("TELESRV_GEOIP_DOWN_THRESHOLD", 2),
+		GeoIPDownCooldown:                     envDurationOr("TELESRV_GEOIP_DOWN_COOLDOWN", 30*time.Second),
+		AdminUIAddr:                           envOr("TELESRV_ADMIN_UI_ADDR", "127.0.0.1:2600"),
+		AdminUIPassword:                       envOr("TELESRV_ADMIN_UI_PASSWORD", ""),
+		AdminUIToken:                          envOr("TELESRV_ADMIN_UI_TOKEN", ""),
+		AdminSessionKey:                       envOr("TELESRV_ADMIN_SESSION_KEY", ""),
+		MTProtoOutboundCriticalGlobalMaxBytes: envInt64Or("TELESRV_MTPROTO_OUTBOUND_CRITICAL_GLOBAL_MAX_BYTES", 64<<20),
+		AllowDevPayments:                      envBoolOr("TELESRV_ALLOW_DEV_PAYMENTS", false),
+		PaymentProviderOrder:                  envListOr("TELESRV_PAYMENT_PROVIDER_ORDER", []string{"cryptobot", "heleket", "platega", "stripe"}),
+		PaymentUSDToRUB:                       fileEnv.envFloatOr("TELESRV_PAYMENT_USD_RUB_RATE", 0),
+		PaymentUSDToEUR:                       fileEnv.envFloatOr("TELESRV_PAYMENT_USD_EUR_RATE", 0),
+		PaymentUSDToCNY:                       fileEnv.envFloatOr("TELESRV_PAYMENT_USD_CNY_RATE", 0),
+		StarsTopupTiers:                       starsTopupTiers,
+		PaymentIntentTTL:                      envDurationOr("TELESRV_PAYMENT_INTENT_TTL", 15*time.Minute),
+		PaymentReconcileInterval:              envDurationOr("TELESRV_PAYMENT_RECONCILE_INTERVAL", time.Minute),
+		PaymentReconcileAttempts:              envIntOr("TELESRV_PAYMENT_RECONCILE_ATTEMPTS", 5),
+		PaymentIntentRetention:                envDurationOr("TELESRV_PAYMENT_INTENT_RETENTION", 90*24*time.Hour),
+		PaymentProviderConfigs:                paymentProviderConfigs,
 
-		// 用 127.0.0.1 而非 localhost：localhost 在 Windows 上会先解析到 IPv6 ::1，而 Docker
-		// Desktop 的端口转发只在 IPv4 监听，IPv6 连接要等 ~1s 超时才回退 IPv4（实测 localhost
-		// 建连 1.0s vs 127.0.0.1 6ms）。冷连接洪峰下池扩容的新连接各等 1s → pre-handler 惊群卡顿。
-		// 生产由 TELESRV_POSTGRES_DSN 覆盖；该默认值仅作用于本地开发。
-		PostgresMode:            strings.ToLower(strings.TrimSpace(envOr("TELESRV_POSTGRES_MODE", ""))),
-		EmbeddedPostgresDataDir: envOr("TELESRV_EMBEDDED_POSTGRES_DIR", "data/postgres"),
-		EmbeddedPostgresPort:    envIntOr("TELESRV_EMBEDDED_POSTGRES_PORT", 15433),
-		PostgresDSN:      envOr("TELESRV_POSTGRES_DSN", "postgres://telesrv:telesrv@127.0.0.1:5432/telesrv_main?sslmode=disable"),
+		// Use 127.0.0.1 rather than localhost: on Windows localhost resolves to IPv6 ::1 first, while Docker
+		// Desktop's port forwarding listens only on IPv4, so an IPv6 connection waits ~1s for the timeout before
+		// falling back to IPv4 (measured: localhost connection 1.0s vs 127.0.0.1 6ms). Under a cold-connection
+		// burst, each new pool-growing connection waits 1s -> pre-handler thundering herd and stalling.
+		// Production overrides this via TELESRV_POSTGRES_DSN; local dev assembles the DSN from password variables.
+		PostgresDSN:      postgresDSN(fileEnv),
 		PostgresMaxConns: envIntOr("TELESRV_POSTGRES_MAX_CONNS", 50),
 		PostgresMinConns: envIntOr("TELESRV_POSTGRES_MIN_CONNS", 16),
+		RedisAddr:        envOr("TELESRV_REDIS_ADDR", "127.0.0.1:6399"), // likewise avoid the localhost->IPv6 fallback delay
+		RedisPassword:    envAllowEmptyOr("TELESRV_REDIS_PASSWORD", ""),
+		RedisDB:          envIntOr("TELESRV_REDIS_DB", 0),
 
-		DevAuthCode:                 envOr("TELESRV_DEV_AUTH_CODE", "12345"),
-		WelcomeMessagePhoneTemplate: envOr("TELESRV_WELCOME_MESSAGE_PHONE_TEMPLATE", domain.DefaultWelcomeMessagePhoneTemplate),
-		WelcomeMessageEmailTemplate: envOr("TELESRV_WELCOME_MESSAGE_EMAIL_TEMPLATE", domain.DefaultWelcomeMessageEmailTemplate),
-		LoginCodeMessageTemplate:    envOr("TELESRV_LOGIN_CODE_MESSAGE_TEMPLATE", domain.DefaultLoginCodeMessageTemplate),
-		AuthCodeTTL:                 envDurationOr("TELESRV_AUTH_CODE_TTL", 5*time.Minute),
-		PhoneCodeLength:             envIntOr("TELESRV_PHONE_CODE_LENGTH", 5),
-		AuthCodeMaxAttempts:         envIntOr("TELESRV_AUTH_CODE_MAX_ATTEMPTS", 5),
-		AuthCodePhoneRateLimit:      envIntOr("TELESRV_AUTH_CODE_PHONE_RATE_LIMIT", 5),
-		AuthCodeAuthKeyRateLimit:    envIntOr("TELESRV_AUTH_CODE_AUTH_KEY_RATE_LIMIT", 20),
-		AuthCodeRateWindow:          envDurationOr("TELESRV_AUTH_CODE_RATE_WINDOW", 10*time.Minute),
-		LoginEmailEnable:            envBoolOr("TELESRV_LOGIN_EMAIL_ENABLE", false),
-		LoginEmailRequireSetup:      envBoolOr("TELESRV_LOGIN_EMAIL_REQUIRE_SETUP", false),
-		EmailSignupEnable:           envBoolOr("TELESRV_EMAIL_SIGNUP_ENABLE", false),
-		EmailSignupPhonePrefixes:    envListOr("TELESRV_EMAIL_SIGNUP_PHONE_PREFIXES", []string{"888"}),
-		LoginEmailCodeLength:        envIntOr("TELESRV_LOGIN_EMAIL_CODE_LENGTH", 6),
-		PhoneCodeDeliveryProvider:   strings.ToLower(strings.TrimSpace(envOr("TELESRV_PHONE_CODE_DELIVERY_PROVIDER", "development"))),
-		EmailCodeDeliveryProvider:   strings.ToLower(strings.TrimSpace(envOr("TELESRV_EMAIL_CODE_DELIVERY_PROVIDER", "smtp"))),
-		OTPWebhookURL:               envOr("TELESRV_OTP_WEBHOOK_URL", ""),
-		OTPWebhookSecret:            envOr("TELESRV_OTP_WEBHOOK_SECRET", ""),
-		OTPWebhookTimeout:           envDurationOr("TELESRV_OTP_WEBHOOK_TIMEOUT", 5*time.Second),
-		SMTPHost:                    envOr("TELESRV_SMTP_HOST", ""),
-		SMTPPort:                    envIntOr("TELESRV_SMTP_PORT", 587),
-		SMTPUsername:                envOr("TELESRV_SMTP_USERNAME", ""),
-		SMTPPassword:                envOr("TELESRV_SMTP_PASSWORD", ""),
-		SMTPFrom:                    envOr("TELESRV_SMTP_FROM", ""),
-		SMTPFromName:                envOr("TELESRV_SMTP_FROM_NAME", branding.ProductName()),
-		SMTPTLSMode:                 strings.ToLower(strings.TrimSpace(envOr("TELESRV_SMTP_TLS", "starttls"))),
-		SMTPTimeout:                 envDurationOr("TELESRV_SMTP_TIMEOUT", 10*time.Second),
-		LangPackSeedDir:             envOr("TELESRV_LANGPACK_SEED_DIR", "data/langpack"),
-		// Left empty here: resolved below from what the operator configured, so
-		// an .env that names an S3 endpoint but not a backend (written before
-		// the setting was explicit) still means s3.
-		BlobBackendKind:                   strings.ToLower(strings.TrimSpace(envOr("TELESRV_BLOB_BACKEND", ""))),
+		DevAuthCode:                       envOr("TELESRV_DEV_AUTH_CODE", "12345"),
+		AllowInsecureDevelopmentAuth:      envBoolOr("TELESRV_ALLOW_INSECURE_DEVELOPMENT_AUTH", false),
+		AuthCodeTTL:                       envDurationOr("TELESRV_AUTH_CODE_TTL", 5*time.Minute),
+		PhoneCodeLength:                   envIntOr("TELESRV_PHONE_CODE_LENGTH", 5),
+		AuthCodeMaxAttempts:               envIntOr("TELESRV_AUTH_CODE_MAX_ATTEMPTS", 5),
+		AuthCodePhoneRateLimit:            envIntOr("TELESRV_AUTH_CODE_PHONE_RATE_LIMIT", 5),
+		AuthCodeAuthKeyRateLimit:          envIntOr("TELESRV_AUTH_CODE_AUTH_KEY_RATE_LIMIT", 20),
+		AuthCodeRateWindow:                envDurationOr("TELESRV_AUTH_CODE_RATE_WINDOW", 10*time.Minute),
+		LoginEmailEnable:                  envBoolOr("TELESRV_LOGIN_EMAIL_ENABLE", false),
+		LoginEmailRequireSetup:            envBoolOr("TELESRV_LOGIN_EMAIL_REQUIRE_SETUP", false),
+		LoginEmailCodeLength:              envIntOr("TELESRV_LOGIN_EMAIL_CODE_LENGTH", 6),
+		WelcomeMessagePhoneTemplate:       envOr("TELESRV_WELCOME_MESSAGE_PHONE_TEMPLATE", domain.DefaultWelcomeMessagePhoneTemplate),
+		WelcomeMessageEmailTemplate:       envOr("TELESRV_WELCOME_MESSAGE_EMAIL_TEMPLATE", domain.DefaultWelcomeMessageEmailTemplate),
+		LoginCodeMessageTemplate:          envOr("TELESRV_LOGIN_CODE_MESSAGE_TEMPLATE", domain.DefaultLoginCodeMessageTemplate),
+		PhoneCodeDeliveryProvider:         strings.ToLower(strings.TrimSpace(envOr("TELESRV_PHONE_CODE_DELIVERY_PROVIDER", "development"))),
+		NewsFeed:                          newsFeed,
+		SIMBind:                           envBoolOr("TELESRV_SIM_BIND_ENABLE", false),
+		SIMBindProjectPrimary:             envBoolOr("TELESRV_SIM_BIND_PROJECT_PRIMARY", false),
+		EmailCodeDeliveryProvider:         strings.ToLower(strings.TrimSpace(envOr("TELESRV_EMAIL_CODE_DELIVERY_PROVIDER", "smtp"))),
+		OTPWebhookURL:                     envOr("TELESRV_OTP_WEBHOOK_URL", ""),
+		OTPWebhookSecret:                  envOr("TELESRV_OTP_WEBHOOK_SECRET", ""),
+		OTPWebhookTimeout:                 envDurationOr("TELESRV_OTP_WEBHOOK_TIMEOUT", 5*time.Second),
+		ASRURL:                            strings.TrimSpace(envOr("TELESRV_ASR_URL", "")),
+		ASRTimeout:                        envDurationOr("TELESRV_ASR_TIMEOUT", 120*time.Second),
+		SMTPHost:                          envOr("TELESRV_SMTP_HOST", ""),
+		SMTPPort:                          envIntOr("TELESRV_SMTP_PORT", 587),
+		SMTPUsername:                      envOr("TELESRV_SMTP_USERNAME", ""),
+		SMTPPassword:                      envOr("TELESRV_SMTP_PASSWORD", ""),
+		SMTPFrom:                          envOr("TELESRV_SMTP_FROM", ""),
+		SMTPFromName:                      envOr("TELESRV_SMTP_FROM_NAME", brandConfig.ProductName),
+		SMTPTLSMode:                       strings.ToLower(strings.TrimSpace(envOr("TELESRV_SMTP_TLS", "starttls"))),
+		SMTPTimeout:                       envDurationOr("TELESRV_SMTP_TIMEOUT", 10*time.Second),
+		LangPackSeedDir:                   envOr("TELESRV_LANGPACK_SEED_DIR", "data/langpack"),
+		OfficialGiftsDir:                  envOr("TELESRV_OFFICIAL_GIFTS_DIR", "data/official-gifts"),
+		StarGiftTONStartingGrant:          envInt64Or("TELESRV_STARGIFT_TON_STARTING_GRANT", 10_000_000_000),
+		BlobBackendKind:                   strings.ToLower(strings.TrimSpace(envOr("TELESRV_BLOB_BACKEND", "localfs"))),
 		BlobDir:                           envOr("TELESRV_BLOB_DIR", "data/blobs"),
 		BlobStagingDir:                    envOr("TELESRV_BLOB_STAGING_DIR", "data/blob-staging"),
-		S3Endpoint:                        envOr("TELESRV_S3_ENDPOINT", "127.0.0.1:9000"), // 同理避开 localhost→IPv6 回退延迟
-		S3Region:                          envOr("TELESRV_S3_REGION", "us-east-1"),
-		S3Bucket:                          envOr("TELESRV_S3_BUCKET", "owpengram-media"),
-		S3AccessKeyID:                     envOr("TELESRV_S3_ACCESS_KEY_ID", "owpengram"),
-		S3SecretAccessKey:                 envOr("TELESRV_S3_SECRET_ACCESS_KEY", "owpengram123"),
-		S3UseSSL:                          envBoolOr("TELESRV_S3_USE_SSL", false),
-		S3PathStyle:                       envBoolOr("TELESRV_S3_PATH_STYLE", true),
+		FrozenAccountPolicy:               strings.ToLower(strings.TrimSpace(envOr("TELESRV_FROZEN_ACCOUNT_POLICY", "ban"))),
+		StorageOpaqueUploadPolicy:         strings.ToLower(strings.TrimSpace(envOr("TELESRV_STORAGE_OPAQUE_UPLOAD_POLICY", "log"))),
+		StorageEncryptedContainerPolicy:   strings.ToLower(strings.TrimSpace(envOr("TELESRV_STORAGE_ENCRYPTED_CONTAINER_POLICY", "log"))),
+		ChatTextPolicy:                    strings.ToLower(strings.TrimSpace(envOr("TELESRV_CHAT_TEXT_POLICY", "block"))),
+		ContentPolicyAutoReport:           envBoolOr("TELESRV_CONTENT_POLICY_AUTO_REPORT", true),
+		S3Endpoint:                        strings.TrimSpace(envOr("TELESRV_S3_ENDPOINT", "")),
+		S3Region:                          strings.TrimSpace(envOr("TELESRV_S3_REGION", "us-east-1")),
+		S3Bucket:                          strings.TrimSpace(envOr("TELESRV_S3_BUCKET", "")),
+		S3AccessKeyID:                     envOr("TELESRV_S3_ACCESS_KEY_ID", ""),
+		S3SecretAccessKey:                 envOr("TELESRV_S3_SECRET_ACCESS_KEY", ""),
+		S3UseSSL:                          envBoolOr("TELESRV_S3_USE_SSL", true),
+		S3PathStyle:                       envBoolOr("TELESRV_S3_PATH_STYLE", false),
 		S3CreateBucket:                    envBoolOr("TELESRV_S3_CREATE_BUCKET", false),
 		StorageLowSpaceGuardEnable:        envBoolOr("TELESRV_STORAGE_LOW_SPACE_GUARD_ENABLE", true),
 		StorageMinFreeBytes:               envInt64Or("TELESRV_STORAGE_MIN_FREE_BYTES", 1<<30),
@@ -1271,17 +1698,53 @@ func Load() (Config, error) {
 		OutboxPoisonCleanupInterval: envDurationOr(
 			"TELESRV_OUTBOX_POISON_CLEANUP_INTERVAL", 15*time.Second,
 		),
-		OutboundPushTimeout:    envDurationOr("TELESRV_OUTBOUND_PUSH_TIMEOUT", 200*time.Millisecond),
-		SendRateLimit:          envIntOr("TELESRV_SEND_RATE_LIMIT", 30),
-		SendRateWindow:         envDurationOr("TELESRV_SEND_RATE_WINDOW", time.Minute),
-		CatchupRateLimit:       envIntOr("TELESRV_CATCHUP_RATE_LIMIT", 0),
-		CatchupRateWindow:      envDurationOr("TELESRV_CATCHUP_RATE_WINDOW", time.Minute),
+		OutboundPushTimeout:        envDurationOr("TELESRV_OUTBOUND_PUSH_TIMEOUT", 200*time.Millisecond),
+		PushEnabled:                envBoolOr("TELESRV_PUSH_ENABLED", false),
+		PushAlways:                 envBoolOr("TELESRV_PUSH_ALWAYS", false),
+		PushHideText:               envBoolOr("TELESRV_PUSH_HIDE_TEXT", false),
+		PushFCMServiceAccountFile:  envOr("TELESRV_PUSH_FCM_SERVICE_ACCOUNT_FILE", ""),
+		PushFCMProjectID:           envOr("TELESRV_PUSH_FCM_PROJECT_ID", ""),
+		PushFCMTokenURL:            envOr("TELESRV_PUSH_FCM_TOKEN_URL", ""),
+		PushFCMScope:               envOr("TELESRV_PUSH_FCM_SCOPE", ""),
+		PushDebounce:               envDurationOr("TELESRV_PUSH_DEBOUNCE", 30*time.Second),
+		PushSendTimeout:            envDurationOr("TELESRV_PUSH_SEND_TIMEOUT", 5*time.Second),
+		PushWebPushVAPIDPrivateKey: envOr("TELESRV_PUSH_WEBPUSH_VAPID_PRIVATE_KEY", ""),
+		PushWebPushVAPIDPublicKey:  envOr("TELESRV_PUSH_WEBPUSH_VAPID_PUBLIC_KEY", ""),
+		PushWebPushSubject:         envOr("TELESRV_PUSH_WEBPUSH_SUBJECT", ""),
+		PushWebPushTTL:             envIntOr("TELESRV_PUSH_WEBPUSH_TTL", 86400),
+		PushBarkServer:             envOr("TELESRV_PUSH_BARK_SERVER", ""),
+		PushBarkSound:              envOr("TELESRV_PUSH_BARK_SOUND", ""),
+		PushBarkGroup:              envOr("TELESRV_PUSH_BARK_GROUP", ""),
+		PushNtfyServer:             envOr("TELESRV_PUSH_NTFY_SERVER", ""),
+		PushNtfyToken:              envOr("TELESRV_PUSH_NTFY_TOKEN", ""),
+		PushAPNsKeyFile:            envOr("TELESRV_PUSH_APNS_KEY_FILE", ""),
+		PushAPNsKeyID:              envOr("TELESRV_PUSH_APNS_KEY_ID", ""),
+		PushAPNsTeamID:             envOr("TELESRV_PUSH_APNS_TEAM_ID", ""),
+		PushAPNsTopic:              envOr("TELESRV_PUSH_APNS_TOPIC", ""),
+		PushAPNsBaseURL:            envOr("TELESRV_PUSH_APNS_BASE_URL", ""),
+		SendRateLimit:              envIntOr("TELESRV_SEND_RATE_LIMIT", 30),
+		SendRateWindow:             envDurationOr("TELESRV_SEND_RATE_WINDOW", time.Minute),
+		CatchupRateLimit:           envIntOr("TELESRV_CATCHUP_RATE_LIMIT", 0),
+		CatchupRateWindow:          envDurationOr("TELESRV_CATCHUP_RATE_WINDOW", time.Minute),
+		SRPRateLimit:               envIntOr("TELESRV_SRP_RATE_LIMIT", 10),
+		SRPRateWindow:              envDurationOr("TELESRV_SRP_RATE_WINDOW", time.Minute),
+		WithdrawalRateLimit:        envIntOr("TELESRV_WITHDRAWAL_RATE_LIMIT", 5),
+		WithdrawalRateWindow:       envDurationOr("TELESRV_WITHDRAWAL_RATE_WINDOW", time.Minute),
+		PaymentRateLimit:           envIntOr("TELESRV_PAYMENT_RATE_LIMIT", 30),
+		PaymentRateWindow:          envDurationOr("TELESRV_PAYMENT_RATE_WINDOW", time.Minute),
+		ClaimAPIRateLimit:          envIntOr("TELESRV_CLAIM_API_RATE_LIMIT", 60),
+		ClaimAPIRateWindow:         envDurationOr("TELESRV_CLAIM_API_RATE_WINDOW", time.Minute),
+		ClaimWithdrawRateLimit:     envIntOr("TELESRV_CLAIM_WITHDRAW_RATE_LIMIT", 10),
+		ClaimWithdrawRateWindow: envDurationOr(
+			"TELESRV_CLAIM_WITHDRAW_RATE_WINDOW", time.Minute,
+		),
 		ChannelNudgeMaxTargets: envIntOr("TELESRV_CHANNEL_NUDGE_MAX_TARGETS", 0),
 		UpdateEventRetention:   envDurationOr("TELESRV_UPDATE_EVENT_RETENTION", 168*time.Hour),
 		BotAPIUpdateRetention:  envDurationOr("TELESRV_BOT_API_UPDATE_RETENTION", 24*time.Hour),
 		OrphanAuthKeyRetention: envDurationOr("TELESRV_ORPHAN_AUTH_KEY_RETENTION", 24*time.Hour),
 		RetentionInterval:      envDurationOr("TELESRV_RETENTION_INTERVAL", time.Hour),
 		RetentionBatch:         envIntOr("TELESRV_RETENTION_BATCH", 10000),
+		StatsRetention:         envDurationOr("TELESRV_STATS_RETENTION", 90*24*time.Hour),
 		UploadPartTTL:          envDurationOr("TELESRV_UPLOAD_PART_TTL", 24*time.Hour),
 		UploadPartGCInterval:   envDurationOr("TELESRV_UPLOAD_PART_GC_INTERVAL", 30*time.Minute),
 		UploadPartGCBatch:      envIntOr("TELESRV_UPLOAD_PART_GC_BATCH", 10000),
@@ -1297,40 +1760,35 @@ func Load() (Config, error) {
 		CallSignalingRate:      envIntOr("TELESRV_CALL_SIGNALING_RATE", 50),
 		CallExpiryInterval:     envDurationOr("TELESRV_CALL_EXPIRY_INTERVAL", time.Second),
 
-		PremiumGrantMonths:        envIntOr("TELESRV_PREMIUM_GRANT_MONTHS", 3),
-		DefaultStickerSetID:       envInt64Or("TELESRV_DEFAULT_STICKER_SET_ID", 0),
-		PasskeyRPID:               envOr("TELESRV_PASSKEY_RP_ID", "owpengram.org"),
-		PasskeyAllowedOrigins:     envListOr("TELESRV_PASSKEY_ALLOWED_ORIGINS", nil),
-		StarsStartingGrant:        envInt64Or("TELESRV_STARS_STARTING_GRANT", 1000),
-		StarsMonthlyClaimAmount:   envInt64Or("TELESRV_STARS_MONTHLY_CLAIM_AMOUNT", 100),
-		StarsMonthlyClaimInterval: envDurationOr("TELESRV_STARS_MONTHLY_CLAIM_INTERVAL", 30*24*time.Hour),
-		StarsAntiFarmGuardEnabled:   envBoolOr("TELESRV_STARS_ANTI_FARM_GUARD_ENABLED", true),
-		StarsAntiFarmGuardThreshold: int(envInt64Or("TELESRV_STARS_ANTI_FARM_GUARD_THRESHOLD", 3)),
-		RatingEnabled:             envBoolOr("TELESRV_RATING_ENABLED", true),
-		RatingPendingDelay:        envDurationOr("TELESRV_RATING_PENDING_DELAY", 24*time.Hour),
-		RatingRecomputeInterval:   envDurationOr("TELESRV_RATING_RECOMPUTE_INTERVAL", 15*time.Minute),
-		RatingRecomputeBatch:      envIntOr("TELESRV_RATING_RECOMPUTE_BATCH", 500),
-		RatingStaleAfter:          envDurationOr("TELESRV_RATING_STALE_AFTER", 6*time.Hour),
-		// Every TELESRV_RATING_WEIGHT_* default mirrors domain.DefaultAccountRatingWeights()
-		// exactly, so the shipped behaviour cannot drift from it.
-		RatingWeightStarsReceivedPermille: envInt64Or("TELESRV_RATING_WEIGHT_STARS_RECEIVED_PERMILLE", domain.DefaultAccountRatingWeights().StarsReceivedPermille),
-		RatingWeightStarsSpentPermille:    envInt64Or("TELESRV_RATING_WEIGHT_STARS_SPENT_PERMILLE", domain.DefaultAccountRatingWeights().StarsSpentPermille),
-		RatingWeightMessageSent:           envInt64Or("TELESRV_RATING_WEIGHT_MESSAGE_SENT", domain.DefaultAccountRatingWeights().PerMessageSent),
-		RatingWeightAccountAgeDay:         envInt64Or("TELESRV_RATING_WEIGHT_ACCOUNT_AGE_DAY", domain.DefaultAccountRatingWeights().PerAccountAgeDay),
-		RatingWeightGiftReceived:          envInt64Or("TELESRV_RATING_WEIGHT_GIFT_RECEIVED", domain.DefaultAccountRatingWeights().PerGiftReceived),
-		RatingWeightModerationCase:        envInt64Or("TELESRV_RATING_WEIGHT_MODERATION_CASE", domain.DefaultAccountRatingWeights().PerModerationCase),
-		RatingWeightScamPenalty:           envInt64Or("TELESRV_RATING_WEIGHT_SCAM_PENALTY", domain.DefaultAccountRatingWeights().ScamPenalty),
-		RatingWeightFakePenalty:           envInt64Or("TELESRV_RATING_WEIGHT_FAKE_PENALTY", domain.DefaultAccountRatingWeights().FakePenalty),
-		RatingActivityCap:                 envInt64Or("TELESRV_RATING_ACTIVITY_CAP", domain.DefaultAccountRatingWeights().ActivityCap),
-		PremiumSweepInterval:              envDurationOr("TELESRV_PREMIUM_SWEEP_INTERVAL", time.Minute),
-		PremiumSweepBatch:                 envIntOr("TELESRV_PREMIUM_SWEEP_BATCH", 500),
-		DonationsEnabled:                  envBoolOr("TELESRV_DONATIONS_ENABLED", true),
-		UpdateCheckEnabled:                envBoolOr("TELESRV_UPDATE_CHECK", true),
-		DonationWalletKeyPath:             envOr("TELESRV_DONATION_WALLET_KEY_PATH", "data/donation_wallet.key"),
-		DonationWalletKey:                 strings.TrimSpace(envAllowEmptyOr("TELESRV_DONATION_WALLET_KEY", "")),
-		DonationPollInterval:              envDurationOr("TELESRV_DONATION_POLL_INTERVAL", 5*time.Second),
-		DonationPriceRefreshInterval:      envDurationOr("TELESRV_DONATION_PRICE_REFRESH_INTERVAL", 10*time.Minute),
-		StarsUSDPriceMicros:               envInt64Or("TELESRV_STARS_USD_PRICE_MICROS", 5000),
+		PremiumGrantMonths:               envIntOr("TELESRV_PREMIUM_GRANT_MONTHS", 3),
+		AutoSubscribeChannels:            autoSubscribeChannelIDs,
+		PremiumBotUsername:               premiumBotUsername,
+		PremiumBotUserID:                 premiumBotUserID,
+		PremiumPlans:                     premiumPlans,
+		PasskeyRPID:                      envOr("TELESRV_PASSKEY_RP_ID", "telesrv.net"),
+		PasskeyAllowedOrigins:            envListOr("TELESRV_PASSKEY_ALLOWED_ORIGINS", nil),
+		StarsStartingGrant:               int64(envIntOr("TELESRV_STARS_STARTING_GRANT", 1000)),
+		StartingGrantPepperFile:          envOr("TELESRV_STARS_STARTING_GRANT_PEPPER_FILE", "data/starting-grant/pepper"),
+		StartingGrantMaxPerAddress:       envIntOr("TELESRV_STARS_STARTING_GRANT_MAX_PER_ADDRESS", 3),
+		StartingGrantWindow:              envDurationOr("TELESRV_STARS_STARTING_GRANT_WINDOW", 90*24*time.Hour),
+		PremiumSweepInterval:             envDurationOr("TELESRV_PREMIUM_SWEEP_INTERVAL", time.Minute),
+		PremiumSweepBatch:                envIntOr("TELESRV_PREMIUM_SWEEP_BATCH", 500),
+		StarGiftSweepInterval:            envDurationOr("TELESRV_STARGIFT_SWEEP_INTERVAL", 15*time.Second),
+		StarGiftSweepBatch:               envIntOr("TELESRV_STARGIFT_SWEEP_BATCH", 1000),
+		StarGiftTransferStars:            int64(envIntOr("TELESRV_STARGIFT_TRANSFER_STARS", 25)),
+		StarGiftDropOriginalDetailsStars: int64(envIntOr("TELESRV_STARGIFT_DROP_DETAILS_STARS", 25)),
+		StarGiftOfferMinStars:            envIntOr("TELESRV_STARGIFT_OFFER_MIN_STARS", 1),
+		StarGiftStarsProceedsPermille:    envIntOr("TELESRV_STARGIFT_STARS_PROCEEDS_PERMILLE", 1000),
+		StarGiftTONProceedsPermille:      envIntOr("TELESRV_STARGIFT_TON_PROCEEDS_PERMILLE", 1000),
+		StarGiftExportDelay:              envDurationOr("TELESRV_STARGIFT_EXPORT_DELAY", 0),
+		StarGiftTransferDelay:            envDurationOr("TELESRV_STARGIFT_TRANSFER_DELAY", 0),
+		StarGiftResellDelay:              envDurationOr("TELESRV_STARGIFT_RESELL_DELAY", 0),
+		StarGiftCraftDelay:               envDurationOr("TELESRV_STARGIFT_CRAFT_DELAY", 0),
+		StarGiftCraftChancePermille:      envIntOr("TELESRV_STARGIFT_CRAFT_CHANCE_PERMILLE", 250),
+		DonationsEnabled:                 envBoolOr("TELESRV_DONATIONS_ENABLED", false),
+		DonationWalletKeyPath:            envOr("TELESRV_DONATION_WALLET_KEY_PATH", "data/donation_wallet.key"),
+		DonationWalletKey:                strings.TrimSpace(envAllowEmptyOr("TELESRV_DONATION_WALLET_KEY", "")),
+		DonationPollInterval:             envDurationOr("TELESRV_DONATION_POLL_INTERVAL", 5*time.Second),
 
 		CollectibleUsernameURLTemplate: strings.TrimSpace(envAllowEmptyOr("TELESRV_COLLECTIBLE_USERNAME_URL_TEMPLATE", "")),
 
@@ -1347,6 +1805,14 @@ func Load() (Config, error) {
 		VerificationBotRateWindow:    envDurationOr("TELESRV_VERIFICATION_BOT_RATE_WINDOW", time.Minute),
 		VerificationNotifyInterval:   envDurationOr("TELESRV_VERIFICATION_NOTIFY_INTERVAL", 15*time.Second),
 		VerificationNotifyBatch:      envIntOr("TELESRV_VERIFICATION_NOTIFY_BATCH", 50),
+		// Empty keeps the built-in English defaults: domain trims and falls
+		// back when the stored text is blank (domain.SetModerationProfileWarning).
+		ScamProfileWarning:           envOr("TELESRV_SCAM_WARNING", ""),
+		FakeProfileWarning:           envOr("TELESRV_FAKE_WARNING", ""),
+		BroadcastWorkerInterval:      envDurationOr("TELESRV_BROADCAST_WORKER_INTERVAL", 3*time.Second),
+		BroadcastWorkerLease:         envDurationOr("TELESRV_BROADCAST_WORKER_LEASE", 30*time.Second),
+		BroadcastMaterializeBatch:    envIntOr("TELESRV_BROADCAST_MATERIALIZE_BATCH", 200),
+		BroadcastDeliveryBatch:       envIntOr("TELESRV_BROADCAST_DELIVERY_BATCH", 50),
 		VerificationMaxActivePerUser: envIntOr("TELESRV_VERIFICATION_MAX_ACTIVE_PER_USER", 3),
 
 		BotVerificationEnabled:        envBoolOr("TELESRV_BOT_VERIFICATION_ENABLED", true),
@@ -1421,6 +1887,9 @@ func Load() (Config, error) {
 	if err := validateRPCExecutionConfig(cfg); err != nil {
 		return Config{}, err
 	}
+	if err := validateASRConfig(cfg); err != nil {
+		return Config{}, err
+	}
 	if cfg.ContactSnapshotCacheMaxViewers <= 0 {
 		return Config{}, fmt.Errorf("TELESRV_CONTACT_SNAPSHOT_CACHE_MAX_VIEWERS must be positive")
 	}
@@ -1429,6 +1898,18 @@ func Load() (Config, error) {
 	}
 	if cfg.ProfilePhotoCacheTTL <= 0 || cfg.ProfilePhotoCacheTTL > 7*24*time.Hour {
 		return Config{}, fmt.Errorf("TELESRV_PROFILE_PHOTO_CACHE_TTL must be greater than zero and at most 168h")
+	}
+	if err := validateStarGiftConfig(cfg); err != nil {
+		return Config{}, err
+	}
+	if err := validateWalletConfig(cfg); err != nil {
+		return Config{}, err
+	}
+	if err := validateTONConfig(cfg); err != nil {
+		return Config{}, err
+	}
+	if err := validateAccountRatingConfig(cfg); err != nil {
+		return Config{}, err
 	}
 	if err := validateCollectibleUsernameConfig(cfg); err != nil {
 		return Config{}, err
@@ -1439,22 +1920,49 @@ func Load() (Config, error) {
 	if err := validateAdminRBACConfig(cfg); err != nil {
 		return Config{}, err
 	}
+	if err := validateTrustedProxyConfig(cfg); err != nil {
+		return Config{}, err
+	}
 	if err := validateTelegramLoginConfig(cfg); err != nil {
 		return Config{}, err
 	}
-	if err := validateStorageConfig(cfg); err != nil {
+	if err := validateServerlessConfig(cfg); err != nil {
+		return Config{}, err
+	}
+	if err := validateCustomFragmentConfig(cfg); err != nil {
+		return Config{}, err
+	}
+	if err := validateStarGiftClaimConfig(cfg); err != nil {
+		return Config{}, err
+	}
+	if err := validateGeoIPConfig(cfg); err != nil {
 		return Config{}, err
 	}
 	if err := validateBlobStorageConfig(cfg); err != nil {
 		return Config{}, err
 	}
-	switch cfg.PostgresMode {
-	case PostgresModeEmbedded, PostgresModeExternal:
-	default:
-		return Config{}, fmt.Errorf("TELESRV_POSTGRES_MODE must be %q or %q, got %q", PostgresModeEmbedded, PostgresModeExternal, cfg.PostgresMode)
+	if cfg.StatsRetention < 62*24*time.Hour || cfg.StatsRetention > 365*24*time.Hour {
+		return Config{}, fmt.Errorf("TELESRV_STATS_RETENTION must be 62d..365d")
 	}
-	if err := validateAccountRatingConfig(cfg); err != nil {
-		return Config{}, err
+	switch cfg.FrozenAccountPolicy {
+	case "ban", "readonly":
+	default:
+		return Config{}, fmt.Errorf("TELESRV_FROZEN_ACCOUNT_POLICY must be ban or readonly")
+	}
+	switch cfg.StorageOpaqueUploadPolicy {
+	case "block", "log", "off":
+	default:
+		return Config{}, fmt.Errorf("TELESRV_STORAGE_OPAQUE_UPLOAD_POLICY must be block, log, or off")
+	}
+	switch cfg.StorageEncryptedContainerPolicy {
+	case "block", "log", "off":
+	default:
+		return Config{}, fmt.Errorf("TELESRV_STORAGE_ENCRYPTED_CONTAINER_POLICY must be block, log, or off")
+	}
+	switch cfg.ChatTextPolicy {
+	case "block", "log", "off":
+	default:
+		return Config{}, fmt.Errorf("TELESRV_CHAT_TEXT_POLICY must be block, log, or off")
 	}
 	if cfg.DC <= 0 || int64(cfg.DC) > int64(1<<31-1) {
 		return Config{}, fmt.Errorf("TELESRV_DC must be a positive TL int32")
@@ -1569,7 +2077,85 @@ func Load() (Config, error) {
 	if cfg.PresenceLastSeenDrainTimeout <= 0 || cfg.PresenceLastSeenDrainTimeout > time.Minute {
 		return Config{}, fmt.Errorf("TELESRV_PRESENCE_LAST_SEEN_DRAIN_TIMEOUT must be greater than zero and at most 1m")
 	}
+	// The SIM-bind family verifies the fixed development code, which is only
+	// delivered in development mode; enabling it with another provider would
+	// silently degrade to SIM_BIND_UNAVAILABLE, so reject the combination.
+	if cfg.SIMBind && cfg.PhoneCodeDeliveryProvider != "development" {
+		return Config{}, fmt.Errorf("TELESRV_SIM_BIND_ENABLE requires TELESRV_PHONE_CODE_DELIVERY_PROVIDER=development")
+	}
 	return cfg, nil
+}
+
+func validateCustomFragmentConfig(cfg Config) error {
+	if !cfg.CustomFragmentEnabled {
+		return nil
+	}
+	if strings.TrimSpace(cfg.PublicLinkWebAddr) == "" {
+		return fmt.Errorf("TELESRV_PUBLIC_LINK_WEB_ADDR is required when CustomFragment is enabled")
+	}
+	fragmentURL, err := url.Parse(strings.TrimSpace(cfg.CustomFragmentPublicBaseURL))
+	if err != nil || fragmentURL.Scheme != "https" || fragmentURL.Host == "" {
+		return fmt.Errorf("TELESRV_CUSTOM_FRAGMENT_PUBLIC_BASE_URL must be an absolute HTTPS URL")
+	}
+	if strings.TrimSpace(cfg.CustomFragmentSigningKeyFile) == "" || strings.TrimSpace(cfg.CustomFragmentGiftCollection) == "" {
+		return fmt.Errorf("TELESRV_CUSTOM_FRAGMENT_SIGNING_KEY_FILE and TELESRV_CUSTOM_FRAGMENT_GIFT_COLLECTION are required")
+	}
+	if name := strings.TrimSpace(cfg.CustomFragmentCollectionName); name == "" || len(name) > 80 {
+		return fmt.Errorf("TELESRV_CUSTOM_FRAGMENT_COLLECTION_NAME must be 1..80 bytes")
+	}
+	if cfg.CustomFragmentMintAmountNanoton < 40_000_000 || cfg.CustomFragmentMintAmountNanoton > 2_000_000_000 {
+		return fmt.Errorf("TELESRV_CUSTOM_FRAGMENT_MINT_AMOUNT_NANOTON must be 40000000..2000000000")
+	}
+	if cfg.CustomFragmentSubwalletID < 0 || uint64(cfg.CustomFragmentSubwalletID) > uint64(math.MaxUint32) {
+		return fmt.Errorf("TELESRV_CUSTOM_FRAGMENT_SUBWALLET_ID must be uint32")
+	}
+	if cfg.CustomFragmentAuthorizationTTL < time.Minute || cfg.CustomFragmentAuthorizationTTL > 15*time.Minute {
+		return fmt.Errorf("TELESRV_CUSTOM_FRAGMENT_AUTHORIZATION_TTL must be 1m..15m")
+	}
+	configURL, err := url.Parse(strings.TrimSpace(cfg.CustomFragmentLiteserverConfigURL))
+	if err != nil || configURL.Scheme != "https" || configURL.Host == "" {
+		return fmt.Errorf("TELESRV_CUSTOM_FRAGMENT_LITESERVER_CONFIG_URL must be an absolute HTTPS URL")
+	}
+	return nil
+}
+
+func validateStarGiftClaimConfig(cfg Config) error {
+	if !cfg.StarGiftClaimEnabled {
+		return nil
+	}
+	if !cfg.CustomFragmentEnabled {
+		return fmt.Errorf("TELESRV_STAR_GIFT_CLAIM_ENABLE requires CustomFragment")
+	}
+	if strings.TrimSpace(cfg.PublicLinkWebAddr) == "" {
+		return fmt.Errorf("TELESRV_PUBLIC_LINK_WEB_ADDR is required when gift claim is enabled")
+	}
+	claimURL, err := url.Parse(strings.TrimSpace(cfg.StarGiftClaimPublicBaseURL))
+	if err != nil || claimURL.Scheme != "https" || claimURL.Host == "" || claimURL.User != nil {
+		return fmt.Errorf("TELESRV_STAR_GIFT_CLAIM_PUBLIC_BASE_URL must be an absolute HTTPS URL")
+	}
+	botID, _, ok := domain.ParseBotToken(strings.TrimSpace(cfg.StarGiftClaimBotToken))
+	if !ok || botID != domain.GiftClaimBotUserID {
+		return fmt.Errorf("TELESRV_STAR_GIFT_CLAIM_BOT_TOKEN must be %d:<secret>", domain.GiftClaimBotUserID)
+	}
+	if cfg.StarGiftClaimChallengeTTL < time.Minute || cfg.StarGiftClaimChallengeTTL > 15*time.Minute ||
+		cfg.StarGiftClaimProofTTL < time.Minute || cfg.StarGiftClaimProofTTL > 15*time.Minute ||
+		cfg.StarGiftClaimInitDataTTL < time.Minute || cfg.StarGiftClaimInitDataTTL > 24*time.Hour {
+		return fmt.Errorf("TELESRV_STAR_GIFT_CLAIM_*_TTL is outside the supported range")
+	}
+	if cfg.StarGiftClaimTestEnabled {
+		if !cfg.CustomFragmentEnabled {
+			return fmt.Errorf("TELESRV_STAR_GIFT_CLAIM_TEST_ENABLE requires CustomFragment")
+		}
+		testURL, err := url.Parse(strings.TrimSpace(cfg.StarGiftClaimTestPublicBaseURL))
+		if err != nil || testURL.Scheme != "https" || testURL.Host == "" || testURL.User != nil {
+			return fmt.Errorf("TELESRV_STAR_GIFT_CLAIM_TEST_PUBLIC_BASE_URL must be an absolute HTTPS URL")
+		}
+		testBotID, _, ok := domain.ParseBotToken(strings.TrimSpace(cfg.StarGiftClaimTestBotToken))
+		if !ok || testBotID != domain.GiftClaimTestBotUserID {
+			return fmt.Errorf("TELESRV_STAR_GIFT_CLAIM_TEST_BOT_TOKEN must be %d:<secret>", domain.GiftClaimTestBotUserID)
+		}
+	}
+	return nil
 }
 
 func validateBlobStorageConfig(cfg Config) error {
@@ -1653,6 +2239,103 @@ func validateAccountRatingConfig(cfg Config) error {
 	return nil
 }
 
+// parseStarsTopupTiers parses the Stars catalog in USD minor units, e.g.
+// "1000:99,2500:199". The active provider re-prices it into its own currency.
+func parseStarsTopupTiers(raw string) ([]domain.StarsTopupTier, error) {
+	parts := strings.Split(strings.TrimSpace(raw), ",")
+	if len(parts) == 0 {
+		return nil, fmt.Errorf("at least one tier is required")
+	}
+	tiers := make([]domain.StarsTopupTier, 0, len(parts))
+	seen := make(map[int64]struct{}, len(parts))
+	for _, item := range parts {
+		fields := strings.Split(strings.TrimSpace(item), ":")
+		if len(fields) != 2 {
+			return nil, fmt.Errorf("tier %q must use stars:usd_cents", item)
+		}
+		stars, errStars := strconv.ParseInt(strings.TrimSpace(fields[0]), 10, 64)
+		amount, errAmount := strconv.ParseInt(strings.TrimSpace(fields[1]), 10, 64)
+		if errStars != nil || errAmount != nil || stars <= 0 || amount <= 0 {
+			return nil, fmt.Errorf("tier %q contains a non-positive integer", item)
+		}
+		if _, exists := seen[stars]; exists {
+			return nil, fmt.Errorf("duplicate %d-star tier", stars)
+		}
+		seen[stars] = struct{}{}
+		tiers = append(tiers, domain.StarsTopupTier{Stars: stars, Currency: "USD", Amount: amount})
+	}
+	return tiers, nil
+}
+
+// knownPaymentProviders is the default TELESRV_PAYMENT_PROVIDERS list: every
+// gateway the server can build. A gateway named here but missing its required
+// credentials is skipped by its factory, so the default is safe.
+var knownPaymentProviders = []string{
+	"cryptobot", "heleket", "platega", "stripe",
+	"yookassa", "tribute", "mulenpay", "pal24", "wata",
+	"cloudpayments", "freekassa", "kassa_ai", "riopay", "severpay",
+	"rollypay", "overpay", "aurapay", "etoplatezhi", "antilopay",
+	"jupiter", "cispay", "tabpay", "anore", "payhot",
+	"paritypay", "donut", "lava", "cashera", "2328", "paypal",
+	"mollie", "adyen", "checkoutcom", "square",
+	"cryptomus", "coingate", "nowpayments", "opennode",
+	"alipay", "wechatpay", "nano",
+}
+
+// loadPaymentProviderConfigs resolves each enabled provider's settings from the
+// TELESRV_PAYMENT_<NAME>_* environment namespace. Process environment wins over
+// the config file, matching envOr.
+func loadPaymentProviderConfigs(fileEnv envSource) []PaymentProviderConfig {
+	names := fileEnv.envListOr("TELESRV_PAYMENT_PROVIDERS", knownPaymentProviders)
+	out := make([]PaymentProviderConfig, 0, len(names))
+	seen := make(map[string]struct{}, len(names))
+	for _, raw := range names {
+		name := strings.ToLower(strings.TrimSpace(raw))
+		if name == "" {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		out = append(out, PaymentProviderConfig{
+			Name:     name,
+			Settings: collectPaymentSettings(name, fileEnv),
+		})
+	}
+	return out
+}
+
+func collectPaymentSettings(name string, fileEnv envSource) map[string]string {
+	prefix := "TELESRV_PAYMENT_" + providerEnvSuffix(name) + "_"
+	settings := make(map[string]string)
+	add := func(key, value string, overwrite bool) {
+		if !strings.HasPrefix(key, prefix) {
+			return
+		}
+		suffix := strings.ToLower(strings.TrimPrefix(key, prefix))
+		if suffix == "" {
+			return
+		}
+		if _, exists := settings[suffix]; exists && !overwrite {
+			return
+		}
+		settings[suffix] = strings.TrimSpace(value)
+	}
+	// Process environment has the higher precedence.
+	for _, entry := range os.Environ() {
+		key, value, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		add(key, value, true)
+	}
+	for key, value := range fileEnv {
+		add(key, value, false)
+	}
+	return settings
+}
+
 func normalizeDefaultCountryCode(raw string) (string, error) {
 	code := strings.ToUpper(strings.TrimSpace(raw))
 	if len(code) != 2 || code[0] < 'A' || code[0] > 'Z' || code[1] < 'A' || code[1] > 'Z' {
@@ -1675,6 +2358,146 @@ func normalizeAdvertiseIP(raw string) (string, error) {
 		return "", fmt.Errorf("must be a unicast address usable by clients")
 	}
 	return addr.String(), nil
+}
+
+// validateGeoIPConfig validates the session geo-attribution backend chain. When no endpoint is configured
+// everything is allowed -- the session list keeps returning the "Unknown" placeholder text, which is the
+// expected behavior when disabled and should not keep the service from starting.
+func validateGeoIPConfig(cfg Config) error {
+	configured := 0
+	for index, endpoint := range cfg.GeoIPEndpoints {
+		if strings.TrimSpace(endpoint) == "" {
+			continue
+		}
+		configured++
+		if !strings.Contains(endpoint, "{ip}") {
+			return fmt.Errorf("TELESRV_GEOIP_ENDPOINTS entry %d must contain the {ip} placeholder", index+1)
+		}
+		parsed, err := url.Parse(strings.TrimSpace(endpoint))
+		if err != nil {
+			return fmt.Errorf("TELESRV_GEOIP_ENDPOINTS entry %d is not a valid URL", index+1)
+		}
+		if parsed.Scheme != "http" && parsed.Scheme != "https" {
+			return fmt.Errorf("TELESRV_GEOIP_ENDPOINTS entry %d must use http or https", index+1)
+		}
+		if parsed.Host == "" {
+			return fmt.Errorf("TELESRV_GEOIP_ENDPOINTS entry %d must include a host", index+1)
+		}
+	}
+	// An all-blank list is equivalent to disabled and should not drag in all the numeric checks below.
+	if configured == 0 {
+		return nil
+	}
+	// Upstreams respond normally in 0.6~1.3s. Allowing 10s or more indicates a mis-set value (e.g. mistakenly
+	// parsed as a duration string); in that case every resolution batch burns the whole budget before falling
+	// back to Unknown.
+	if cfg.GeoIPTimeout <= 0 || cfg.GeoIPTimeout > 10*time.Second {
+		return fmt.Errorf("TELESRV_GEOIP_TIMEOUT must be greater than zero and at most 10s")
+	}
+	if cfg.GeoIPConcurrency <= 0 || cfg.GeoIPConcurrency > 32 {
+		return fmt.Errorf("TELESRV_GEOIP_CONCURRENCY must be 1..32")
+	}
+	// The negative cache must be markedly shorter than the positive cache: after a negative entry expires only
+	// the failed resolution should be retried, whereas matching the positive cache equals freezing that IP until
+	// the next day on a single rate limit.
+	if cfg.GeoIPNegativeTTL <= 0 || cfg.GeoIPCacheTTL <= 0 || cfg.GeoIPNegativeTTL >= cfg.GeoIPCacheTTL {
+		return fmt.Errorf("TELESRV_GEOIP_NEGATIVE_TTL must be greater than zero and shorter than TELESRV_GEOIP_CACHE_TTL")
+	}
+	if cfg.GeoIPCacheSize <= 0 || cfg.GeoIPCacheSize > 1_000_000 {
+		return fmt.Errorf("TELESRV_GEOIP_CACHE_SIZE must be 1..1000000")
+	}
+	if cfg.GeoIPRateLimitThreshold <= 0 || cfg.GeoIPRateLimitThreshold > 100 {
+		return fmt.Errorf("TELESRV_GEOIP_RATE_LIMIT_THRESHOLD must be 1..100")
+	}
+	if cfg.GeoIPRateLimitCooldown <= 0 || cfg.GeoIPRateLimitCooldown > time.Hour {
+		return fmt.Errorf("TELESRV_GEOIP_RATE_LIMIT_COOLDOWN must be greater than zero and at most 1h")
+	}
+	// The down/unreachable window must be shorter than the rate-limit window: a backend merely flickering should
+	// not stay offline longer than the quota window.
+	if cfg.GeoIPDownThreshold <= 0 || cfg.GeoIPDownThreshold > 100 {
+		return fmt.Errorf("TELESRV_GEOIP_DOWN_THRESHOLD must be 1..100")
+	}
+	if cfg.GeoIPDownCooldown <= 0 || cfg.GeoIPDownCooldown > cfg.GeoIPRateLimitCooldown {
+		return fmt.Errorf("TELESRV_GEOIP_DOWN_COOLDOWN must be greater than zero and at most TELESRV_GEOIP_RATE_LIMIT_COOLDOWN")
+	}
+	return nil
+}
+
+// validateServerlessConfig keeps the optional Telegram Serverless management
+// API from starting in a shape it cannot serve: it needs the public-link
+// listener to be mounted on, a usable path prefix, an origin-shaped public base
+// URL, and a well-formed bootstrap token.
+func validateServerlessConfig(cfg Config) error {
+	if !cfg.ServerlessEnabled {
+		return nil
+	}
+	if strings.TrimSpace(cfg.PublicLinkWebAddr) == "" {
+		return fmt.Errorf("TELESRV_SERVERLESS_ENABLE requires TELESRV_PUBLIC_LINK_WEB_ADDR")
+	}
+	basePath := strings.TrimSpace(cfg.ServerlessBasePath)
+	if basePath == "" || !strings.HasPrefix(basePath, "/") || strings.HasSuffix(basePath, "/") ||
+		strings.ContainsAny(basePath, " \t") || strings.Contains(basePath, "//") {
+		return fmt.Errorf("TELESRV_SERVERLESS_BASE_PATH must be an absolute path without a trailing slash, e.g. /serverless")
+	}
+	siteBasePath := strings.TrimSpace(cfg.ServerlessSiteBasePath)
+	if siteBasePath == "" {
+		siteBasePath = "/app"
+	}
+	if !strings.HasPrefix(siteBasePath, "/") || strings.HasSuffix(siteBasePath, "/") ||
+		strings.ContainsAny(siteBasePath, " \t") || strings.Contains(siteBasePath, "//") {
+		return fmt.Errorf("TELESRV_SERVERLESS_SITE_BASE_PATH must be an absolute path without a trailing slash, e.g. /app")
+	}
+	if siteBasePath == basePath ||
+		strings.HasPrefix(siteBasePath, basePath+"/") ||
+		strings.HasPrefix(basePath, siteBasePath+"/") {
+		return fmt.Errorf("TELESRV_SERVERLESS_SITE_BASE_PATH must not overlap TELESRV_SERVERLESS_BASE_PATH")
+	}
+	if publicBase := strings.TrimSpace(cfg.ServerlessPublicBaseURL); publicBase != "" {
+		u, err := url.Parse(publicBase)
+		if err != nil || u.User != nil || u.Host == "" || u.RawQuery != "" || u.Fragment != "" ||
+			(u.Path != "" && u.Path != "/") {
+			return fmt.Errorf("TELESRV_SERVERLESS_PUBLIC_BASE_URL must be an absolute origin URL")
+		}
+		if u.Scheme != "https" && u.Scheme != "http" {
+			return fmt.Errorf("TELESRV_SERVERLESS_PUBLIC_BASE_URL must use https or http")
+		}
+	}
+	if token := strings.TrimSpace(cfg.ServerlessToken); token != "" {
+		if _, _, ok := parseServerlessToken(token); !ok {
+			return fmt.Errorf("TELESRV_SERVERLESS_TOKEN must have the form app<id>:<secret>")
+		}
+	}
+	switch cfg.ServerlessEngine {
+	case "stub", "node":
+	default:
+		return fmt.Errorf("TELESRV_SERVERLESS_ENGINE must be stub or node")
+	}
+	switch cfg.ServerlessStore {
+	case "memory", "postgres":
+	default:
+		return fmt.Errorf("TELESRV_SERVERLESS_STORE must be memory or postgres")
+	}
+	return nil
+}
+
+// parseServerlessToken validates a CLI access token "app<id>:<secret>". The
+// format lives in domain so this and the management API cannot drift.
+func parseServerlessToken(token string) (appID, secret string, ok bool) {
+	return domain.ParseBotCLIToken(token)
+}
+
+func validateTrustedProxyConfig(cfg Config) error {
+	for _, raw := range cfg.TelegramLoginTrustedProxyCIDRs {
+		if _, err := netip.ParsePrefix(strings.TrimSpace(raw)); err != nil {
+			return fmt.Errorf("TELESRV_TELEGRAM_LOGIN_TRUSTED_PROXY_CIDRS contains invalid CIDR %q: %w", raw, err)
+		}
+	}
+	for _, raw := range cfg.TrustedProxyCIDRs {
+		if _, err := netip.ParsePrefix(strings.TrimSpace(raw)); err != nil {
+			return fmt.Errorf("TELESRV_TRUSTED_PROXY_CIDRS contains invalid CIDR %q: %w", raw, err)
+		}
+	}
+	return nil
 }
 
 func validateTelegramLoginConfig(cfg Config) error {
@@ -1711,10 +2534,257 @@ func validateTelegramLoginConfig(cfg Config) error {
 		cfg.TelegramLoginSweepBatch <= 0 || cfg.TelegramLoginSweepBatch > 1000 {
 		return fmt.Errorf("TELESRV_TELEGRAM_LOGIN retention must be 1h..90d, sweep interval 10s..1h, and sweep batch 1..1000")
 	}
-	for _, raw := range cfg.TelegramLoginTrustedProxyCIDRs {
-		if _, err := netip.ParsePrefix(strings.TrimSpace(raw)); err != nil {
-			return fmt.Errorf("TELESRV_TELEGRAM_LOGIN_TRUSTED_PROXY_CIDRS contains invalid CIDR %q: %w", raw, err)
+	return nil
+}
+
+// parseTONConfig reads the real-chain settings. TON defaults to disabled and
+// offline: leaving every TELESRV_TON_* variable unset keeps the wallet on the
+// local ledger. Parse errors and an invalid configuration fail startup even
+// while disabled, so a typo is not silently ignored until the day it is enabled.
+func parseTONConfig(env envSource) (ton.Config, bool, error) {
+	enabled := env.envBoolOr("TELESRV_TON_ENABLE", false)
+	cfg := ton.DefaultConfig()
+	if network := strings.ToLower(strings.TrimSpace(env.envOr("TELESRV_TON_NETWORK", string(ton.NetworkMainnet)))); network != "" {
+		cfg.Network = ton.Network(network)
+	}
+	cfg.UsePublicPool = env.envBoolOr("TELESRV_TON_USE_PUBLIC_POOL", true)
+	cfg.ConfigURL = strings.TrimSpace(env.envAllowEmptyOr("TELESRV_TON_CONFIG_URL", ""))
+	for _, raw := range env.envListOr("TELESRV_TON_LITESERVERS", nil) {
+		ep, err := ton.ParseEndpoint(raw)
+		if err != nil {
+			return ton.Config{}, false, err
 		}
+		cfg.Liteservers = append(cfg.Liteservers, ep)
+	}
+	cfg.ConnectTimeout = env.envDurationOr("TELESRV_TON_CONNECT_TIMEOUT", ton.DefaultConnectTimeout)
+	cfg.RequestTimeout = env.envDurationOr("TELESRV_TON_REQUEST_TIMEOUT", ton.DefaultRequestTimeout)
+	maxRetries, err := envIntStrict(env, "TELESRV_TON_MAX_RETRIES", 2)
+	if err != nil {
+		return ton.Config{}, false, err
+	}
+	cfg.MaxRetries = maxRetries
+	cfg.RetryTimeout = env.envDurationOr("TELESRV_TON_RETRY_TIMEOUT", 4*time.Second)
+	forward, err := envInt64Strict(env, "TELESRV_TON_GAS_FORWARD_NANOTON", 0)
+	if err != nil {
+		return ton.Config{}, false, err
+	}
+	sendMode, err := envIntStrict(env, "TELESRV_TON_GAS_SEND_MODE", 3)
+	if err != nil {
+		return ton.Config{}, false, err
+	}
+	if sendMode < 0 || sendMode > 255 {
+		return ton.Config{}, false, fmt.Errorf("TELESRV_TON_GAS_SEND_MODE must be 0..255")
+	}
+	maxFee, err := envInt64Strict(env, "TELESRV_TON_GAS_MAX_FEE_NANOTON", 50_000_000)
+	if err != nil {
+		return ton.Config{}, false, err
+	}
+	cfg.Gas = ton.GasPolicy{
+		ForwardNanoton: forward,
+		SendMode:       uint8(sendMode),
+		Bounce:         env.envBoolOr("TELESRV_TON_GAS_BOUNCE", true),
+		Expiry:         env.envDurationOr("TELESRV_TON_GAS_EXPIRY", 60*time.Second),
+		MaxFeeNanoton:  maxFee,
+	}
+	cfg.GiftMarketAddress = strings.TrimSpace(env.envAllowEmptyOr("TELESRV_TON_GIFT_MARKET_ADDRESS", ""))
+	cfg.StakingPoolAddress = strings.TrimSpace(env.envAllowEmptyOr("TELESRV_TON_STAKING_POOL", ""))
+	abi, err := ton.ParseABIVersion(env.envAllowEmptyOr("TELESRV_TON_GIFT_MARKET_ABI", ""))
+	if err != nil {
+		return ton.Config{}, false, fmt.Errorf("TELESRV_TON_GIFT_MARKET_ABI: %w", err)
+	}
+	cfg.GiftMarketABI = abi
+	cfg.AuctionAddress = strings.TrimSpace(env.envAllowEmptyOr("TELESRV_TON_AUCTION_ADDRESS", ""))
+	auctionOpenValue, err := envInt64Strict(env, "TELESRV_TON_AUCTION_OPEN_VALUE_NANOTON", 50_000_000)
+	if err != nil {
+		return ton.Config{}, false, err
+	}
+	cfg.AuctionOpenValueNanoton = auctionOpenValue
+	if err := cfg.Validate(); err != nil {
+		return ton.Config{}, false, fmt.Errorf("TELESRV_TON_*: %w", err)
+	}
+	return cfg, enabled, nil
+}
+
+// parseOnrampProviders reads the TELESRV_ONRAMP_PROVIDERS JSON array. An empty
+// value disables the on-ramp surface (the methods fail closed).
+func parseOnrampProviders(env envSource) ([]OnrampProviderConfig, error) {
+	raw := strings.TrimSpace(env.envAllowEmptyOr("TELESRV_ONRAMP_PROVIDERS", ""))
+	if raw == "" {
+		return nil, nil
+	}
+	var providers []OnrampProviderConfig
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&providers); err != nil {
+		return nil, fmt.Errorf("TELESRV_ONRAMP_PROVIDERS: %w", err)
+	}
+	seen := make(map[string]struct{}, len(providers))
+	for i, p := range providers {
+		if strings.TrimSpace(p.ID) == "" || strings.TrimSpace(p.Currency) == "" || len(p.Crypto) == 0 {
+			return nil, fmt.Errorf("TELESRV_ONRAMP_PROVIDERS[%d] needs id, currency and crypto", i)
+		}
+		if p.NanotonPerUnit < 0 {
+			return nil, fmt.Errorf("TELESRV_ONRAMP_PROVIDERS[%d].nanoton_per_unit must not be negative", i)
+		}
+		key := strings.ToLower(strings.TrimSpace(p.ID))
+		if _, dup := seen[key]; dup {
+			return nil, fmt.Errorf("TELESRV_ONRAMP_PROVIDERS[%d] duplicates provider id %q", i, p.ID)
+		}
+		seen[key] = struct{}{}
+	}
+	return providers, nil
+}
+
+// parseNewsFeedMode maps TELESRV_NEWS_FEED to a NewsFeedMode. An unset value
+// defaults to enabled; an unrecognised value is a configuration error rather
+// than a silent fail-open, because this key gates an access policy.
+func parseNewsFeedMode(value string) (domain.NewsFeedMode, error) {
+	if strings.TrimSpace(value) == "" {
+		return domain.NewsFeedEnabled, nil
+	}
+	if mode, ok := domain.ParseNewsFeedMode(value); ok {
+		return mode, nil
+	}
+	return "", fmt.Errorf("invalid TELESRV_NEWS_FEED %q: want enabled, premium or disabled", value)
+}
+
+func envIntStrict(env envSource, key string, def int) (int, error) {
+	raw := strings.TrimSpace(env.envAllowEmptyOr(key, ""))
+	if raw == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a base-10 integer: %w", key, err)
+	}
+	return n, nil
+}
+
+func envInt64Strict(env envSource, key string, def int64) (int64, error) {
+	raw := strings.TrimSpace(env.envAllowEmptyOr(key, ""))
+	if raw == "" {
+		return def, nil
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a base-10 int64: %w", key, err)
+	}
+	return n, nil
+}
+
+func validateTONConfig(cfg Config) error {
+	if !cfg.TONEnabled {
+		return nil
+	}
+	// A real-chain wallet without server custody cannot sign a transfer, so
+	// enabling the chain without the wallet state directory is a half-state.
+	if cfg.WalletStateDir == "" {
+		return fmt.Errorf("TELESRV_TON_ENABLE requires TELESRV_WALLET_STATE_DIR")
+	}
+	return cfg.TON.Validate()
+}
+
+func validateWalletConfig(cfg Config) error {
+	if cfg.WalletInternalTransfers && cfg.StarGiftTONStartingGrant != 0 {
+		return fmt.Errorf("TELESRV_WALLET_INTERNAL_TRANSFERS requires TELESRV_STARGIFT_TON_STARTING_GRANT=0; per-account starting grants cannot be pooled through transfers")
+	}
+	// An empty wallet directory disables the wallet, in which case the key file need not exist; when enabled the
+	// private-key master key path must be given, otherwise wallet state would be written in a form whose plaintext
+	// risk is unacceptable.
+	if cfg.WalletStateDir == "" {
+		if cfg.WalletInternalTransfers {
+			return fmt.Errorf("TELESRV_WALLET_INTERNAL_TRANSFERS requires TELESRV_WALLET_STATE_DIR")
+		}
+		if cfg.WalletToncenterAPIKey != "" {
+			return fmt.Errorf("TELESRV_WALLET_TONCENTER_API_KEY requires TELESRV_WALLET_STATE_DIR")
+		}
+		return nil
+	}
+	if strings.TrimSpace(cfg.WalletKeyFile) == "" {
+		return fmt.Errorf("TELESRV_WALLET_KEY_FILE must be set when TELESRV_WALLET_STATE_DIR is set")
+	}
+	if filepath.Clean(cfg.WalletStateDir) == string(filepath.Separator) {
+		return fmt.Errorf("TELESRV_WALLET_STATE_DIR must not be the filesystem root")
+	}
+	return nil
+}
+
+func validateStarGiftConfig(cfg Config) error {
+	if cfg.StarGiftSweepInterval <= 0 || cfg.StarGiftSweepBatch <= 0 || cfg.StarGiftSweepBatch > 10000 {
+		return fmt.Errorf("TELESRV_STARGIFT_SWEEP_INTERVAL must be positive and TELESRV_STARGIFT_SWEEP_BATCH must be 1..10000")
+	}
+	if cfg.StarGiftTONStartingGrant < 0 {
+		return fmt.Errorf("TELESRV_STARGIFT_TON_STARTING_GRANT must be non-negative")
+	}
+	if strings.TrimSpace(cfg.StartingGrantPepperFile) == "" {
+		return fmt.Errorf("TELESRV_STARS_STARTING_GRANT_PEPPER_FILE must not be empty")
+	}
+	if cfg.StartingGrantMaxPerAddress < 0 {
+		return fmt.Errorf("TELESRV_STARS_STARTING_GRANT_MAX_PER_ADDRESS must be non-negative")
+	}
+	if cfg.StartingGrantWindow <= 0 {
+		return fmt.Errorf("TELESRV_STARS_STARTING_GRANT_WINDOW must be positive")
+	}
+	if cfg.StarGiftTransferStars < 0 || cfg.StarGiftDropOriginalDetailsStars < 0 || cfg.StarGiftOfferMinStars < 0 {
+		return fmt.Errorf("TELESRV_STARGIFT_TRANSFER_STARS, TELESRV_STARGIFT_DROP_DETAILS_STARS and TELESRV_STARGIFT_OFFER_MIN_STARS must be non-negative")
+	}
+	if cfg.StarGiftExportDelay < 0 || cfg.StarGiftTransferDelay < 0 || cfg.StarGiftResellDelay < 0 || cfg.StarGiftCraftDelay < 0 {
+		return fmt.Errorf("TELESRV_STARGIFT lifecycle delays must be non-negative")
+	}
+	const maxProtocolDelay = time.Duration(1<<31-1) * time.Second
+	if cfg.StarGiftExportDelay > maxProtocolDelay || cfg.StarGiftTransferDelay > maxProtocolDelay ||
+		cfg.StarGiftResellDelay > maxProtocolDelay || cfg.StarGiftCraftDelay > maxProtocolDelay {
+		return fmt.Errorf("TELESRV_STARGIFT lifecycle delays exceed the protocol int32 date range")
+	}
+	if cfg.StarGiftCraftChancePermille < 0 || cfg.StarGiftCraftChancePermille > 1000 {
+		return fmt.Errorf("TELESRV_STARGIFT_CRAFT_CHANCE_PERMILLE must be 0..1000")
+	}
+	if cfg.StarGiftStarsProceedsPermille < 0 || cfg.StarGiftStarsProceedsPermille > 1000 ||
+		cfg.StarGiftTONProceedsPermille < 0 || cfg.StarGiftTONProceedsPermille > 1000 {
+		return fmt.Errorf("TELESRV_STARGIFT_*_PROCEEDS_PERMILLE must be 0..1000")
+	}
+	return nil
+}
+
+// AccountRatingWeights renders the configured composite rating formula. It is
+// the single conversion point between env keys and the domain formula, so the
+// app service and the admin explanation always use the same numbers.
+func (c Config) AccountRatingWeights() domain.AccountRatingWeights {
+	return domain.AccountRatingWeights{
+		StarsReceivedPermille: c.RatingWeightStarsReceivedPermille,
+		StarsSpentPermille:    c.RatingWeightStarsSpentPermille,
+		PerMessageSent:        c.RatingWeightMessageSent,
+		PerAccountAgeDay:      c.RatingWeightAccountAgeDay,
+		PerGiftReceived:       c.RatingWeightGiftReceived,
+		PerModerationCase:     c.RatingWeightModerationCase,
+		ScamPenalty:           c.RatingWeightScamPenalty,
+		FakePenalty:           c.RatingWeightFakePenalty,
+		ActivityCap:           c.RatingActivityCap,
+	}
+}
+
+// validateAccountRatingConfig rejects a formula or worker cadence that cannot
+// produce a reproducible rating. Weights are validated even when the feature is
+// disabled: enabling it later must not be the moment a typo is discovered.
+func validateAccountRatingConfig(cfg Config) error {
+	if err := cfg.AccountRatingWeights().Validate(); err != nil {
+		return fmt.Errorf("TELESRV_RATING_WEIGHT_* and TELESRV_RATING_ACTIVITY_CAP must be non-negative: %w", err)
+	}
+	if cfg.RatingPendingDelay < 0 {
+		return fmt.Errorf("TELESRV_RATING_PENDING_DELAY must be non-negative")
+	}
+	const maxRatingPendingDelay = 30 * 24 * time.Hour
+	if cfg.RatingPendingDelay > maxRatingPendingDelay {
+		return fmt.Errorf("TELESRV_RATING_PENDING_DELAY must not exceed 720h")
+	}
+	if cfg.RatingRecomputeInterval <= 0 {
+		return fmt.Errorf("TELESRV_RATING_RECOMPUTE_INTERVAL must be positive")
+	}
+	if cfg.RatingStaleAfter <= 0 {
+		return fmt.Errorf("TELESRV_RATING_STALE_AFTER must be positive")
+	}
+	if cfg.RatingRecomputeBatch <= 0 || cfg.RatingRecomputeBatch > 10000 {
+		return fmt.Errorf("TELESRV_RATING_RECOMPUTE_BATCH must be 1..10000")
 	}
 	return nil
 }
@@ -2020,6 +3090,20 @@ func validateRPCExecutionConfig(cfg Config) error {
 	return nil
 }
 
+func validateASRConfig(cfg Config) error {
+	if cfg.ASRURL == "" {
+		return nil
+	}
+	if cfg.ASRTimeout <= 0 {
+		return fmt.Errorf("TELESRV_ASR_TIMEOUT must be positive")
+	}
+	u, err := url.Parse(cfg.ASRURL)
+	if err != nil || u.Host == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return fmt.Errorf("TELESRV_ASR_URL must be an absolute http(s) URL without userinfo")
+	}
+	return nil
+}
+
 func validateLoginEmailConfig(cfg Config) error {
 	if cfg.LoginEmailRequireSetup && !cfg.LoginEmailEnable {
 		return fmt.Errorf("TELESRV_LOGIN_EMAIL_REQUIRE_SETUP requires TELESRV_LOGIN_EMAIL_ENABLE=true")
@@ -2166,11 +3250,18 @@ func defaultAIProviderAPIKey(env envSource, name string) string {
 type envSource map[string]string
 
 func loadConfigEnv() (envSource, error) {
-	path, explicit := os.LookupEnv("TELESRV_CONFIG")
-	if !explicit {
-		path = defaultConfigFile
+	return loadConfigEnvMode(os.Getenv("TELESRV_CONFIG_MODE"))
+}
+
+// loadConfigEnvMode loads the .env file unless the configuration mode is
+// production (CFG: in production `.env` MUST be ignored, secrets come from
+// Vault delivery). The mode is read from the process environment only, because
+// it decides whether `.env` is consulted at all.
+func loadConfigEnvMode(mode string) (envSource, error) {
+	if strings.TrimSpace(mode) == ConfigModeProduction {
+		return nil, nil
 	}
-	path = strings.TrimSpace(path)
+	path, explicit := configFilePath()
 	if path == "" {
 		return nil, nil
 	}
@@ -2182,6 +3273,19 @@ func loadConfigEnv() (envSource, error) {
 		return nil, fmt.Errorf("config file %q: %w", path, err)
 	}
 	return env, nil
+}
+
+// configFilePath resolves the config file path: TELESRV_CONFIG if explicitly given, otherwise the default .env;
+// the return value also reports whether the path was explicit (a missing explicit path is a hard error, while a
+// missing default falls back to the pure process environment). Empty after TrimSpace means the caller should skip
+// reading the file. EnvDrift uses the same rule to locate the compared file, avoiding inconsistent behavior in
+// the two places.
+func configFilePath() (path string, explicit bool) {
+	path, explicit = os.LookupEnv("TELESRV_CONFIG")
+	if !explicit {
+		path = defaultConfigFile
+	}
+	return strings.TrimSpace(path), explicit
 }
 
 func readEnvFile(path string) (envSource, error) {
@@ -2270,6 +3374,9 @@ func (e envSource) envOr(key, def string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
 	}
+	if v, ok := persistentOverride(key); ok && v != "" {
+		return v
+	}
 	if v := e[key]; v != "" {
 		return v
 	}
@@ -2280,6 +3387,9 @@ func (e envSource) envOr(key, def string) string {
 // environment value must override a non-empty config-file value or default.
 func (e envSource) envAllowEmptyOr(key, def string) string {
 	if v, ok := os.LookupEnv(key); ok {
+		return v
+	}
+	if v, ok := persistentOverride(key); ok {
 		return v
 	}
 	if v, ok := e[key]; ok {
@@ -2380,6 +3490,29 @@ func (e envSource) envInt64Or(key string, def int64) int64 {
 	return def
 }
 
+func parsePositiveInt64List(values []string) ([]int64, error) {
+	if len(values) == 0 {
+		return nil, nil
+	}
+	out := make([]int64, 0, len(values))
+	seen := make(map[int64]struct{}, len(values))
+	for _, value := range values {
+		id, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+		if err != nil || id <= 0 {
+			if err == nil {
+				err = fmt.Errorf("must be positive")
+			}
+			return nil, fmt.Errorf("%q: %w", value, err)
+		}
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out, nil
+}
+
 func (e envSource) envFloatOr(key string, def float64) float64 {
 	if v := e.envOr(key, ""); v != "" {
 		if n, err := strconv.ParseFloat(v, 64); err == nil {
@@ -2389,34 +3522,7 @@ func (e envSource) envFloatOr(key string, def float64) float64 {
 	return def
 }
 
-// storageRetentionMaxAgeByCategoryFromEnv builds Config.StorageRetentionMaxAgeByCategory:
-// one TELESRV_STORAGE_RETENTION_MAX_AGE_<CATEGORY> env var per document
-// media category, using envDurationOr(key, 0) so "unset" and "explicitly 0"
-// both cleanly mean "inherit the shared global age" -- only a positive value
-// gets an entry in the map.
-func storageRetentionMaxAgeByCategoryFromEnv(envDurationOr func(key string, def time.Duration) time.Duration) map[domain.MediaCategory]time.Duration {
-	entries := []struct {
-		category domain.MediaCategory
-		envKey   string
-	}{
-		{domain.MediaCategoryPhoto, "TELESRV_STORAGE_RETENTION_MAX_AGE_PHOTO"},
-		{domain.MediaCategoryVideo, "TELESRV_STORAGE_RETENTION_MAX_AGE_VIDEO"},
-		{domain.MediaCategoryRoundVideo, "TELESRV_STORAGE_RETENTION_MAX_AGE_ROUND_VIDEO"},
-		{domain.MediaCategoryGif, "TELESRV_STORAGE_RETENTION_MAX_AGE_GIF"},
-		{domain.MediaCategoryMusic, "TELESRV_STORAGE_RETENTION_MAX_AGE_MUSIC"},
-		{domain.MediaCategoryVoice, "TELESRV_STORAGE_RETENTION_MAX_AGE_VOICE"},
-		{domain.MediaCategoryFile, "TELESRV_STORAGE_RETENTION_MAX_AGE_FILE"},
-	}
-	out := make(map[domain.MediaCategory]time.Duration, len(entries))
-	for _, e := range entries {
-		if age := envDurationOr(e.envKey, 0); age > 0 {
-			out[e.category] = age
-		}
-	}
-	return out
-}
-
-// envDurationOr 读取 time.ParseDuration 格式（如 "200ms"、"30s"）的时长配置；解析失败回退默认值。
+// envDurationOr reads a duration setting in time.ParseDuration format (e.g. "200ms", "30s"); falls back to the default on parse failure.
 func (e envSource) envDurationOr(key string, def time.Duration) time.Duration {
 	if v := e.envOr(key, ""); v != "" {
 		if d, err := time.ParseDuration(v); err == nil {

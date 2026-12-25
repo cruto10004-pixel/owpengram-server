@@ -2,13 +2,14 @@ package postgres
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
 	"telesrv/internal/domain"
 )
 
-// TestAccountSettingsRoundTripPostgres 回归迁移 0004：账号级单例设置真实持久化
-// （globalPrivacy/accountTTL/sensitive/contactSignUp），含 not-found→默认、upsert 覆盖。
+// TestAccountSettingsRoundTripPostgres regression for migration 0004: account-level singleton settings are really persisted
+// (globalPrivacy/accountTTL/sensitive/contactSignUp), including not-found -> default and upsert overwrite.
 func TestAccountSettingsRoundTripPostgres(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
@@ -25,7 +26,7 @@ func TestAccountSettingsRoundTripPostgres(t *testing.T) {
 		_, _ = pool.Exec(ctx, "DELETE FROM users WHERE id = $1", u.ID)
 	})
 
-	// 未持久化：not found。
+	// Not persisted yet: not found.
 	if _, found, err := store.GetAccountSettings(ctx, u.ID); err != nil || found {
 		t.Fatalf("get before save = found %v err %v, want not found", found, err)
 	}
@@ -44,6 +45,15 @@ func TestAccountSettingsRoundTripPostgres(t *testing.T) {
 		AccountTTLDays:          30,
 		SensitiveContentEnabled: true,
 		ContactSignUpSilent:     true,
+		AutoSave: domain.AutoSaveSettingsSet{
+			Users:      domain.AutoSaveSettings{Photos: true, Videos: true, VideoMaxSize: 2048},
+			Chats:      domain.AutoSaveSettings{Photos: true},
+			Broadcasts: domain.AutoSaveSettings{Videos: true},
+			Exceptions: []domain.AutoSaveException{
+				{Peer: domain.Peer{Type: domain.PeerTypeUser, ID: 7}, Settings: domain.AutoSaveSettings{Photos: true}},
+				{Peer: domain.Peer{Type: domain.PeerTypeChannel, ID: 8}, Settings: domain.AutoSaveSettings{Videos: true}},
+			},
+		},
 	}
 	if err := store.SaveAccountSettings(ctx, u.ID, want); err != nil {
 		t.Fatalf("save account settings: %v", err)
@@ -52,11 +62,11 @@ func TestAccountSettingsRoundTripPostgres(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("get after save = found %v err %v", found, err)
 	}
-	if got != want {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("account settings round-trip = %+v, want %+v", got, want)
 	}
 
-	// upsert 覆盖：改若干字段再读回。
+	// upsert overwrite: change several fields and read back.
 	want.GlobalPrivacy.HideReadMarks = false
 	want.AccountTTLDays = 365
 	want.SensitiveContentEnabled = false
@@ -67,7 +77,7 @@ func TestAccountSettingsRoundTripPostgres(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("get after re-save = found %v err %v", found, err)
 	}
-	if got != want {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("account settings after upsert = %+v, want %+v", got, want)
 	}
 }

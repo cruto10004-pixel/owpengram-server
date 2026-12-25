@@ -3,6 +3,7 @@ package botapi
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"mime/multipart"
@@ -15,6 +16,7 @@ import (
 
 	"telesrv/internal/domain"
 	"telesrv/internal/store"
+	"unicode/utf8"
 )
 
 func TestAnswerWebAppQueryParsesArticleAndCallsService(t *testing.T) {
@@ -200,20 +202,101 @@ func TestBotCommandsPreserveEphemeralFlag(t *testing.T) {
 	}
 }
 
-func TestBotCommandsRejectUnsupportedScopeAndLanguage(t *testing.T) {
+func TestBotCommandsSupportScopedAndLocalizedBuckets(t *testing.T) {
 	bots := &fakeBotAPIBots{profile: domain.BotProfile{BotUserID: 1001, TokenSecret: "secret"}}
 	h := (&handler{bots: bots}).routes()
 
-	for name, body := range map[string]string{
-		"scope":    `{"scope":{"type":"all_group_chats"},"commands":[]}`,
-		"language": `{"language_code":"en","commands":[]}`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			rec := performBotAPIRequest(t, h, bots.profile, "setMyCommands", body)
-			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "BOT_COMMAND_SCOPE_UNSUPPORTED") {
-				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	cases := []struct {
+		name  string
+		body  string
+		query string
+		scope domain.BotCommandScope
+	}{
+		{
+			name: "all_group_chats", scope: domain.BotCommandScope{Kind: domain.BotCommandScopeKindChats},
+			body:  `{"scope":{"type":"all_group_chats"},"commands":[{"command":"group","description":"group only"}]}`,
+			query: `{"scope":{"type":"all_group_chats"}}`,
+		},
+		{
+			name: "localized_default", scope: domain.BotCommandScope{Kind: domain.BotCommandScopeKindDefault, LangCode: "en"},
+			body:  `{"language_code":"en","commands":[{"command":"hello","description":"english"}]}`,
+			query: `{"language_code":"en"}`,
+		},
+		{
+			name: "chat", scope: domain.BotCommandScope{Kind: domain.BotCommandScopeKindPeer, Peer: domain.Peer{Type: domain.PeerTypeChannel, ID: 3001}},
+			body:  `{"scope":{"type":"chat","chat_id":-1000000003001},"commands":[{"command":"chat","description":"chat only"}]}`,
+			query: `{"scope":{"type":"chat","chat_id":-1000000003001}}`,
+		},
+		{
+			name: "chat_member", scope: domain.BotCommandScope{Kind: domain.BotCommandScopeKindPeerUser, Peer: domain.Peer{Type: domain.PeerTypeUser, ID: 2001}, UserID: 2002},
+			body:  `{"scope":{"type":"chat_member","chat_id":2001,"user_id":2002},"commands":[{"command":"member","description":"member only"}]}`,
+			query: `{"scope":{"type":"chat_member","chat_id":2001,"user_id":2002}}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := performBotAPIRequest(t, h, bots.profile, "setMyCommands", tc.body)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("set status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			if got := bots.commandScope[tc.scope]; len(got) != 1 {
+				t.Fatalf("stored scope %s = %+v", tc.name, got)
+			}
+			rec = performBotAPIRequest(t, h, bots.profile, "getMyCommands", tc.query)
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"command":"`) {
+				t.Fatalf("get status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			rec = performBotAPIRequest(t, h, bots.profile, "deleteMyCommands", tc.query)
+			if rec.Code != http.StatusOK || len(bots.commandScope[tc.scope]) != 0 {
+				t.Fatalf("delete status=%d body=%s stored=%+v", rec.Code, rec.Body.String(), bots.commandScope[tc.scope])
 			}
 		})
+	}
+	// Default remains independent of localized/scoped buckets.
+	rec := performBotAPIRequest(t, h, bots.profile, "getMyCommands", `{}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"result":[]`) {
+		t.Fatalf("default get status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// Unknown scope/language shapes still fail closed.
+	for _, body := range []string{
+		`{"scope":{"type":"bogus"},"commands":[]}`,
+		`{"scope":{"type":"chat"},"commands":[]}`,
+		`{"language_code":"` + strings.Repeat("x", domain.MaxBotLanguageCodeLen+1) + `","commands":[]}`,
+	} {
+		rec := performBotAPIRequest(t, h, bots.profile, "setMyCommands", body)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "BOT_COMMAND_SCOPE_UNSUPPORTED") {
+			t.Fatalf("invalid body=%s status=%d response=%s", body, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestChatMenuButtonPerUserOverride(t *testing.T) {
+	bots := &fakeBotAPIBots{profile: domain.BotProfile{BotUserID: 1001, TokenSecret: "secret"}}
+	h := (&handler{bots: bots}).routes()
+
+	rec := performBotAPIRequest(t, h, bots.profile, "setChatMenuButton", `{
+		"chat_id": 2001,
+		"menu_button": {"type":"web_app","text":"Open","web_app":{"url":"https://example.test/app"}}
+	}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("set status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = performBotAPIRequest(t, h, bots.profile, "getChatMenuButton", `{"chat_id":2001}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"https://example.test/app"`) {
+		t.Fatalf("override get status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = performBotAPIRequest(t, h, bots.profile, "getChatMenuButton", `{}`)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `"https://example.test/app"`) {
+		t.Fatalf("global get status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = performBotAPIRequest(t, h, bots.profile, "getChatMenuButton", `{"chat_id":-1000000003001}`)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "CHAT_ID_INVALID") {
+		t.Fatalf("channel chat_id status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	bots.menuUserErr = 9999
+	rec = performBotAPIRequest(t, h, bots.profile, "getChatMenuButton", `{"chat_id":9999}`)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "CHAT_ID_INVALID") {
+		t.Fatalf("unknown user chat_id status=%d body=%s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -371,7 +454,7 @@ func TestEphemeralReplyProjectionContainsValidOneLevelTarget(t *testing.T) {
 		Date: 1_900_000_001, ReplyToEphemeralID: target.ID,
 		Content: domain.EphemeralContent{Message: "answer"}, BotAPIReply: &target,
 	}
-	projected, ok := apiEphemeralMessage(message, []domain.User{{ID: 1001, Bot: true}, {ID: 2001}}, []domain.Channel{{ID: 3001, Title: "Group", Megagroup: true}})
+	projected, ok := apiEphemeralMessage(1001, message, []domain.User{{ID: 1001, Bot: true}, {ID: 2001}}, []domain.Channel{{ID: 3001, Title: "Group", Megagroup: true}})
 	if !ok {
 		t.Fatal("reply was not projectable")
 	}
@@ -393,8 +476,8 @@ func TestEphemeralSendMethodsRouteAllOfficialMediaKinds(t *testing.T) {
 	}
 	h := (&handler{bots: bots, gateway: gateway}).routes()
 	chatID := int64(-1000000003001)
-	documentID := encodeBotAPIFileID("doc:7001")
-	photoID := encodeBotAPIFileID("photo:7002:m")
+	documentID := encodeBotAPIFileID(1001, "doc:7001")
+	photoID := encodeBotAPIFileID(1001, "photo:7002:m")
 	tests := []struct {
 		method string
 		kind   string
@@ -456,7 +539,7 @@ func TestEphemeralSendRejectsOfficiallyUnsupportedMediaURLs(t *testing.T) {
 	bots := &fakeBotAPIBots{profile: domain.BotProfile{BotUserID: 1001, TokenSecret: "secret"}}
 	gateway := &fakeBotAPIGateway{}
 	h := (&handler{bots: bots, gateway: gateway}).routes()
-	photoID := encodeBotAPIFileID("photo:7002:m")
+	photoID := encodeBotAPIFileID(1001, "photo:7002:m")
 
 	tests := []struct {
 		method string
@@ -502,7 +585,7 @@ func TestEphemeralCallbackReplyEditAndDeleteContracts(t *testing.T) {
 		t.Fatalf("reply send status=%d body=%s input=%+v", rec.Code, rec.Body.String(), gateway.ephemeralSends[1])
 	}
 
-	photoID := encodeBotAPIFileID("photo:7002:m")
+	photoID := encodeBotAPIFileID(1001, "photo:7002:m")
 	media, _ := json.Marshal(map[string]any{"type": "photo", "media": photoID, "caption": "new"})
 	edits := []struct {
 		method string
@@ -943,6 +1026,34 @@ func TestDeleteWebhookDropsPendingAndWebhookInfoReportsCount(t *testing.T) {
 	}
 }
 
+func TestWebhookChangesWaitForInFlightDelivery(t *testing.T) {
+	for _, method := range []string{"deleteWebhook", "setWebhook"} {
+		t.Run(method, func(t *testing.T) {
+			bots := &fakeBotAPIBots{profile: domain.BotProfile{BotUserID: 1001, TokenSecret: "secret"}}
+			gateway := &fakeBotAPIGateway{webhookFound: true, webhook: domain.BotAPIWebhook{BotUserID: 1001, URL: "https://bot.example.test/hook"}, webhookLeaseBusy: 3}
+			h := (&handler{bots: bots, gateway: gateway}).routes()
+			res := performBotAPIRequest(t, h, bots.profile, method, `{"url":"https://bot.example.test/new"}`)
+			if res.Code != http.StatusOK || gateway.webhookLeaseAttempts != 4 {
+				t.Fatalf("%s status=%d body=%s attempts=%d, want 200 after the delivery releases the lease",
+					method, res.Code, res.Body.String(), gateway.webhookLeaseAttempts)
+			}
+		})
+	}
+}
+
+func TestWebhookChangesConflictWhenDeliveryNeverReleases(t *testing.T) {
+	previous := webhookLeaseWait
+	webhookLeaseWait = 100 * time.Millisecond
+	defer func() { webhookLeaseWait = previous }()
+	bots := &fakeBotAPIBots{profile: domain.BotProfile{BotUserID: 1001, TokenSecret: "secret"}}
+	gateway := &fakeBotAPIGateway{webhookFound: true, webhook: domain.BotAPIWebhook{BotUserID: 1001, URL: "https://bot.example.test/hook"}, webhookLeaseBusy: -1}
+	h := (&handler{bots: bots, gateway: gateway}).routes()
+	res := performBotAPIRequest(t, h, bots.profile, "deleteWebhook", `{}`)
+	if res.Code != http.StatusConflict || gateway.webhookLeaseAttempts < 2 {
+		t.Fatalf("deleteWebhook status=%d body=%s attempts=%d, want 409 after retrying", res.Code, res.Body.String(), gateway.webhookLeaseAttempts)
+	}
+}
+
 func TestSetWebhookPersistsConfigReportsInfoAndConflictsWithPolling(t *testing.T) {
 	bots := &fakeBotAPIBots{profile: domain.BotProfile{BotUserID: 1001, TokenSecret: "secret"}}
 	gateway := &fakeBotAPIGateway{pendingCount: 3}
@@ -1111,7 +1222,7 @@ func TestSendDocumentMultipartParsesFileAndCaption(t *testing.T) {
 func TestEditDeleteCallbackAndFileEndpoints(t *testing.T) {
 	bots := &fakeBotAPIBots{profile: domain.BotProfile{BotUserID: 1001, TokenSecret: "secret"}}
 	locationKey := "doc:42"
-	fileID := encodeBotAPIFileID(locationKey)
+	fileID := encodeBotAPIFileID(1001, locationKey)
 	gateway := &fakeBotAPIGateway{
 		self: domain.User{ID: 1001, FirstName: "Echo", Username: "echo_bot", Bot: true},
 		editMessage: domain.Message{
@@ -1155,15 +1266,18 @@ func TestEditDeleteCallbackAndFileEndpoints(t *testing.T) {
 	var fileResp struct {
 		OK     bool `json:"ok"`
 		Result struct {
-			FileID   string `json:"file_id"`
-			FilePath string `json:"file_path"`
-			FileSize int64  `json:"file_size"`
+			FileID       string `json:"file_id"`
+			FileUniqueID string `json:"file_unique_id"`
+			FilePath     string `json:"file_path"`
+			FileSize     int64  `json:"file_size"`
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(file.Body.Bytes(), &fileResp); err != nil {
 		t.Fatalf("decode getFile: %v", err)
 	}
-	if !fileResp.OK || fileResp.Result.FileID != fileID || fileResp.Result.FilePath != fileID || fileResp.Result.FileSize != int64(len("hello file")) || gateway.fileLocationKey != locationKey {
+	if !fileResp.OK || fileResp.Result.FileID != fileID || fileResp.Result.FileUniqueID != botAPIFileUniqueID(locationKey) ||
+		fileResp.Result.FileUniqueID == fileResp.Result.FileID || fileResp.Result.FilePath != fileID ||
+		fileResp.Result.FileSize != int64(len("hello file")) || gateway.fileLocationKey != locationKey {
 		t.Fatalf("getFile response = %s gateway=%#v", file.Body.String(), gateway)
 	}
 
@@ -1173,6 +1287,48 @@ func TestEditDeleteCallbackAndFileEndpoints(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || rec.Body.String() != "hello file" || rec.Header().Get("Content-Type") != "text/plain" {
 		t.Fatalf("download status=%d content-type=%q body=%q", rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
+	}
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" || rec.Header().Get("Content-Disposition") != "attachment" {
+		t.Fatalf("download active-content headers = X-Content-Type-Options %q Content-Disposition %q",
+			rec.Header().Get("X-Content-Type-Options"), rec.Header().Get("Content-Disposition"))
+	}
+}
+
+func TestBotAPIFileIDRejectsForgedAndCrossBotTokens(t *testing.T) {
+	fileID := encodeBotAPIFileID(1001, "doc:42")
+	if key, ok := decodeBotAPIFileID(fileID, 1001); !ok || key != "doc:42" {
+		t.Fatalf("own file_id decode = %q ok=%v", key, ok)
+	}
+	if _, ok := decodeBotAPIFileID(fileID, 2002); ok {
+		t.Fatal("file_id issued to one bot decoded for another bot")
+	}
+	forged := encodeBotAPIFileID(1001, "doc:42")
+	data, _ := base64.RawURLEncoding.DecodeString(forged)
+	data[len(data)-1] ^= 0x01
+	if _, ok := decodeBotAPIFileID(base64.RawURLEncoding.EncodeToString(data), 1001); ok {
+		t.Fatal("tampered file_id decoded")
+	}
+}
+
+func TestBotAPIFileUniqueIDStableAcrossBots(t *testing.T) {
+	const locationKey = "doc:42"
+	uniqueA := botAPIFileUniqueID(locationKey)
+	fileA := encodeBotAPIFileID(1001, locationKey)
+	fileB := encodeBotAPIFileID(2002, locationKey)
+	if uniqueA == "" || uniqueA == fileA || uniqueA != botAPIFileUniqueID(locationKey) {
+		t.Fatalf("file_unique_id %q is not stable/independent from file_id %q", uniqueA, fileA)
+	}
+	if fileA == fileB {
+		t.Fatal("file_id is not bound to the issuing bot")
+	}
+	doc := domain.Document{ID: 42, MimeType: "text/plain"}
+	projectedA := apiDocument(1001, doc)
+	projectedB := apiDocument(2002, doc)
+	if projectedA["file_id"] == projectedB["file_id"] {
+		t.Fatalf("apiDocument file_id is not bot-bound: %#v", projectedA["file_id"])
+	}
+	if projectedA["file_unique_id"] != uniqueA || projectedB["file_unique_id"] != uniqueA {
+		t.Fatalf("apiDocument file_unique_id = %#v / %#v, want %q", projectedA["file_unique_id"], projectedB["file_unique_id"], uniqueA)
 	}
 }
 
@@ -1198,7 +1354,7 @@ func TestAPIMessageProjectsMediaCaptionAndFileID(t *testing.T) {
 			},
 		},
 	}
-	projected := apiMessage(msg, []domain.User{{ID: 2001, FirstName: "Alice"}})
+	projected := apiMessage(1001, msg, []domain.User{{ID: 2001, FirstName: "Alice"}})
 	if _, hasText := projected["text"]; hasText {
 		t.Fatalf("media message has text field: %#v", projected)
 	}
@@ -1213,11 +1369,53 @@ func TestAPIMessageProjectsMediaCaptionAndFileID(t *testing.T) {
 		t.Fatalf("document = %#v", projected["document"])
 	}
 	fileID, _ := document["file_id"].(string)
-	if locationKey, ok := decodeBotAPIFileID(fileID); !ok || locationKey != "doc:42" {
+	if locationKey, ok := decodeBotAPIFileID(fileID, 1001); !ok || locationKey != "doc:42" {
 		t.Fatalf("file_id %q decodes to %q ok=%v", fileID, locationKey, ok)
 	}
 	if document["file_name"] != "note.txt" || document["mime_type"] != "text/plain" {
 		t.Fatalf("document = %#v", document)
+	}
+}
+
+// A bot API update event's media file_id is bound to the bot receiving the
+// update (event.UserID), not to the message author or another bot.
+func TestAPIUpdateBindsMediaFileIDToReceivingBot(t *testing.T) {
+	item, kind, ok := apiUpdate(domain.UpdateEvent{
+		Type:           domain.UpdateEventNewMessage,
+		BotAPIUpdateID: 77,
+		UserID:         1001,
+		Message: domain.Message{
+			ID:          8,
+			OwnerUserID: 2001,
+			Peer:        domain.Peer{Type: domain.PeerTypeUser, ID: 1001},
+			From:        domain.Peer{Type: domain.PeerTypeUser, ID: 2001},
+			Date:        1700000009,
+			Media: &domain.MessageMedia{
+				Kind: domain.MessageMediaKindPhoto,
+				Photo: &domain.Photo{
+					ID: 7002, DCID: 2,
+					Sizes: []domain.PhotoSize{{Kind: domain.PhotoSizeKindDefault, Type: "m", W: 320, H: 240}},
+				},
+			},
+		},
+	})
+	if !ok || kind != "message" {
+		t.Fatalf("apiUpdate ok=%v kind=%q item=%#v", ok, kind, item)
+	}
+	message := item["message"].(map[string]any)
+	sizes, ok := message["photo"].([]map[string]any)
+	if !ok || len(sizes) != 1 {
+		t.Fatalf("photo sizes = %#v", message["photo"])
+	}
+	fileID, _ := sizes[0]["file_id"].(string)
+	if fileID == "" {
+		t.Fatalf("photo update has no file_id: %#v", sizes[0])
+	}
+	if locationKey, ok := decodeBotAPIFileID(fileID, 1001); !ok || locationKey != "photo:7002:m" {
+		t.Fatalf("update file_id %q decodes for bot 1001 to %q ok=%v", fileID, locationKey, ok)
+	}
+	if _, ok := decodeBotAPIFileID(fileID, 2002); ok {
+		t.Fatal("update file_id decoded for a different bot")
 	}
 }
 
@@ -1269,7 +1467,7 @@ func TestAPIMessageProjectsReplyKeyboardResponses(t *testing.T) {
 		msg.Media = &domain.MessageMedia{Kind: domain.MessageMediaKindContact, Contact: &domain.MessageContact{
 			PhoneNumber: "+12025550123", FirstName: "Alice", LastName: "Example", Vcard: "VCARD", UserID: 2001,
 		}}
-		contact := apiMessage(msg, nil)["contact"].(map[string]any)
+		contact := apiMessage(1001, msg, nil)["contact"].(map[string]any)
 		if contact["phone_number"] != "+12025550123" || contact["user_id"] != int64(2001) {
 			t.Fatalf("contact=%#v", contact)
 		}
@@ -1277,14 +1475,14 @@ func TestAPIMessageProjectsReplyKeyboardResponses(t *testing.T) {
 	t.Run("locations", func(t *testing.T) {
 		msg := base
 		msg.Media = &domain.MessageMedia{Kind: domain.MessageMediaKindGeo, Geo: &domain.MessageGeoPoint{Lat: 1.5, Long: 2.5, AccuracyRadius: 7}}
-		location := apiMessage(msg, nil)["location"].(map[string]any)
+		location := apiMessage(1001, msg, nil)["location"].(map[string]any)
 		if location["latitude"] != 1.5 || location["horizontal_accuracy"] != float64(7) {
 			t.Fatalf("location=%#v", location)
 		}
 		msg.Media = &domain.MessageMedia{Kind: domain.MessageMediaKindGeoLive, GeoLive: &domain.MessageGeoLive{
 			Geo: domain.MessageGeoPoint{Lat: 3.5, Long: 4.5}, Period: 60, Heading: 90, ProximityNotificationRadius: 25,
 		}}
-		location = apiMessage(msg, nil)["location"].(map[string]any)
+		location = apiMessage(1001, msg, nil)["location"].(map[string]any)
 		if location["live_period"] != 60 || location["heading"] != 90 || location["proximity_alert_radius"] != 25 {
 			t.Fatalf("live location=%#v", location)
 		}
@@ -1295,7 +1493,7 @@ func TestAPIMessageProjectsReplyKeyboardResponses(t *testing.T) {
 			Geo: domain.MessageGeoPoint{Lat: 1, Long: 2}, Title: "Cafe", Address: "Main St",
 			Provider: "foursquare", VenueID: "place-1", VenueType: "food/cafe",
 		}}
-		venue := apiMessage(msg, nil)["venue"].(map[string]any)
+		venue := apiMessage(1001, msg, nil)["venue"].(map[string]any)
 		if venue["title"] != "Cafe" || venue["foursquare_id"] != "place-1" {
 			t.Fatalf("venue=%#v", venue)
 		}
@@ -1309,7 +1507,7 @@ func TestAPIMessageProjectsReplyKeyboardResponses(t *testing.T) {
 				{Option: []byte{1}, Voters: 1}, {Option: []byte{2}, Voters: 2, Correct: true},
 			}, Solution: "Because B"},
 		}}
-		poll := apiMessage(msg, nil)["poll"].(map[string]any)
+		poll := apiMessage(1001, msg, nil)["poll"].(map[string]any)
 		options := poll["options"].([]map[string]any)
 		correct := poll["correct_option_ids"].([]int)
 		if poll["id"] != "77" || poll["type"] != "quiz" || poll["allows_revoting"] != false ||
@@ -1323,7 +1521,7 @@ func TestAPIMessageProjectsReplyKeyboardResponses(t *testing.T) {
 			Kind:        domain.MessageServiceActionWebViewDataSent,
 			WebViewData: &domain.MessageWebViewDataAction{ButtonText: "Open", Data: `{"ok":true}`},
 		}}
-		data := apiMessage(msg, nil)["web_app_data"].(map[string]any)
+		data := apiMessage(1001, msg, nil)["web_app_data"].(map[string]any)
 		if data["button_text"] != "Open" || data["data"] != `{"ok":true}` {
 			t.Fatalf("web_app_data=%#v", data)
 		}
@@ -1343,7 +1541,7 @@ func TestAPIMessageProjectsReplyKeyboardResponses(t *testing.T) {
 				NameRequested: true, UsernameRequested: true, PhotoRequested: true,
 			},
 		}}
-		projected := apiMessage(msg, nil)
+		projected := apiMessage(1001, msg, nil)
 		usersShared := projected["users_shared"].(map[string]any)
 		sharedUsers := usersShared["users"].([]map[string]any)
 		if usersShared["request_id"] != 42 || sharedUsers[0]["user_id"] != int64(3001) || sharedUsers[0]["username"] != "shared_user" || len(sharedUsers[0]["photo"].([]map[string]any)) != 1 {
@@ -1353,7 +1551,7 @@ func TestAPIMessageProjectsReplyKeyboardResponses(t *testing.T) {
 		msg.Media.ServiceAction.RequestedPeer.Details = []domain.MessageRequestedPeerDetails{{
 			Peer: domain.Peer{Type: domain.PeerTypeChannel, ID: 55}, Title: "Shared Chat", Username: "shared_chat",
 		}}
-		projected = apiMessage(msg, nil)
+		projected = apiMessage(1001, msg, nil)
 		chatShared := projected["chat_shared"].(map[string]any)
 		if chatShared["request_id"] != 42 || chatShared["chat_id"] != int64(-1000000000055) || chatShared["title"] != "Shared Chat" {
 			t.Fatalf("chat_shared=%#v", chatShared)
@@ -1378,8 +1576,16 @@ type apiResponse struct {
 }
 
 type fakeBotAPIBots struct {
-	profile  domain.BotProfile
-	commands []domain.BotCommand
+	profile      domain.BotProfile
+	commands     []domain.BotCommand
+	commandScope map[domain.BotCommandScope][]domain.BotCommand
+	menuButton   domain.BotMenuButton
+	menuOverride map[int64]domain.BotMenuButton
+	adminRights  map[bool]domain.ChannelAdminRights
+	menuUserErr  int64
+	name         string
+	about        string
+	description  string
 }
 
 func (f *fakeBotAPIBots) BotInfo(context.Context, int64) (domain.BotProfile, bool, error) {
@@ -1395,16 +1601,108 @@ func (f *fakeBotAPIBots) GetBotCommands(context.Context, int64) ([]domain.BotCom
 	return append([]domain.BotCommand(nil), f.commands...), nil
 }
 
-func (f *fakeBotAPIBots) SetBotMenuButton(context.Context, int64, domain.BotMenuButton) (int, error) {
-	return 0, nil
+func (f *fakeBotAPIBots) SetBotCommandsForScope(_ context.Context, _ int64, scope domain.BotCommandScope, commands []domain.BotCommand) (int, error) {
+	normalized, ok := domain.NormalizeBotCommandScope(scope)
+	if !ok {
+		return 0, domain.ErrBotCommandInvalid
+	}
+	if normalized.IsDefault() {
+		return f.SetBotCommands(context.Background(), 0, commands)
+	}
+	if f.commandScope == nil {
+		f.commandScope = map[domain.BotCommandScope][]domain.BotCommand{}
+	}
+	if len(commands) == 0 {
+		delete(f.commandScope, normalized)
+	} else {
+		f.commandScope[normalized] = append([]domain.BotCommand(nil), commands...)
+	}
+	return 2, nil
+}
+
+func (f *fakeBotAPIBots) GetBotCommandsForScope(_ context.Context, _ int64, scope domain.BotCommandScope) ([]domain.BotCommand, error) {
+	normalized, ok := domain.NormalizeBotCommandScope(scope)
+	if !ok {
+		return nil, domain.ErrBotCommandInvalid
+	}
+	if normalized.IsDefault() {
+		return append([]domain.BotCommand(nil), f.commands...), nil
+	}
+	return append([]domain.BotCommand(nil), f.commandScope[normalized]...), nil
+}
+
+func (f *fakeBotAPIBots) SetBotMenuButton(_ context.Context, _ int64, button domain.BotMenuButton) (int, error) {
+	f.menuButton = button
+	return 1, nil
 }
 
 func (f *fakeBotAPIBots) GetBotMenuButton(context.Context, int64) (domain.BotMenuButton, error) {
-	return domain.BotMenuButton{Type: domain.BotMenuButtonDefault}, nil
+	if f.menuButton.Type == 0 && f.menuButton.Text == "" && f.menuButton.URL == "" {
+		return domain.BotMenuButton{Type: domain.BotMenuButtonDefault}, nil
+	}
+	return f.menuButton, nil
+}
+
+func (f *fakeBotAPIBots) SetBotMenuButtonForUser(_ context.Context, _ int64, userID int64, button domain.BotMenuButton) (int, error) {
+	if userID <= 0 {
+		return 0, domain.ErrBotMenuButtonInvalid
+	}
+	if f.menuOverride == nil {
+		f.menuOverride = map[int64]domain.BotMenuButton{}
+	}
+	f.menuOverride[userID] = button
+	return 2, nil
+}
+
+func (f *fakeBotAPIBots) GetBotMenuButtonForUser(ctx context.Context, botUserID, userID int64) (domain.BotMenuButton, error) {
+	if f.menuUserErr != 0 && userID == f.menuUserErr {
+		return domain.BotMenuButton{}, domain.ErrBotMenuButtonUserInvalid
+	}
+	if button, ok := f.menuOverride[userID]; ok {
+		return button, nil
+	}
+	return f.GetBotMenuButton(ctx, botUserID)
 }
 
 func (f *fakeBotAPIBots) BotEmojiStatusPermission(context.Context, int64, int64) (bool, error) {
 	return true, nil
+}
+
+func (f *fakeBotAPIBots) SetBotDefaultAdminRights(_ context.Context, _ int64, forChannels bool, rights domain.ChannelAdminRights) error {
+	if f.adminRights == nil {
+		f.adminRights = map[bool]domain.ChannelAdminRights{}
+	}
+	f.adminRights[forChannels] = rights
+	return nil
+}
+
+func (f *fakeBotAPIBots) GetBotDefaultAdminRights(_ context.Context, _ int64, forChannels bool) (domain.ChannelAdminRights, bool, error) {
+	rights, ok := f.adminRights[forChannels]
+	return rights, ok, nil
+}
+
+func (f *fakeBotAPIBots) GetBotInfo(context.Context, int64) (string, string, string, error) {
+	return f.name, f.about, f.description, nil
+}
+
+func (f *fakeBotAPIBots) SetBotInfo(_ context.Context, _ int64, upd domain.BotInfoUpdate) (int, error) {
+	if upd.SetName {
+		upd.Name = strings.TrimSpace(upd.Name)
+		if upd.Name == "" || utf8.RuneCountInString(upd.Name) > domain.MaxBotNameLength {
+			return 0, domain.ErrBotInfoInvalid
+		}
+		f.name = upd.Name
+	}
+	if upd.SetAbout {
+		f.about = upd.About
+	}
+	if upd.SetDescription {
+		if utf8.RuneCountInString(upd.Description) > domain.MaxBotDescriptionLen {
+			return 0, domain.ErrBotInfoInvalid
+		}
+		f.description = upd.Description
+	}
+	return 1, nil
 }
 
 type fakeWebAppService struct {
@@ -1440,7 +1738,11 @@ func (f *fakeWebAppService) SavePreparedInlineMessageFromBotAPI(_ context.Contex
 }
 
 type fakeBotAPIGateway struct {
-	self domain.User
+	availableGifts    []domain.StarGift
+	availableGiftsErr error
+	starGiftCalled    bool
+	starGiftErr       error
+	self              domain.User
 
 	updates      []domain.UpdateEvent
 	updateBotID  int64
@@ -1496,10 +1798,77 @@ type fakeBotAPIGateway struct {
 	ephemeralEdits           []domain.BotAPIEphemeralEditInput
 	ephemeralDeleteCalled    bool
 	ephemeralDeleteMessageID int
+	profilePhotos            []domain.Photo
+	profilePhotosTotal       int
+	profilePhotosUserID      int64
+	profilePhotosOffset      int
+	profilePhotosLimit       int
+	profilePhotosCalled      bool
+	premiumGiftCalled        bool
+	premiumGiftBotID         int64
+	premiumGiftUserID        int64
+	premiumGiftMonths        int
+	premiumGiftStars         int64
+	premiumGiftMessage       domain.PremiumGiftMessage
+	premiumGiftRequestID     string
+	premiumGiftResult        bool
+	starGiftResult           bool
+	starGiftBotID            int64
+	starGiftID               int64
+	starGiftUserID           int64
+	starGiftChatID           int64
+	starGiftPayForUpgrade    bool
+	starGiftMessage          domain.PremiumGiftMessage
+	starGiftRequestID        string
+	// webhookLeaseBusy fails that many lease attempts first (a running delivery); -1 never frees it.
+	webhookLeaseBusy     int
+	webhookLeaseAttempts int
+}
+
+func (f *fakeBotAPIGateway) BotAPIGiftPremiumSubscription(
+	_ context.Context,
+	botID, userID int64,
+	monthCount int,
+	starCount int64,
+	message domain.PremiumGiftMessage,
+	requestID string,
+) (bool, error) {
+	f.premiumGiftCalled = true
+	f.premiumGiftBotID = botID
+	f.premiumGiftUserID = userID
+	f.premiumGiftMonths = monthCount
+	f.premiumGiftStars = starCount
+	f.premiumGiftMessage = message
+	f.premiumGiftRequestID = requestID
+	return f.premiumGiftResult, nil
+}
+
+func (f *fakeBotAPIGateway) BotAPIAvailableGifts(context.Context) ([]domain.StarGift, error) {
+	return f.availableGifts, f.availableGiftsErr
+}
+
+func (f *fakeBotAPIGateway) BotAPISendStarGift(_ context.Context, botID, giftID, userID, chatID int64, payForUpgrade bool, message domain.PremiumGiftMessage, requestID string) (bool, error) {
+	f.starGiftCalled = true
+	f.starGiftBotID = botID
+	f.starGiftID = giftID
+	f.starGiftUserID = userID
+	f.starGiftChatID = chatID
+	f.starGiftPayForUpgrade = payForUpgrade
+	f.starGiftMessage = message
+	f.starGiftRequestID = requestID
+	return f.starGiftResult, f.starGiftErr
 }
 
 func (f *fakeBotAPIGateway) BotAPISelf(context.Context, int64) (domain.User, error) {
 	return f.self, nil
+}
+
+func (f *fakeBotAPIGateway) BotAPIGetUserProfilePhotos(_ context.Context, botID, userID int64, offset, limit int) ([]domain.Photo, int, error) {
+	f.profilePhotosCalled = true
+	f.profilePhotosUserID = userID
+	f.profilePhotosOffset = offset
+	f.profilePhotosLimit = limit
+	return append([]domain.Photo(nil), f.profilePhotos...), f.profilePhotosTotal, nil
 }
 
 func (f *fakeBotAPIGateway) BotAPIUpdates(_ context.Context, botID int64, offset int64) ([]domain.UpdateEvent, error) {
@@ -1547,6 +1916,10 @@ func (f *fakeBotAPIGateway) ListDueBotAPIWebhooks(context.Context, int) ([]domai
 }
 
 func (f *fakeBotAPIGateway) AcquireBotAPIWebhookLease(context.Context, int64, string, time.Duration) (bool, error) {
+	f.webhookLeaseAttempts++
+	if f.webhookLeaseBusy < 0 || f.webhookLeaseAttempts <= f.webhookLeaseBusy {
+		return false, nil
+	}
 	return true, nil
 }
 

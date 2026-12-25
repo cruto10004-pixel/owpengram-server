@@ -1,6 +1,12 @@
 # telesrv configuration reference
 
-This document describes every setting loaded by `internal/config`. Defaults and validation behavior in `internal/config/config.go` are authoritative. All settings require a process restart; telesrv does not hot-reload configuration.
+> Status: operation.
+> Scope: Configuration reference.
+
+
+Chinese version: [configuration.zh-CN.md](configuration.zh-CN.md)
+
+This document describes every setting loaded by `internal/config`. Defaults and validation behavior in `internal/config/config.go` are authoritative. Most settings still require a process restart. With the [Configuration Center](configuration-center.md), a setting's registry `Reload` class decides how a change is applied: `Hot` swaps the value into the running process on the next access (for example `TELESRV_LOG_LEVEL`), `Rebuild` swaps it and rebuilds the affected resource, and `Restart` is persisted but only takes effect after a restart.
 
 ## 1. Loading, syntax, and precedence
 
@@ -12,18 +18,33 @@ This document describes every setting loaded by `internal/config`. Defaults and 
 - Invalid integer, float, boolean, or duration text falls back to the code default. URL, app-scheme, app-name, and login-email dependency validation fails startup instead.
 - Never commit real passwords, tokens, private DSNs, or TURN secrets. Prefer a secret manager or protected service environment in production.
 
+At startup, when `<config file>.example` is available, the server reports template keys absent from both the config file and process environment at INFO and file keys absent from the template at WARN. The report contains key names only and never writes configuration files. A missing template skips this advisory comparison.
+
+### Profile moderation warnings
+
+| Setting | Type / code default | Description |
+|---|---|---|
+| `TELESRV_SCAM_WARNING` | string / built-in English fraud warning | Prefix for SCAM peers in readable user/channel About fields and non-member invite previews. Empty or whitespace selects the built-in text. |
+| `TELESRV_FAKE_WARNING` | string / built-in English impersonation warning | Equivalent prefix for FAKE peers. SCAM takes precedence if both flags are present. |
+
+About privacy hides the entire user About projection, including the warning. A user's own view and channel creators/admins with ChangeInfo receive the stored description used by the editor. Warning text is never persisted or stripped from author input; flag badges remain available to clients. Changes require restart.
+
 ## 2. MTProto listener, transport, and resource budgets
 
 | Setting | Type / code default | Description and constraints |
 |---|---|---|
-| `TELESRV_LISTEN` | string / `0.0.0.0:2398` | MTProto TCP listen address. Must match the address/port reachable by patched clients. |
-| `TELESRV_ADVERTISE_IP` | string / `127.0.0.1` | Client-reachable server IP used by media/call fallbacks. The current static Desktop DC patch does not derive its MTProto endpoint from this value. |
+| `TELESRV_LISTEN` | string / `0.0.0.0:2398` | MTProto TCP listen address. Must match the address/port reachable by patched clients. `.env.example` uses `127.0.0.1:2398` so its local-development default stays loopback-only; change it explicitly for LAN/public clients. |
+| `TELESRV_TRUSTED_PROXY_CIDRS` | comma-separated CIDRs / empty | Extra reverse-proxy CIDRs trusted to supply `X-Real-IP`/`X-Forwarded-For` to the admin panel login rate limiter, CustomFragment and Gift Claim. Loopback is always trusted; add the proxy address when nginx runs in another container or host. Untrusted peers never have forwarding headers honored. |
+| `TELESRV_ADVERTISE_IP` | string / `127.0.0.1` | Client-reachable server IP written to `help.getConfig.DCOptions` and used by media/call fallbacks. The loopback default is only safe for pure local TDesktop validation; Android, LAN, and remote validation must set the host LAN/public IP explicitly. On Windows, prefer `scripts\restart-local-server.ps1 -Listen 0.0.0.0:2398 -AdvertiseIP <client-reachable-ip>` so a manual `Start-Process` launch cannot drop the environment. |
 | `TELESRV_RSA_KEY` | path / `data/server_rsa.pem` | MTProto RSA private key. Generated when missing. Treat the file as a secret and keep it stable across restarts. |
 | `TELESRV_DC` | int / `2` | Canonical server DC ID used in server-originated configuration and media/DC metadata. It does not partition key-exchange state on the current single backend. |
 | `TELESRV_DEFAULT_COUNTRY_CODE` | ISO alpha-2 / `CN` | Country returned by `help.getNearestDc` for login-page preselection. Clients map `CN` to calling code `+86`, `US` to `+1`, and so on. Input is trimmed, uppercased, and validated as a country or autonomous area; malformed or unknown values fail startup. |
 | `TELESRV_STRICT_DC_CHECK` | bool / `false` | Default `false` accepts every wire int32 DC label for permanent and temporary key exchange. `true` requires permanent `dc_id == TELESRV_DC` and temporary `abs(dc_id) == TELESRV_DC`; it is only a diagnostic and does not provide multi-DC isolation. |
-| `TELESRV_WEBSOCKET_ENABLE` | bool / `true` | Enables MTProto-over-WebSocket demultiplexing on the MTProto listener. |
+| `TELESRV_CHECK_NUMBER_FORMAT` | bool / `false` | Login identity format policy. Default `false` canonicalizes numbers described by the country numbering plan and also accepts 4-32 digit nonzero-leading identities outside that plan (including short or unassigned ranges and unknown calling codes). `true` additionally requires ordinary numbers to pass assigned-range validation. Both modes reject leading trunk zeroes, retain the independent 7-15 digit virtual `+888` rule, and forbid login as reserved `+42777`. Use the same setting in server and Admin. Changing to strict mode can make previously accepted identities unavailable for phone-based operations; it does not rewrite stored numbers. |
+| `TELESRV_WEBSOCKET_ENABLE` | bool / `true` | Enables MTProto-over-WebSocket demultiplexing on the MTProto listener. The same HTTP side also serves the public `GET /owpengram/server-info` (RSA public key, home DC, Server identity name/description, `has_icon`) and `GET /owpengram/server-icon`, so OwpenGram-family clients can fill in "Add server" from `host:port`; with `false` both answer nothing. |
 | `TELESRV_WEBSOCKET_ALLOWED_ORIGINS` | list / `http://localhost:1234,http://127.0.0.1:1234` | Browser WebSocket origin allow-list. `*` is for temporary debugging only. |
+| `TELESRV_STATS_TOKEN_SECRET` | string / empty | HMAC secret for signed statistics zoom/async graph tokens. Set the same value on every instance so tokens issued by one node validate on another; empty uses a per-process random key (single-instance use only). |
+| `TELESRV_CONTACT_TOKEN_SECRET` | string / empty | HMAC secret for signed `contacts.exportContactToken` landing URLs. Set the same value on every instance so links issued by one node validate on another; empty uses a per-process random key (single-instance use only). |
 | `TELESRV_MTPROTO_MAX_CONNECTIONS` | int / `200000` | Global physical connection admission limit. Negative disables this gate. |
 | `TELESRV_MTPROTO_MAX_CONNECTIONS_PER_IP` | int / `4096` | Per-source-IP physical connection limit. Negative disables this gate. |
 | `TELESRV_MTPROTO_MAX_CONCURRENT_HANDSHAKES` | int / `256` | Concurrent expensive RSA/DH handshakes. Negative disables this gate. |
@@ -55,7 +76,9 @@ Retained typed graphs remain charged to the RPC scheduler budget above.
 | Setting | Type / code default | Description and constraints |
 |---|---|---|
 | `TELESRV_DEBUG_ADDR` | nullable address / `127.0.0.1:6060` | pprof/debug listener. Empty disables it. Keep loopback-only; use an SSH tunnel for production profiling. |
-| `TELESRV_BOT_API_ADDR` | nullable address / empty | Minimal HTTP Bot API listener. Empty disables it. It shares MTProto app/store facts. `setWebhook` accepts any valid `http://` or `https://` host/IP and port in `1..65535`. |
+| `TELESRV_BOT_API_ADDR` | nullable address / empty | Minimal HTTP Bot API listener. Empty disables it. It shares MTProto app/store facts. `setWebhook` accepts valid `http://` or `https://` URLs and ports in `1..65535`; delivery connects only to public IPs by default. |
+| `TELESRV_BOT_API_WEBHOOK_ALLOW_PRIVATE_NETWORKS` | bool / `false` | Explicit opt-in for internal webhook destinations. Grants every bot access to loopback/private services; enable only when all bots are trusted. Proxy environment variables are always ignored for webhook delivery. |
+| `TELESRV_BOT_API_PUBLIC_URL` | URL / empty | Client-reachable Bot API base URL (for example `https://api.example.com`). BotFather shows it next to a token from `/newbot` and `/token`; empty shows nothing. It does not change the listener. |
 | `TELESRV_ADMIN_API_ADDR` | nullable address / empty | In-process Admin write API listener. Empty disables it; production should bind loopback. |
 | `TELESRV_ADMIN_API_TOKEN` | secret string / empty | Admin API bearer token. Required when the Admin API is enabled and must match the Admin UI token configuration. |
 | `TELESRV_ADMIN_UI_ADDR` | address / `127.0.0.1:2600` | Standalone `cmd/telesrv-admin` listen address. |
@@ -66,11 +89,33 @@ Retained typed graphs remain charged to the RPC scheduler budget above.
 | `TELESRV_UPDATE_CHECK` | boolean / `true` | Lets the admin panel ask GitHub once a day for the public `releases/latest` of `owpengram/owpengram-server` and show an "Update available" link in the sidebar when it is newer than this build (the build's own release comes from `internal/version`, or `-X telesrv/internal/version.Release=ON` in release builds). One anonymous request, nothing about this server is sent, nothing is downloaded or installed. `false` means the panel never contacts GitHub. |
 | `TELESRV_ADMIN_SCOPED_TOKENS` | `name:token:perm1,perm2` entries separated by `;` / empty | Additional Admin API bearer tokens carrying a bounded permission set each, so an integration gets exactly the rights it needs instead of the unrestricted `TELESRV_ADMIN_API_TOKEN`. A token may contain neither `:` nor whitespace, every entry must list at least one permission, names and tokens must be unique, and reusing `TELESRV_ADMIN_API_TOKEN` as a scoped token is refused because it would silently widen it to every permission. Any malformed entry fails startup rather than silently granting or dropping rights. |
 | `TELESRV_PUBLIC_BASE_URL` | HTTP(S) URL / `https://telesrv.net` | Client-visible canonical public-link root. Paths are allowed; credentials, query, and fragment are rejected. Local example: `http://127.0.0.1:2401`. |
+| `TELESRV_BRAND_PRODUCT_NAME` | string / `Telesrv` | Parent product display name shared by the system account, login notices, invites, WebAuthn, built-in bots, and upstream visible-copy rewriting. Trimmed, non-empty, no control characters, at most 64 Unicode characters. |
+| `TELESRV_BRAND_PRODUCT_USERNAME` | username / `telesrv` | Public username of system account 777000. It is trimmed, loses an optional leading `@`, is normalized to lowercase, and must be a 5–32 character ASCII username starting with a letter. |
+| `TELESRV_BRAND_DESKTOP_APP_NAME` | string / `Telesrv Desktop` | Desktop/Windows name returned by `account.getAuthorizations`; same validation as the product name. |
+| `TELESRV_BRAND_ANDROID_APP_NAME` | string / `Telesrv Android` | Android name shown in authorization lists; same validation as the product name. |
+| `TELESRV_BRAND_IOS_APP_NAME` | string / `Telesrv iOS` | iOS name shown in authorization lists; same validation as the product name. |
+| `TELESRV_BRAND_MACOS_APP_NAME` | string / `Telesrv macOS` | macOS name shown in authorization lists; same validation as the product name. |
+| `TELESRV_BRAND_WEB_A_APP_NAME` | string / `Telesrv Web A` | Authorization-list name for `telegram-tt` / `weba`; durable detection tokens remain unchanged. |
+| `TELESRV_BRAND_WEB_K_APP_NAME` | string / `Telesrv Web K` | Authorization-list name for `tweb` / `webk`; durable detection tokens remain unchanged. |
+| `TELESRV_BRAND_PREMIUM_NAME` | string / `Telesrv Premium` | Product name used by Premium status and related client-visible copy; same validation as the product name. |
+| `TELESRV_BRAND_STARS_NAME` | string / `Telesrv Stars` | Product name used by Stars payment labels and related client-visible copy; same validation as the product name. |
+| `TELESRV_UPDATE_PUBLIC_URL` | nullable HTTP(S) URL / empty | Client-visible root of `cmd/telesrv-update`; advertised through `help.getConfig.autoupdate_url_prefix`. Empty disables native desktop updates. See `docs/update-service.md`. |
+| `TELESRV_UPDATE_SERVICE_URL` | nullable HTTP(S) URL / `TELESRV_UPDATE_PUBLIC_URL` | Internal update resolver used for `help.getAppUpdate`. It may be a loopback/private route; empty falls back to the public update URL. |
+| `TELESRV_UPDATE_REQUEST_TIMEOUT` | duration / `2s` | Deadline for an application-update resolve call; must be greater than zero and at most `30s`. Resolver failure returns `help.noAppUpdate`, not an RPC 500. |
 | `TELESRV_PUBLIC_APP_SCHEME` | URL scheme / `telesrv` | Automatic app-open scheme on landing pages. Must match patched client registration. `tg`, `http`, and `https` are rejected. |
 | `TELESRV_PUBLIC_APP_LINK_BASE` | nullable custom URL base / empty | Optional host-based root for multi-server clients, for example `owpg://example.com`. When set, links use `owpg://example.com/oauth`, `owpg://example.com/<username>`, and equivalent route paths. Only exact `<custom-scheme>://<host>` values are accepted; ports, paths, queries, and fragments are rejected. `TELESRV_PUBLIC_APP_SCHEME` remains an accepted legacy input. |
 | `TELESRV_PUBLIC_WEB_BASE_URL` | HTTP(S) URL / `https://weba.telesrv.net` | Web-client root used by public username pages. Same URL validation as `TELESRV_PUBLIC_BASE_URL`. |
-| `TELESRV_PUBLIC_APP_NAME` | string / `telesrv` | Public landing-page product name; trimmed, non-empty, no control characters, maximum 64 Unicode characters. |
-| `TELESRV_PUBLIC_LINK_WEB_ADDR` | nullable address / empty | Username/avatar/sticker/emoji/chatlist/collectible-gift landing pages plus the hash-only moderation appeal form. Empty disables it. Production should bind loopback behind exact nginx routes. Moderation `freeze_account` actions fail closed when this listener is disabled because telesrv cannot issue a reachable appeal URL. `.env.example` enables `127.0.0.1:2401` for development. |
+| `TELESRV_PUBLIC_APP_NAME` | string / `TELESRV_BRAND_PRODUCT_NAME` | Public landing-page product name; trimmed, non-empty, no control characters, maximum 64 Unicode characters. |
+| `TELESRV_PUBLIC_LINK_WEB_ADDR` | nullable address / empty | Username/avatar/sticker/emoji/chatlist/collectible-gift landing pages, the hash-only moderation appeal form, and short-lived unique-gift/channel-revenue confirmation pages. Empty disables the listener; moderation `freeze_account` actions, local gift export, and channel revenue withdrawal then fail closed because telesrv cannot issue a reachable confirmation URL. Public landing pages remain read-only; only exact bearer-token POST routes can commit their aggregate. Production should bind loopback behind exact nginx routes with token-route access logs disabled. `.env.example` enables `127.0.0.1:2401` for development. |
+| `TELESRV_CUSTOM` | nullable path / empty | Operator-managed directory whose `templates/` subdirectory overrides the embedded public web pages file-by-file. See [3.3 Custom public web templates](#33-custom-public-web-templates). The `--custom-path` server flag overrides this value. |
+| `TELESRV_PUBLIC_WEB_LANGUAGE` | language tag / `en` | Fallback language for the public pages when the visitor's `Accept-Language` names no supported language. Supported: `en`, `ru`, `zh` (`zh` also matches `zh-CN`/`zh-Hans`). Only server-rendered chrome is translated; user content is shown as stored. |
+| `TELESRV_MINIAPP_BOTFATHER_TOKEN` | `<93372553>:<35-char-secret>` / empty | Server-only token secret used to sign and verify the local BotFather Mini App. When set, it is written to the built-in BotFather row before RPC/Web services start; it is never rendered in HTML or returned by list APIs. |
+| `TELESRV_MINIAPP_STICKERS_TOKEN` | `<1063110917>:<35-char-secret>` / empty | Server-only token secret used to sign and verify the local Stickers Mini App. A 35-character secret is required for state-changing requests; empty keeps the app unavailable rather than accepting forgeable init data. |
+| `TELESRV_CUSTOM_FRAGMENT_ENABLE` | bool / `false` | Enable the self-hosted TON mainnet gift withdrawal flow and its CustomFragment routes. Requires the public Web listener and a configured collection/signing key. |
+| `TELESRV_CUSTOM_FRAGMENT_PUBLIC_BASE_URL` | HTTP(S) URL / `TELESRV_PUBLIC_BASE_URL` | Canonical external root for CustomFragment metadata, PNG posters, raw `.lottie.json`, and withdrawal URLs. Use a dedicated HTTPS host when native clients would otherwise classify the path as an internal app link. |
+| `TELESRV_CUSTOM_FRAGMENT_SIGNING_KEY_FILE` | path / `data/customfragment/mint-authority.key` | Ed25519 mint-authority key; keep it outside version control and stable across restarts. |
+| `TELESRV_CUSTOM_FRAGMENT_GIFT_COLLECTION` | TON basechain address / empty | Mainnet CustomFragment collection address. Required when the feature is enabled. |
+| `TELESRV_CUSTOM_FRAGMENT_ABI` | `v1` / `v2` / `v1` | Mint message set the configured collection speaks. `v1` is the legacy ABI (already-deployed collections); `v2` is gramsrv's own mint ABI, which binds the signature to the collection address. It must match the deployed collection. |
 | `TELESRV_TELEGRAM_LOGIN_ENABLE` | bool / `false` | Mount the self-hosted Telegram Login/OIDC provider on `TELESRV_PUBLIC_LINK_WEB_ADDR`. Enabling it requires that listener and all key files below. |
 | `TELESRV_TELEGRAM_LOGIN_ISSUER` | absolute origin URL / `TELESRV_PUBLIC_BASE_URL` | Exact public issuer used in discovery and tokens. HTTPS is required by default; paths, credentials, query, and fragment are rejected. The next setting permits any HTTP host/IP. |
 | `TELESRV_TELEGRAM_LOGIN_ALLOW_HTTP` | bool / `false` | When enabled, permits any valid HTTP issuer, BotFather Web origin, redirect URI, and native HTTP callback, without loopback, subnet, or port restrictions. When disabled, those Web URLs still require HTTPS. |
@@ -380,17 +425,43 @@ Run `rotate-signing` separately for RS256, ES256, or EdDSA. `rotate-code` retain
 adds a new active key. Do not edit manifests or PEM files manually, and never generate divergent
 key rings independently on different instances.
 
-## 4. PostgreSQL, files, and seed data
+### 3.3 Custom public web templates
 
-Volatile codes, rate limits, and shared update/cache state are handled in-process
-(`internal/store/memory`) -- the server is single-process by design, so this needs
-no separate service, no address, and no password to configure.
+The public pages on `TELESRV_PUBLIC_LINK_WEB_ADDR` (username/landing pages, the moderation appeal
+form, the dev checkout, withdrawal confirmations) and the BotFather/Stickers mini apps are embedded
+in the binary as `.tmpl` files. Following Forgejo's convention, a same-named `.tmpl` under
+`$TELESRV_CUSTOM/templates/` replaces one of them wholesale:
+
+```
+data/custom/templates/username-landing.tmpl
+data/custom/templates/landing.tmpl
+```
+
+A run with no custom directory behaves exactly as before. A custom template that fails to parse, or
+fails while rendering, is reported as a warning and the embedded default is served instead -- a bad
+override never takes the page down or fails startup. Start from the shipped pages:
+
+```powershell
+telesrv embedded extract --out data/custom        # write the defaults to data/custom/templates/
+telesrv embedded list                             # names available for override
+```
+
+Overrides are **unsupported**: they are plain Go `html/template` files that may change between
+releases, and upgrades can break them. Keep them in version control and diff them against a fresh
+`extract` after upgrading. The pages are anonymous (no viewer identity), so nothing an operator adds
+here is a per-user data leak -- but the same anonymity means the templates must not be treated as a
+trusted place for secrets.
+
+## 4. PostgreSQL, Redis, files, and seed data
 
 | Setting | Type / code default | Description and constraints |
 |---|---|---|
-| `TELESRV_POSTGRES_DSN` | secret DSN / `postgres://owpengram:owpengram@127.0.0.1:5432/owpengram?sslmode=disable` | Primary durable business database. Production must replace the development credentials and TLS policy. |
+| `TELESRV_POSTGRES_DSN` | secret DSN / `postgres://telesrv:telesrv@127.0.0.1:5432/telesrv_main?sslmode=disable` | Primary durable business database. Local `main` and `v2` use separate `telesrv_main` / `telesrv_v2` databases because their migration histories differ. Production must replace the development credentials and TLS policy. |
 | `TELESRV_POSTGRES_MAX_CONNS` | int / `50` | pgxpool maximum connections. `<=0` delegates to pgx defaults, which are usually too small for production outbox/RPC concurrency. |
 | `TELESRV_POSTGRES_MIN_CONNS` | int / `16` | pgxpool pre-warmed minimum connections. |
+| `TELESRV_REDIS_ADDR` | address / `127.0.0.1:6399` | Redis used for volatile codes, limits, and shared update/cache state. |
+| `TELESRV_REDIS_PASSWORD` | secret string / empty | Redis password. |
+| `TELESRV_REDIS_DB` | int / `0` | Redis logical database number. |
 | `TELESRV_LANGPACK_SEED_DIR` | path / `data/langpack` | TDesktop `.strings` language-pack seed directory. |
 | `TELESRV_BLOB_DIR` | path / `data/blobs` | Local development blob-backend root for media bytes. |
 | `TELESRV_STICKER_SEED_DIR` | path / `data/sticker-seed` | Sticker/reaction seed packages imported into documents, sticker sets, and blobs. |
@@ -404,22 +475,22 @@ The language-pack file manifest is authoritative. To add a language, place `data
 | Setting | Type / code default | Description and constraints |
 |---|---|---|
 | `TELESRV_DEV_AUTH_CODE` | sensitive string / `12345` | Fixed code used by `PHONE_CODE_DELIVERY_PROVIDER=development`; do not expose this default publicly. |
+| `TELESRV_ALLOW_INSECURE_DEVELOPMENT_AUTH` | bool / `false` | Explicitly allows the fixed development login code on a loopback listener. Refused on non-loopback listeners and in production configuration mode. `.env.example` enables it for its loopback local-development listener; use the webhook OTP provider for public deployments and never proxy or port-forward a listener that runs the fixed development code. |
+| `TELESRV_IDENTITY_DIR` | path / `data/identity` | Shared directory for the Admin-managed 777000 name, avatar, and login-code template. New code deliveries read the template override live. |
+| `TELESRV_LOGIN_CODE_MESSAGE_TEMPLATE` | text / built-in template | Default 777000 login-code message for existing accounts; the Admin override takes precedence. Include `{{code}}` exactly once; `{{server_name}}` is optional. Changes affect new deliveries, while retries restore the first message. |
 | `TELESRV_AUTH_CODE_TTL` | duration / `5m` | Login/registration/email verification code lifetime; must be positive. |
 | `TELESRV_AUTH_CODE_MAX_ATTEMPTS` | int / `5` | Maximum wrong attempts for one code/hash; must be positive. |
 | `TELESRV_PHONE_CODE_LENGTH` | int / `5` | Random SMS-code length for the `webhook` phone provider; allowed range `4..10`. |
 | `TELESRV_AUTH_CODE_PHONE_RATE_LIMIT` | int / `5` | Code issuance limit per normalized phone digest per rate window; `<=0` disables this dimension. |
 | `TELESRV_AUTH_CODE_AUTH_KEY_RATE_LIMIT` | int / `20` | Code issuance limit per raw auth key per rate window; `<=0` disables this dimension. |
 | `TELESRV_AUTH_CODE_RATE_WINDOW` | duration / `10m` | Shared window for phone and auth-key issuance limits. |
-| `TELESRV_WELCOME_MESSAGE_PHONE_TEMPLATE` | string / built-in English copy | Fallback template for the 777000 login-notification message sent on every completed phone sign-in. Supports the `{{server_name}}` placeholder. Overridden live (no restart) by the admin panel's Server Settings page when set there; this is only the fallback. |
-| `TELESRV_WELCOME_MESSAGE_EMAIL_TEMPLATE` | string / built-in English copy | Same as above, for email sign-ins. |
-| `TELESRV_LOGIN_CODE_MESSAGE_TEMPLATE` | string / built-in English copy | Fallback template for the 777000 login-code delivery message -- one template for every delivery channel (SMS or email). Must contain the `{{code}}` placeholder exactly once; also supports `{{server_name}}`. Overridden live (no restart) by the admin panel's Server Settings page when set there, which rejects a save missing `{{code}}`; this env var is only the fallback. |
-| `TELESRV_PHONE_CODE_DELIVERY_PROVIDER` | enum / `development` | `development` uses fixed codes; `webhook` generates random SMS codes for login, registration, and phone changes. Both modes first commit the same code to the durable 777000 dialog for existing accounts; Webhook is additive. |
+| `TELESRV_PHONE_CODE_DELIVERY_PROVIDER` | enum / `development` | `development` uses fixed codes only on a loopback listener with `TELESRV_ALLOW_INSECURE_DEVELOPMENT_AUTH=true`; `webhook` generates random SMS codes for login, registration, and phone changes. Both modes first commit the same code to the durable 777000 dialog for existing accounts; Webhook is additive. |
 | `TELESRV_EMAIL_CODE_DELIVERY_PROVIDER` | enum / `smtp` | Delivery implementation for login-email and email setup/change codes: `smtp` or `webhook`. Existing-account login-email codes are first mirrored to 777000; setup/change remains provider-only. |
 | `TELESRV_OTP_WEBHOOK_URL` | absolute URL / empty | Required when any provider selects `webhook`; see [otp-delivery.md](otp-delivery.md) for the fixed v1 contract. Any valid `http://` or `https://` host/IP and port is accepted; userinfo is rejected. |
 | `TELESRV_OTP_WEBHOOK_SECRET` | secret string / empty | Optional HMAC-SHA256 signing secret; enables `X-Telesrv-Signature` when non-empty. |
 | `TELESRV_OTP_WEBHOOK_TIMEOUT` | duration / `5s` | Webhook HTTP timeout; must be positive when Webhook delivery is enabled. |
 | `TELESRV_LOGIN_EMAIL_ENABLE` | bool / `false` | Enables login-email verification. SMTP settings are required only when the email provider is `smtp`. |
-| `TELESRV_LOGIN_EMAIL_REQUIRE_SETUP` | bool / `false` | Forces accounts without a login email to configure one. Requires `TELESRV_LOGIN_EMAIL_ENABLE=true`. |
+| `TELESRV_LOGIN_EMAIL_REQUIRE_SETUP` | bool / `false` | Forces new sign-up phone numbers without a login email to verify one before account creation. Existing accounts are not forced through a pre-authentication setup step; after proving phone OTP they can add a login email from the signed-in account flow. Requires `TELESRV_LOGIN_EMAIL_ENABLE=true`. |
 | `TELESRV_LOGIN_EMAIL_CODE_LENGTH` | int / `6` | Email verification-code length; allowed range `4..10`. |
 | `TELESRV_SMTP_HOST` | string / empty | SMTP server host; required when login email is enabled with the `smtp` provider. |
 | `TELESRV_SMTP_PORT` | int / `587` | SMTP port; must be `1..65535` when the SMTP provider is used. |
@@ -430,7 +501,7 @@ The language-pack file manifest is authoritative. To add a language, place `data
 | `TELESRV_SMTP_TLS` | enum / `starttls` | `starttls`, `tls`, or `none`; any other value fails startup. |
 | `TELESRV_SMTP_TIMEOUT` | duration / `10s` | SMTP operation timeout; must be positive when the SMTP provider is used. |
 | `TELESRV_PASSKEY_RP_ID` | hostname / `telesrv.net` | WebAuthn relying-party ID used for `rpIdHash`. Android Credential Manager requires alignment with hosted `assetlinks.json`. |
-| `TELESRV_PASSKEY_ALLOWED_ORIGINS` | list / empty | Allowed WebAuthn origins. Empty disables explicit origin enforcement because Android APK-key-hash origins may not be known in advance. |
+| `TELESRV_PASSKEY_ALLOWED_ORIGINS` | list / empty | Allowed WebAuthn origins, matched exactly against `clientDataJSON.origin`. Empty allows only `https://<TELESRV_PASSKEY_RP_ID>` on the default port and loopback HTTP development on port 80; Android `android:apk-key-hash:<hash>` origins must be listed explicitly. |
 
 ## 6. Maps, external media, previews, and uploads
 
@@ -438,6 +509,16 @@ The language-pack file manifest is authoritative. To add a language, place `data
 |---|---|---|
 | `TELESRV_MAPBOX_TOKEN` | secret string / empty | Mapbox Static Images access token for `upload.getWebFile` map previews. Empty uses deterministic placeholders. |
 | `TELESRV_MAPTILE_CACHE_DIR` | path / `data/maptiles` | Disk cache for fetched map thumbnails, preserving byte-stable chunk downloads and limiting quota use. |
+| `TELESRV_GEOIP_ENDPOINTS` | list / empty | Opt-in ordered failover chain resolving session IPs to country/region text for `account.getAuthorizations` and the authorization returned by QR login approval. Every entry must contain `{ip}` and use `http`/`https`. Both the code default and `.env.example` leave this empty: locations stay `Unknown` and no GeoIP request is made. Enabling it discloses session IPs to the selected providers; review their policies or use a self-hosted proxy. Private, CGNAT, documentation, benchmarking, local and reserved addresses are filtered before HTTP, including mapped IPv4. Ready-made values: `https://api.ipapi.is/?q={ip}`, `https://reallyfreegeoip.org/json/{ip}`, `https://hackmyip.com/api/lookup?ip={ip}`, `https://get.geojs.io/v1/ip/geo/{ip}.json`, `https://api.internetdata.io/{ip}`, `https://api.ip2location.io/?ip={ip}` (no key: up to 1,000 lookups a day, served from US East; a free key added as &key=... allows 50,000 lookups a month; keyless use and the Free plan require attribution: "[your product] uses IP2Location.io IP geolocation web service"). Unrecognised hosts use the generic JSON parser. |
+| `TELESRV_GEOIP_TIMEOUT` | duration / `2s` | Per-request timeout for each GeoIP backend. Must be positive and at most `10s`. |
+| `TELESRV_GEOIP_CONCURRENCY` | int / `4` | Maximum in-flight requests across all backends per session-list batch. Must be `1..32`. |
+| `TELESRV_GEOIP_CACHE_TTL` | duration / `24h` | Validity of a successfully resolved address, whichever backend resolved it. Must be positive and longer than the negative TTL. |
+| `TELESRV_GEOIP_NEGATIVE_TTL` | duration / `5m` | Validity of "no backend had an answer" (rate limit, provider timeout, network error, unknown IP). Written only after the whole chain has been tried. Caller cancellation or the total RPC lookup deadline never writes a negative entry or marks a provider down. Must be positive and shorter than `TELESRV_GEOIP_CACHE_TTL`. |
+| `TELESRV_GEOIP_CACHE_SIZE` | int / `4096` | Upper bound on cached addresses. Must be `1..1000000`. |
+| `TELESRV_GEOIP_RATE_LIMIT_THRESHOLD` | int / `3` | Consecutive HTTP 429 responses from one backend before it is skipped. Must be `1..100`. Counters are per backend, so one exhausted provider never affects the others. |
+| `TELESRV_GEOIP_RATE_LIMIT_COOLDOWN` | duration / `2m` | How long a rate-limited backend receives no request at all. Must be positive and at most `1h`. |
+| `TELESRV_GEOIP_DOWN_THRESHOLD` | int / `2` | Consecutive timeouts/5xx before a backend is considered unreachable. Must be `1..100`. |
+| `TELESRV_GEOIP_DOWN_COOLDOWN` | duration / `30s` | How long an unreachable backend is skipped. Must be positive and at most `TELESRV_GEOIP_RATE_LIMIT_COOLDOWN`, since a network hiccup should not take a provider offline as long as a quota window. |
 | `TELESRV_EXTERNAL_MEDIA_ENABLE` | bool / `true` | Enables SSRF-protected fetching of external photo/document URLs. |
 | `TELESRV_EXTERNAL_MEDIA_MAX_BYTES` | int bytes / `10485760` | Maximum response body per external-media fetch. Downstream treats `<=0` as the 10 MiB safe default. |
 | `TELESRV_EXTERNAL_MEDIA_RATE_PER_MIN` | int / `60` | Global external-media fetches per minute. Downstream treats `<=0` as its default. |
@@ -508,6 +589,26 @@ The following fallback keys are accepted from the **process environment only**. 
 | `TELESRV_OUTBOX_POISON_RETENTION` | duration / `1m` | Diagnostic retention for terminal failed delivery heads; durable update events remain recoverable through difference. |
 | `TELESRV_OUTBOX_POISON_CLEANUP_INTERVAL` | duration / `15s` | Cleanup interval for terminal failed heads, independent of large-table retention. |
 | `TELESRV_OUTBOUND_PUSH_TIMEOUT` | duration / `200ms` | Maximum wait for best-effort online update enqueue. |
+| `TELESRV_PUSH_ENABLED` | bool / `false` | Enables device push notifications. Off by default: `account.registerDevice` stays a no-op and no token is stored until this is true. The FCM/APNs sender settings below are read only then. See [push-notifications.md](push-notifications.md). |
+| `TELESRV_PUSH_ALWAYS` | bool / `false` | Push every new message even when the recipient has a live session. Off by default: with it, an online client receives both the in-app update and a push. |
+| `TELESRV_PUSH_HIDE_TEXT` | bool / `false` | Drop the message body (keeping the sender/chat title) from the plaintext Bark/ntfy relays. FCM and web push still carry the encrypted text. |
+| `TELESRV_PUSH_FCM_SERVICE_ACCOUNT_FILE` | path / — | Firebase service-account JSON (file-backed secret). When empty, tokens are stored but no push is sent. The client must be rebuilt against this project. |
+| `TELESRV_PUSH_FCM_PROJECT_ID` | string / — | Overrides the service account's `project_id`. |
+| `TELESRV_PUSH_FCM_TOKEN_URL` | URL / — | OAuth2 token endpoint override (tests/proxies). |
+| `TELESRV_PUSH_FCM_SCOPE` | string / — | OAuth2 scope override. |
+| `TELESRV_PUSH_DEBOUNCE` | duration / `30s` | Per-user coalescing window for offline pushes (also throttles muted badge refreshes). |
+| `TELESRV_PUSH_SEND_TIMEOUT` | duration / `5s` | Per-request provider HTTP timeout. |
+| `TELESRV_PUSH_WEBPUSH_VAPID_PUBLIC_KEY` | string / — | Web push VAPID public key (base64url); must equal the web build's `VITE_PUSH_SERVER_KEY`. Empty disables web push. |
+| `TELESRV_PUSH_WEBPUSH_VAPID_PRIVATE_KEY` | string / — | Web push VAPID private key (base64url). |
+| `TELESRV_PUSH_WEBPUSH_SUBJECT` | string / — | VAPID `sub` claim (`mailto:` or `https:`). |
+| `TELESRV_PUSH_WEBPUSH_TTL` | int / `86400` | Web push TTL in seconds. |
+| `TELESRV_PUSH_BARK_SERVER` | URL / — | Self-hosted Bark server base URL (iOS via the Bark app, token_type 14). Empty disables Bark. |
+| `TELESRV_PUSH_BARK_SOUND` / `_GROUP` | string / — | Default Bark sound/group, overridable per token. |
+| `TELESRV_PUSH_NTFY_SERVER` | URL / — | Self-hosted ntfy base URL (Android/iOS via the ntfy app, token_type 15). Empty disables ntfy. |
+| `TELESRV_PUSH_NTFY_TOKEN` | string / — | Optional bearer token for a protected ntfy server. |
+| `TELESRV_PUSH_APNS_KEY_FILE` | path / — | Apple token-auth `.p8` key file (file-backed secret). With key id, team id and topic it enables native APNs (token_type 1). Empty disables APNs. |
+| `TELESRV_PUSH_APNS_KEY_ID` / `_TEAM_ID` / `_TOPIC` | string / — | APNs key id, Apple team id and app bundle id (`apns-topic`). |
+| `TELESRV_PUSH_APNS_BASE_URL` | URL / — | Override `https://api.push.apple.com` (tests/proxies). |
 | `TELESRV_SEND_RATE_LIMIT` | int / `30` | Per-account messages per send window; `<=0` disables send limiting. |
 | `TELESRV_SEND_RATE_WINDOW` | duration / `1m` | Send-rate window. |
 | `TELESRV_CATCHUP_RATE_LIMIT` | int / `0` | Per-user difference/catch-up RPCs per window; `<=0` disables the gate. |
@@ -518,6 +619,7 @@ The following fallback keys are accepted from the **process environment only**. 
 | `TELESRV_ORPHAN_AUTH_KEY_RETENTION` | duration / `24h` | Minimum retention for handshake-created keys with no authorization/temp binding/active connection. |
 | `TELESRV_RETENTION_INTERVAL` | duration / `1h` | General retention worker interval. |
 | `TELESRV_RETENTION_BATCH` | int / `10000` | Maximum rows deleted by one general retention batch. |
+| `TELESRV_STATS_RETENTION` | duration / `2160h` (90d) | Stats-only history horizon (`62d..365d`): prunes old daily channel stats rollups, expired rollup leases, and poll vote events beyond this age, and compacts the stats-only membership/notification event ledgers while preserving the newest pre-cutoff event per channel/user and per owner/scope. Every cutoff is floored to a UTC day so rollups and source event ledgers expire together. Product source tables are not pruned here. |
 
 Moderation report/evidence/case/decision/action/appeal rows are durable audit facts and are not removed by the
 general retention worker. The same worker deletes expired sponsored impressions and appeal links in bounded seek
@@ -531,11 +633,25 @@ path. `TELESRV_PUBLIC_BASE_URL` must resolve to that proxy for moderation freeze
 | Setting | Type / code default | Description and constraints |
 |---|---|---|
 | `TELESRV_PREMIUM_GRANT_MONTHS` | int / `3` | Premium months granted to newly registered users; `0` disables new grants. Existing migration backfills are unaffected. |
-| `TELESRV_STARS_STARTING_GRANT` | int64 / `1000` | Idempotent lazy starting Stars balance for all accounts; `0` disables automatic grant. |
-| `TELESRV_STARS_MONTHLY_CLAIM_AMOUNT` | int64 / `100` | Stars the built-in @premiumbot's `/claim` command grants once per `TELESRV_STARS_MONTHLY_CLAIM_INTERVAL`; `<=0` disables the command. |
-| `TELESRV_STARS_MONTHLY_CLAIM_INTERVAL` | duration / `720h` | Cooldown between successful `/claim` uses, counted from the previous claim. |
+| `TELESRV_STARS_STARTING_GRANT` | int64 / `1000` | Idempotent lazy starting Stars balance for all accounts; `0` disables automatic grant. Bounded by the rolling per-address starting-grant budget below. |
+| `TELESRV_STARS_STARTING_GRANT_MAX_PER_ADDRESS` | int / `3` | Most one-time starting grants one address may receive per `TELESRV_STARS_STARTING_GRANT_WINDOW`, shared by Stars and the internal TON ledger. An address is the signup IPv4 host or IPv6 /56 observed by the server. `0` disables the lock. |
+| `TELESRV_STARS_STARTING_GRANT_WINDOW` | duration / `2160h` | Rolling period of the per-address starting-grant budget; claims older than this are pruned by a daily sweep. |
+| `TELESRV_STARS_STARTING_GRANT_PEPPER_FILE` | path / `data/starting-grant/pepper` | Raw 32-byte HMAC pepper that keys the per-address starting-grant lock. Generated on first boot when missing; losing it only resets which addresses have already claimed. |
 | `TELESRV_PREMIUM_SWEEP_INTERVAL` | duration / `1m` | Expired-premium cleanup/push interval. Read paths derive expiry independently. |
 | `TELESRV_PREMIUM_SWEEP_BATCH` | int / `500` | Maximum expired premium rows processed per sweep. |
+| `TELESRV_STARGIFT_SWEEP_INTERVAL` | duration / `15s` | Local Star Gift offer/auction lifecycle sweep interval; no blockchain connection is made. |
+| `TELESRV_STARGIFT_SWEEP_BATCH` | int / `1000` | Maximum offer/auction/outbox work claimed per lifecycle sweep. |
+| `TELESRV_STARGIFT_TON_STARTING_GRANT` | int64 / `10000000000` | Nanoton granted idempotently on a user's first access to the internal telesrv TON ledger; `0` disables it. This is not an on-chain asset. Bounded by the same rolling per-address starting-grant budget as the Stars grant. |
+| `TELESRV_STARGIFT_TRANSFER_STARS` | int64 / `25` | Stars charged for a collectible transfer; `0` enables the free-transfer RPC. |
+| `TELESRV_STARGIFT_DROP_DETAILS_STARS` | int64 / `25` | Stars charged to remove a collectible's original sender/message details. |
+| `TELESRV_STARGIFT_OFFER_MIN_STARS` | int / `1` | Minimum Stars offer snapshotted for user-owned collectibles; `0` disables the offer entry point. |
+| `TELESRV_STARGIFT_STARS_PROCEEDS_PERMILLE` | int / `1000` | Seller share in Stars sales, in permille; the remainder is recorded as platform commission. |
+| `TELESRV_STARGIFT_TON_PROCEEDS_PERMILLE` | int / `1000` | Seller share in internal-TON sales, in permille; this affects only the local ledger. |
+| `TELESRV_STARGIFT_EXPORT_DELAY` | duration / `0s` | Delay snapshotted into `can_export_at` when a collectible is issued. |
+| `TELESRV_STARGIFT_TRANSFER_DELAY` | duration / `0s` | Delay snapshotted into `can_transfer_at`. |
+| `TELESRV_STARGIFT_RESELL_DELAY` | duration / `0s` | Delay snapshotted into `can_resell_at`. |
+| `TELESRV_STARGIFT_CRAFT_DELAY` | duration / `0s` | Delay snapshotted into `can_craft_at`. |
+| `TELESRV_STARGIFT_CRAFT_CHANCE_PERMILLE` | int / `250` | Per-input local craft success contribution, capped at 1000 permille. |
 
 ### Composite account rating and collectible usernames
 
@@ -569,6 +685,14 @@ All rating weights are non-negative magnitudes and are validated even when the f
 later is not the moment a typo is discovered. The defaults above are exactly the shipped domain formula, so behaviour
 is identical whether or not these keys are set. The final score is clamped at zero: penalties can erase a rating but
 never invert it.
+
+**Levels run from 0 to 100** (level 0 is any score below 25), and 100 is this server's local policy ceiling for
+`stars_rating`; the TL field itself is an integer without this bound. The score for level *n* is `25 * n²` -- quadratic, so the first levels arrive quickly and the top ones
+stay meaningful. Level 100 therefore costs 250k score, the same ceiling the previous 50-level ladder used, so every
+stored score was remapped onto the finer scale (a score that used to be level *n* lands on level 2*n* or 2*n*+1; the
+threshold itself maps exactly onto 2*n*) by the `20261013010000_rating_level_scale` migration instead of drifting until
+the next recompute. Past level 100 `next_level_stars` is omitted, which is what makes a client show the max-level badge
+instead of a progress bar.
 
 **Collectible username prices are stored in the smallest units of their currency**, because that is what
 `fragment.collectibleInfo` carries: `amount` is "the total price in the smallest units of the currency (integer, not
@@ -683,4 +807,76 @@ that cannot do what it says fails startup instead of being silently unreachable.
 
 ## 12. Production minimum checklist
 
-At minimum, production operators should explicitly review and override the development credentials/endpoints: PostgreSQL DSN and TLS, RSA key persistence, fixed development auth code exposure, Admin credentials/session key, OTP Webhook/SMTP secrets, AI/Mapbox API keys, TURN secret and firewall ports, public URLs/scheme alignment, and non-loopback SFU/TURN advertise addresses for real devices.
+At minimum, production operators should explicitly review and override the development credentials/endpoints: PostgreSQL DSN and TLS, Redis password/network exposure, RSA key persistence, fixed development auth code exposure, Admin credentials/session key, OTP Webhook/SMTP secrets, AI/Mapbox API keys, TURN secret and firewall ports, public URLs/scheme alignment, and non-loopback SFU/TURN advertise addresses for real devices.
+
+## Cross-collection gift crafting
+
+`TELESRV_STAR_GIFT_CROSS_CRAFT_USER_IDS` is an explicit comma-separated positive user-ID allowlist; empty disables AI cross-collection crafting. A configured AI provider and blob backend are required. Ordinary same-collection catalog crafting remains available.
+
+## Optional wallet and donations capabilities
+
+`TELESRV_WALLET_STATE_DIR` defaults to empty (disabled). Set a private POSIX
+0700 directory to enable the partial Layer 230 wallet. In Docker choose
+`/var/lib/telesrv/wallet`; keep `TELESRV_WALLET_KEY_FILE` (default
+`data/wallet/keys.key`, Docker `/var/lib/telesrv/wallet/keys.key`) backed up
+with all account state. Missing files are created 0600, persisted custody keys
+are verified against the configured cipher on startup. No raw legacy key
+encoding is inferred. `TELESRV_WALLET_TONCENTER_API_KEY` is optional and requires
+an enabled state directory. Empty means no external HTTP provider is contacted;
+when `TELESRV_TON_ENABLE` is set the wallet serves its account reads
+(`getAddressBalance` and the other account endpoints) from the configured chain,
+so `toncenter.performApiRequest` no longer fails for them.
+Balances/history come from this server's local nanoton ledger unless the chain
+is enabled. Chain sending (from server-custodied wallets only), wallet
+backup/export and TON Connect sessions are implemented when their configuration
+is present; gasless transfers are sponsored by the custodial wallet, and staking
+requires `TELESRV_TON_STAKING_POOL`. Onramp remains unimplemented; capability
+metadata must not advertise it. See `internal/app/wallet/README.md` and
+`docs/ton-network.md`.
+
+`TELESRV_WALLET_INTERNAL_TRANSFERS=false` is a separate, disabled-by-default
+extension for transfers between users of this deployment's internal Gram ledger.
+Enabling it requires `TELESRV_WALLET_STATE_DIR`, compatible custom clients, and
+`TELESRV_STARGIFT_TON_STARTING_GRANT=0`. Startup and the debit store reject a
+nonzero starting grant, preventing users from registering accounts to pool their
+automatic bonuses. Disabling the grant does not remove balances already credited;
+operators must review existing promotional balances before enabling transfers.
+It is not a TON broadcast or gasless relay. The help service advertises
+`wallet_internal_gram_transfer_version=1` and
+`wallet_transfer_requires_password` as a true boolean only when both capabilities are enabled;
+an explicit operator app-config row remains authoritative. The RPC does not
+override wallet flags based on the client's layer.
+
+Each transfer requires a fresh SRP confirmation of the account's 2FA password.
+The client obtains `account.getTmpPassword` (60 seconds recommended), then sends
+a version 1 JSON envelope in `wallet.sendTransfer.data_normal`: integer fields
+`version`, `recipient_user_id`, `random_id`, `amount_nanoton`, optional `comment`,
+and a `tmp_password` string containing the standard Base64 encoding of the
+32-byte grant. The recipient and random ID must match the outer RPC. The server
+accepts grants issued within the last 120 seconds, bound to the same account,
+authorization and password version, and atomically consumes the grant with the
+debit and chat receipt. Accounts without 2FA must configure it first. A changed
+command cannot reuse a consumed grant; an identical retry returns the original
+receipt even if the grant has since expired or the recipient links another wallet.
+A changed envelope under the same random ID returns `RANDOM_ID_DUPLICATE`.
+The sender's receipt identifies the sender's negative ledger entry.
+Transfers are refused when the recipient has blocked the sender, before money
+or a chat receipt is written. Other non-contact message privacy restrictions
+(including paid-message rules) are not yet applied to this custom receipt path;
+that policy remains an explicit follow-up before wider deployment.
+Plain legacy JSON, signed/unsigned
+TON messages and `data_gasless` are rejected. Wallet address lookups are read-only;
+recipients open/create their own wallets. Missed transient balance pushes recover
+through `wallet.getState`; ledger and chat delivery remain durable.
+
+This extension changes the project's supported capability set. Upstream adoption
+requires an explicit maintainer decision; a deployment opt-in does not constitute
+that decision.
+
+`TELESRV_DONATIONS_ENABLED=false` disables provisioning of the donations seed
+and all chain watchers. Existing deployments must explicitly set it to true
+and enable/configure the desired chain to continue that feature after upgrade.
+The donations encryption key and wallet master key are distinct secrets.
+The new data-only migration disables chains with empty or seeded placeholder
+RPC endpoints and preserves configured remote endpoints. Turning the master
+flag off does not delete existing wallet/deposit facts.

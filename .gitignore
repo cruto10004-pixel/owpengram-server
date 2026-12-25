@@ -32,6 +32,10 @@ logs/
 tmp/
 .gocache/
 .tdesktop-e2e/
+# Telegram 授权会话与 QR 登录产物（giftfetch -login-qr / appearancefetch /
+# giftfetch_telethon.py）。这些文件等价于账号凭据，任何情况下都不得入库。
+*.session
+*.session.qr.png
 
 # start-server.sh/bat generated files
 .public_ip
@@ -52,6 +56,10 @@ tmp/
 
 /dist/
 
-# Web client build embedded by internal/webclient (built by owpengram-web-client's
-# `node scripts/owpengram-web.mjs embed`). Committed so a plain `git clone` +
-# `go build` serves the web client with no Node/pnpm required at runtime.
+# Internal server deployment script (not part of the public repository)
+/scripts/install.sh
+
+# Local scratch files (not part of the repository)
+/gifts_catalog/
+/fix_docs.py
+/main.py

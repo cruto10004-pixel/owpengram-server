@@ -70,6 +70,11 @@ func (s *ChannelStore) EditChannelAdmin(ctx context.Context, req domain.EditChan
 		if err := upsertChannelMemberTx(ctx, tx, channel, member); err != nil {
 			return domain.EditChannelAdminResult{}, err
 		}
+		if membershipActivated {
+			if err := insertChannelMemberJoinEventTx(ctx, tx, req.ChannelID, req.MemberID, req.Date, domain.ChannelMemberSourceAdminAdd, req.UserID, ""); err != nil {
+				return domain.EditChannelAdminResult{}, err
+			}
+		}
 		if err := s.insertChannelAdminLogTx(ctx, tx, domain.ChannelAdminLogEvent{
 			ChannelID:       req.ChannelID,
 			UserID:          req.UserID,
@@ -119,9 +124,12 @@ func (s *ChannelStore) EditChannelAdmin(ctx context.Context, req domain.EditChan
 	if err := upsertChannelMemberTx(ctx, tx, channel, member); err != nil {
 		return domain.EditChannelAdminResult{}, err
 	}
-	// 被重新激活的成员(此前 left/kicked)同样要归还 prehistory 读边界,否则永久空频道。
+	// A reactivated member (previously left/kicked) likewise has its prehistory read boundary returned, otherwise they permanently see an empty channel.
 	if membershipActivated {
 		if err := resetPrehistoryBoundaryTx(ctx, tx, channel, member.UserID); err != nil {
+			return domain.EditChannelAdminResult{}, err
+		}
+		if err := insertChannelMemberJoinEventTx(ctx, tx, req.ChannelID, req.MemberID, req.Date, domain.ChannelMemberSourceAdminAdd, req.UserID, ""); err != nil {
 			return domain.EditChannelAdminResult{}, err
 		}
 	}
@@ -410,6 +418,7 @@ func (s *ChannelStore) EditChannelBanned(ctx context.Context, req domain.EditCha
 	if previous.Role == domain.ChannelRoleCreator {
 		return domain.EditChannelBannedResult{}, domain.ErrChannelUserCreator
 	}
+	wasActive := previous.Status == domain.ChannelMemberActive
 	member := previous
 	member.BannedRights = req.BannedRights
 	member.Role = domain.ChannelRoleMember
@@ -438,6 +447,12 @@ func (s *ChannelStore) EditChannelBanned(ctx context.Context, req domain.EditCha
 	}
 	if err := upsertChannelMemberTx(ctx, tx, channel, member); err != nil {
 		return domain.EditChannelBannedResult{}, err
+	}
+	if wasActive && member.Status != domain.ChannelMemberActive {
+		if err := insertChannelMemberExitEventTx(ctx, tx, req.ChannelID, req.Participant.ID, req.Date,
+			domain.ChannelMemberExitEventType(member.Status, member.BannedRights)); err != nil {
+			return domain.EditChannelBannedResult{}, err
+		}
 	}
 	if err := s.insertChannelAdminLogTx(ctx, tx, domain.ChannelAdminLogEvent{
 		ChannelID:       req.ChannelID,
@@ -473,8 +488,8 @@ func (s *ChannelStore) EditChannelBanned(ctx context.Context, req domain.EditCha
 	var serviceMsg domain.ChannelMessage
 	var serviceEvent domain.ChannelUpdateEvent
 	if channel.Megagroup && previous.Status == domain.ChannelMemberActive && member.Status == domain.ChannelMemberKicked {
-		// megagroup 踢人产生可见 "X removed Y" 服务消息并占 channel pts，
-		// 其它成员的成员面板/人数与离线差量都靠它收敛。
+		// Kicking in a megagroup produces a visible "X removed Y" service message and consumes channel pts;
+		// other members' member panel/count and offline diffs converge via it.
 		serviceMsg, serviceEvent, err = s.insertServiceMessage(ctx, tx, channel, req.UserID, req.Date, domain.ChannelMessageAction{
 			Type:    domain.ChannelActionChatDelete,
 			UserIDs: []int64{req.Participant.ID},

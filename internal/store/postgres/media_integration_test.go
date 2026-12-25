@@ -11,8 +11,9 @@ import (
 	"telesrv/internal/domain"
 )
 
-// TestMediaStoreRoundTrip 验证 MediaStore 各表的写读往返（含 nil bytea 归一、JSONB attributes/sizes、
-// 头像历史 current/list/delete、上传分片）。直接证明媒体元数据落 PG 后可原样读回。
+// TestMediaStoreRoundTrip verifies the write/read round trip for MediaStore's tables (including
+// nil bytea normalization, JSONB attributes/sizes, profile photo history current/list/delete, and
+// upload parts). It directly proves media metadata can be read back as-is after landing in PG.
 func TestMediaStoreRoundTrip(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
@@ -29,7 +30,7 @@ func TestMediaStoreRoundTrip(t *testing.T) {
 		cleanupMediaStoreRoundTripRows(t, context.Background(), pool)
 	})
 
-	// ---- file blob（backend/key/hash/size 是同一份合法永久对象事实）----
+	// ---- file blob (backend/key/hash/size are the same legal permanent object fact) ----
 	wantBlob := postgresTestBlob("doc:9100000000000000001", "media-round-trip", 1234, "application/x-tgsticker")
 	if err := s.PutFileBlob(ctx, wantBlob); err != nil {
 		t.Fatalf("put file blob: %v", err)
@@ -42,7 +43,7 @@ func TestMediaStoreRoundTrip(t *testing.T) {
 		t.Fatalf("file blob mismatch: %+v", blob)
 	}
 
-	// ---- document（含 sticker 属性 + thumbs JSONB；nil file_reference 路径）----
+	// ---- document (with sticker attributes + thumbs JSONB; the nil file_reference path) ----
 	doc := domain.Document{
 		ID:         docID,
 		AccessHash: 77,
@@ -143,7 +144,7 @@ func TestMediaStoreRoundTrip(t *testing.T) {
 		t.Fatal("inserted reaction not found in list")
 	}
 
-	// ---- profile photo 历史 ----
+	// ---- profile photo history ----
 	if err := s.AddProfilePhotoKind(ctx, domain.PeerTypeUser, ownerID, domain.ProfilePhotoKindProfile, photoID, 1700000000); err != nil {
 		t.Fatalf("add profile photo: %v", err)
 	}
@@ -457,5 +458,147 @@ func cleanupProfilePhotoDetailsRows(t *testing.T, ctx context.Context, pool *pgx
 	}
 	if _, err := pool.Exec(ctx, "DELETE FROM photos WHERE id = ANY($1::bigint[])", photoIDs); err != nil {
 		t.Fatalf("cleanup profile photo details photos: %v", err)
+	}
+}
+
+// TestMediaStoreAvatarSeedConcurrencySerialized proves the storage-boundary
+// serialisation that bot-avatar seeding relies on: two concurrent
+// check-then-bind "seed" transactions for the same owner (each inside WithTx,
+// which holds the advisory lock) cannot interleave. Exactly one current avatar
+// row survives and the losing transaction leaves no bound orphan row. Requires
+// TELESRV_TEST_POSTGRES_DSN.
+func TestMediaStoreAvatarSeedConcurrencySerialized(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	s := NewMediaStore(pool)
+
+	const ownerID = int64(9100000000000000700)
+	const photoA = int64(9100000000000000701)
+	const photoB = int64(9100000000000000702)
+	photoIDs := []int64{photoA, photoB}
+	t.Cleanup(func() { cleanupProfilePhotoDetailsRows(t, context.Background(), pool, ownerID, photoIDs) })
+
+	for _, id := range photoIDs {
+		if err := s.PutPhoto(ctx, domain.Photo{ID: id, AccessHash: id, DCID: 2, Sizes: []domain.PhotoSize{{Kind: domain.PhotoSizeKindDefault, Type: "x", W: 800, H: 600, Size: 4096}}}); err != nil {
+			t.Fatalf("put photo %d: %v", id, err)
+		}
+	}
+
+	// SeedOne models one instance's check-then-bind inside the locked tx.
+	seedOne := func(photoID int64) error {
+		return s.WithTx(ctx, func(ctx context.Context, tx store.MediaStore) error {
+			if _, ok, err := tx.CurrentProfilePhotoKind(ctx, domain.PeerTypeUser, ownerID, domain.ProfilePhotoKindProfile); err != nil {
+				return err
+			} else if ok {
+				return nil
+			}
+			return tx.AddProfilePhotoKind(ctx, domain.PeerTypeUser, ownerID, domain.ProfilePhotoKindProfile, photoID, 1700000000)
+		})
+	}
+
+	var wg sync.WaitGroup
+	var errs [2]error
+	for i, photo := range photoIDs {
+		wg.Add(1)
+		go func(photo int64, idx int) {
+			defer wg.Done()
+			errs[idx] = seedOne(photo)
+		}(photo, i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("seed %d failed: %v", i, err)
+		}
+	}
+
+	// Exactly one active current row, and no orphan bound row for the loser.
+	var activeCount, totalRows int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM profile_photos WHERE owner_peer_type='user' AND owner_peer_id=$1 AND active`, ownerID).Scan(&activeCount); err != nil {
+		t.Fatalf("count active: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM profile_photos WHERE owner_peer_type='user' AND owner_peer_id=$1`, ownerID).Scan(&totalRows); err != nil {
+		t.Fatalf("count rows: %v", err)
+	}
+	if activeCount != 1 {
+		t.Fatalf("expected exactly 1 active current avatar, got %d", activeCount)
+	}
+	if totalRows != 1 {
+		t.Fatalf("expected exactly 1 bound profile_photos row (no orphan), got %d", totalRows)
+	}
+}
+
+func TestMediaStoreStickerSetUpdateAndMaskCoordsRoundTripPostgres(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	s := NewMediaStore(pool)
+
+	const docA = int64(9100000000000000801)
+	const docB = int64(9100000000000000802)
+	const setID = int64(9100000000000000803)
+	const shortName = "telesrv_test_mask_set_9100000000000000803"
+	cleanup := func() {
+		_, _ = pool.Exec(context.Background(), "DELETE FROM sticker_sets WHERE id = $1 OR short_name = $2", setID, shortName)
+		_, _ = pool.Exec(context.Background(), "DELETE FROM documents WHERE id = ANY($1::bigint[])", []int64{docA, docB})
+	}
+	cleanup()
+	t.Cleanup(cleanup)
+
+	mask := &domain.StickerMaskCoords{N: 2, X: 0.25, Y: -0.5, Zoom: 1.5}
+	if err := s.CreateStickerSet(ctx, domain.StickerSet{
+		ID: setID, AccessHash: 81, ShortName: shortName, Title: "Mask Set", Count: 2,
+		Kind: domain.StickerSetKindMasks, Masks: true, CreatorUserID: 123,
+		DocumentIDs: []int64{docA, docB},
+		Packs:       []domain.StickerPack{{Emoticon: "a", DocumentIDs: []int64{docA}}, {Emoticon: "b", DocumentIDs: []int64{docB}}},
+	}, []domain.Document{
+		{ID: docA, AccessHash: 801, DCID: 2, Attributes: []domain.DocumentAttribute{{Kind: domain.DocAttrSticker, Mask: true, Alt: "a", MaskCoords: mask, StickerSetID: setID, StickerSetAccessHash: 81}}},
+		{ID: docB, AccessHash: 802, DCID: 2, Attributes: []domain.DocumentAttribute{{Kind: domain.DocAttrSticker, Mask: true, Alt: "b", StickerSetID: setID, StickerSetAccessHash: 81}}},
+	}); err != nil {
+		t.Fatalf("create sticker set: %v", err)
+	}
+
+	updatedMask := &domain.StickerMaskCoords{N: 3, X: 0.5, Y: 0.75, Zoom: 2}
+	err := s.UpdateStickerSet(ctx, domain.StickerSet{
+		ID: setID, AccessHash: 81, ShortName: shortName, Title: "Mask Set Updated", Count: 1,
+		Kind: domain.StickerSetKindMasks, Masks: true, CreatorUserID: 123,
+		DocumentIDs:     []int64{docA},
+		Packs:           []domain.StickerPack{{Emoticon: "c", DocumentIDs: []int64{docA}}},
+		Keywords:        []domain.StickerKeyword{{DocumentID: docA, Keywords: []string{"mask", "face"}}},
+		ThumbDocumentID: docA, ThumbDCID: 2, ThumbVersion: 1,
+		Thumbs: []domain.PhotoSize{{Kind: domain.PhotoSizeKindPath, Type: "j", Bytes: []byte{7, 8}}},
+	}, []domain.Document{
+		{ID: docA, AccessHash: 801, DCID: 2, Attributes: []domain.DocumentAttribute{{Kind: domain.DocAttrSticker, Mask: true, Alt: "c", MaskCoords: updatedMask, StickerSetID: setID, StickerSetAccessHash: 81}}},
+		{ID: docB, AccessHash: 802, DCID: 2, Attributes: []domain.DocumentAttribute{{Kind: domain.DocAttrSticker, Alt: "b"}}},
+	})
+	if err != nil {
+		t.Fatalf("update sticker set: %v", err)
+	}
+	set, ok, err := s.GetStickerSetByID(ctx, setID)
+	if err != nil || !ok {
+		t.Fatalf("get updated set: ok=%v err=%v", ok, err)
+	}
+	if set.Title != "Mask Set Updated" || set.Count != 1 || len(set.DocumentIDs) != 1 || set.DocumentIDs[0] != docA {
+		t.Fatalf("updated set mismatch: %+v", set)
+	}
+	if len(set.Packs) != 1 || set.Packs[0].Emoticon != "c" || len(set.Keywords) != 1 || len(set.Keywords[0].Keywords) != 2 {
+		t.Fatalf("updated packs/keywords = %+v / %+v", set.Packs, set.Keywords)
+	}
+	if set.ThumbDocumentID != docA || set.ThumbDCID != 2 || set.ThumbVersion != 1 || len(set.Thumbs) != 1 || len(set.Thumbs[0].Bytes) != 2 {
+		t.Fatalf("updated thumb = id:%d dc:%d v:%d thumbs:%+v", set.ThumbDocumentID, set.ThumbDCID, set.ThumbVersion, set.Thumbs)
+	}
+	docs, err := s.GetDocuments(ctx, []int64{docA, docB})
+	if err != nil || len(docs) != 2 {
+		t.Fatalf("get updated docs: n=%d err=%v", len(docs), err)
+	}
+	byID := map[int64]domain.Document{}
+	for _, doc := range docs {
+		byID[doc.ID] = doc
+	}
+	attr := byID[docA].Attributes[0]
+	if attr.Alt != "c" || attr.MaskCoords == nil || *attr.MaskCoords != *updatedMask {
+		t.Fatalf("updated mask doc attributes = %+v", attr)
+	}
+	if id, hash, ok := byID[docB].StickerSetRef(); ok || id != 0 || hash != 0 {
+		t.Fatalf("detached doc still references set: %d/%d/%v", id, hash, ok)
 	}
 }

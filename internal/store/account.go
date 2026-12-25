@@ -2,11 +2,12 @@ package store
 
 import (
 	"context"
+	"time"
 
 	"telesrv/internal/domain"
 )
 
-// PasswordStore 持久化账号 2FA/SRP 配置。
+// PasswordStore persists account 2FA/SRP settings.
 type PasswordStore interface {
 	GetByUser(ctx context.Context, userID int64) (domain.PasswordSettings, bool, error)
 	LoginEmailOwner(ctx context.Context, email string) (int64, bool, error)
@@ -20,6 +21,10 @@ type PasswordStore interface {
 type TmpPasswordStore interface {
 	PutTmpPassword(ctx context.Context, grant domain.TmpPasswordGrant) error
 	TmpPasswordByAuthKey(ctx context.Context, authKeyID [8]byte) (domain.TmpPasswordGrant, bool, error)
+	// DeleteTmpPassword removes the grant only if it still matches the proof and
+	// has not expired, returning whether a row was deleted. It is the single-use
+	// guard for callers outside the ledger transaction (the on-chain wallet path).
+	DeleteTmpPassword(ctx context.Context, authKeyID [8]byte, userID int64, secretHash [32]byte, now time.Time) (bool, error)
 }
 
 // AccountReactionSettingsStore persists account-level reaction preferences.
@@ -35,6 +40,18 @@ type AccountSettingsStore interface {
 	SaveAccountSettings(ctx context.Context, userID int64, settings domain.AccountSettings) error
 }
 
+// AccountSettingsMutator is an optional AccountSettingsStore capability that
+// performs an atomic read-modify-write of one user's singleton settings under
+// a store-level lock/transaction so concurrent updates cannot overwrite each
+// other.
+type AccountSettingsMutator interface {
+	MutateAccountSettings(
+		ctx context.Context,
+		userID int64,
+		mutate func(domain.AccountSettings) (domain.AccountSettings, bool, error),
+	) (domain.AccountSettings, bool, error)
+}
+
 // AccountSettingsBatchStore is the cold-load boundary for the per-user account
 // settings read model. Production stores implement it so a 100-user
 // users.getRequirementsToContact request never becomes 100 SQL queries.
@@ -45,6 +62,8 @@ type AccountSettingsBatchStore interface {
 // NotifySettingsStore persists per-scope notification settings (specific peer /
 // forum topic / the three category defaults: users, chats, broadcasts).
 type NotifySettingsStore interface {
+	// GetForumTopicNotifySettings loads one bounded topic page for one owner and peer.
+	GetForumTopicNotifySettings(ctx context.Context, ownerUserID int64, peer domain.Peer, topicIDs []int) (map[int]domain.PeerNotifySettings, error)
 	GetNotifySettings(ctx context.Context, ownerUserID int64, scope domain.NotifyScope) (domain.PeerNotifySettings, bool, error)
 	SaveNotifySettings(ctx context.Context, ownerUserID int64, scope domain.NotifyScope, settings domain.PeerNotifySettings) error
 	ResetNotifySettings(ctx context.Context, ownerUserID int64) error
@@ -55,6 +74,15 @@ type NotifySettingsStore interface {
 	AllPeerNotifySettings(ctx context.Context, ownerUserID int64) (map[domain.Peer]domain.PeerNotifySettings, error)
 	// ListNotifyExceptions lists all per-peer non-default settings (account.getNotifyExceptions).
 	ListNotifyExceptions(ctx context.Context, ownerUserID int64) ([]domain.NotifyException, error)
+}
+
+// NotifySettingsHistoryStore is the optional durable history extension of
+// NotifySettingsStore. Implementations record notification changes at the
+// caller-supplied Unix timestamp for statistics replay; the base store methods
+// remain valid and use the current wall clock.
+type NotifySettingsHistoryStore interface {
+	SaveNotifySettingsAt(ctx context.Context, ownerUserID int64, scope domain.NotifyScope, settings domain.PeerNotifySettings, date int) error
+	ResetNotifySettingsAt(ctx context.Context, ownerUserID int64, date int) error
 }
 
 // StickerCollectionStore persists per-user personal sticker/GIF collections
@@ -75,6 +103,33 @@ type UserStickerSetStore interface {
 	SetUserStickerSetArchived(ctx context.Context, userID int64, setID int64, archived bool, now int) error
 	ReorderUserStickerSets(ctx context.Context, userID int64, kind domain.StickerSetKind, order []int64, now int) error
 	ListUserStickerSets(ctx context.Context, userID int64, kind domain.StickerSetKind, archived *bool, offsetID int64, limit int) ([]domain.UserStickerSet, int, error)
+}
+
+// MaxFeaturedStickerReadIDsPerUser bounds the persisted featured sticker read
+// set per account so repeated readFeaturedStickers calls cannot grow it without limit.
+const MaxFeaturedStickerReadIDsPerUser = 10000
+
+// FeaturedStickerReadStore persists the account's read featured sticker/emoji
+// set IDs (messages.getFeaturedStickers unread state / readFeaturedStickers).
+type FeaturedStickerReadStore interface {
+	ListFeaturedStickerReadIDs(ctx context.Context, userID int64, limit int) ([]int64, error)
+	MarkFeaturedStickersRead(ctx context.Context, userID int64, setIDs []int64) error
+}
+
+// AccountAppearanceStore persists saved notification sounds, wallpapers and
+// user-uploaded custom wallpapers.
+type AccountAppearanceStore interface {
+	SaveRingtone(ctx context.Context, userID, documentID int64, unsave bool) error
+	ListRingtoneIDs(ctx context.Context, userID int64, limit int) ([]int64, error)
+	SaveWallPaper(ctx context.Context, userID int64, ref domain.AccountWallPaperRef, settings domain.AccountWallPaperSettings, unsave bool) error
+	RemoveSavedWallPaper(ctx context.Context, userID int64, ref domain.AccountWallPaperRef) error
+	InstallWallPaper(ctx context.Context, userID int64, ref domain.AccountWallPaperRef, settings domain.AccountWallPaperSettings) error
+	ResetWallPapers(ctx context.Context, userID int64) error
+	ListSavedWallPapers(ctx context.Context, userID int64) ([]domain.SavedWallPaper, error)
+	CreateCustomWallPaper(ctx context.Context, wallpaper domain.CustomWallPaper) error
+	GetCustomWallPaper(ctx context.Context, id, accessHash int64) (domain.CustomWallPaper, bool, error)
+	GetCustomWallPaperBySlug(ctx context.Context, slug string) (domain.CustomWallPaper, bool, error)
+	ListCustomWallPapersByCreator(ctx context.Context, userID int64) ([]domain.CustomWallPaper, error)
 }
 
 // SavedMusicStore persists one account's ordered profile music list.

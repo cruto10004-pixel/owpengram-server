@@ -10,90 +10,6 @@ import (
 	"unicode/utf8"
 )
 
-func (r *Router) onMessagesSearchStickerSets(ctx context.Context, req *tg.MessagesSearchStickerSetsRequest) (tg.MessagesFoundStickerSetsClass, error) {
-	if _, _, err := r.currentUserID(ctx); err != nil {
-		return nil, internalErr()
-	}
-	if utf8.RuneCountInString(req.Q) > maxStickerSearchQLength {
-		return nil, limitInvalidErr()
-	}
-	if req.Hash != 0 {
-		return &tg.MessagesFoundStickerSetsNotModified{}, nil
-	}
-	return &tg.MessagesFoundStickerSets{
-		Hash: 0,
-		Sets: []tg.StickerSetCoveredClass{},
-	}, nil
-}
-
-// onMessagesSearchEmojiStickerSets 之前完全未注册,Android 的 emoji 分类点击/搜索会
-// 无限重试这个方法(每次都拿 NOT_IMPLEMENTED,客户端不认为这是终态错误,一直重发),
-// 表现为分类点击后结果区永远不出来。和 onMessagesSearchStickerSets 同策略,返回合法空结果。
-func (r *Router) onMessagesSearchEmojiStickerSets(ctx context.Context, req *tg.MessagesSearchEmojiStickerSetsRequest) (tg.MessagesFoundStickerSetsClass, error) {
-	if _, _, err := r.currentUserID(ctx); err != nil {
-		return nil, internalErr()
-	}
-	if utf8.RuneCountInString(req.Q) > maxStickerSearchQLength {
-		return nil, limitInvalidErr()
-	}
-	if req.Hash != 0 {
-		return &tg.MessagesFoundStickerSetsNotModified{}, nil
-	}
-	return &tg.MessagesFoundStickerSets{
-		Hash: 0,
-		Sets: []tg.StickerSetCoveredClass{},
-	}, nil
-}
-
-func (r *Router) onMessagesSearchStickers(ctx context.Context, req *tg.MessagesSearchStickersRequest) (tg.MessagesFoundStickersClass, error) {
-	if _, _, err := r.currentUserID(ctx); err != nil {
-		return nil, internalErr()
-	}
-	if req.Offset < 0 || req.Offset > domain.MaxMessageBoxID || req.Limit < 0 || req.Limit > maxSearchResultsLimit {
-		return nil, limitInvalidErr()
-	}
-	if utf8.RuneCountInString(req.Q) > maxStickerSearchQLength || utf8.RuneCountInString(req.Emoticon) > maxStickerSearchQLength {
-		return nil, limitInvalidErr()
-	}
-	if len(req.LangCode) > maxStickerSearchLangs {
-		return nil, limitInvalidErr()
-	}
-	for _, lang := range req.LangCode {
-		if err := validateEmojiLangCode(lang); err != nil {
-			return nil, err
-		}
-	}
-	if req.Hash != 0 {
-		return &tg.MessagesFoundStickersNotModified{}, nil
-	}
-	return &tg.MessagesFoundStickers{
-		Hash:     0,
-		Stickers: []tg.DocumentClass{},
-	}, nil
-}
-
-func emoticonEmptyErr() error { return tgerr.New(400, "EMOTICON_EMPTY") }
-
-// onMessagesSearchCustomEmoji 目前没有按 emoticon 反查自定义 emoji 的索引,故与
-// onMessagesSearchStickers/onMessagesSearchStickerSets 同策略:返回合法的空结果而非
-// NOT_IMPLEMENTED——之前完全未注册此方法时,Android 的 emoji 分类/搜索会拿到
-// notImplementedErr(),表现为一直转圈(客户端没有为这个具体错误重置搜索 UI 状态)。
-func (r *Router) onMessagesSearchCustomEmoji(ctx context.Context, req *tg.MessagesSearchCustomEmojiRequest) (tg.EmojiListClass, error) {
-	if _, _, err := r.currentUserID(ctx); err != nil {
-		return nil, internalErr()
-	}
-	if req.Emoticon == "" {
-		return nil, emoticonEmptyErr()
-	}
-	if utf8.RuneCountInString(req.Emoticon) > maxStickerSearchQLength {
-		return nil, limitInvalidErr()
-	}
-	if req.Hash != 0 {
-		return &tg.EmojiListNotModified{}, nil
-	}
-	return &tg.EmojiList{Hash: 0, DocumentID: []int64{}}, nil
-}
-
 func (r *Router) onMessagesGetSearchResultsCalendar(ctx context.Context, req *tg.MessagesGetSearchResultsCalendarRequest) (*tg.MessagesSearchResultsCalendar, error) {
 	if req.OffsetID < 0 || req.OffsetID > domain.MaxMessageBoxID || req.OffsetDate < 0 {
 		return nil, limitInvalidErr()
@@ -101,19 +17,7 @@ func (r *Router) onMessagesGetSearchResultsCalendar(ctx context.Context, req *tg
 	if err := r.validateSearchResultsPeer(ctx, req.Peer, req.GetSavedPeerID); err != nil {
 		return nil, err
 	}
-	minDate := req.OffsetDate
-	if minDate == 0 {
-		minDate = int(r.clock.Now().Unix())
-	}
-	return &tg.MessagesSearchResultsCalendar{
-		Count:    0,
-		MinDate:  minDate,
-		MinMsgID: req.OffsetID,
-		Periods:  []tg.SearchResultsCalendarPeriod{},
-		Messages: []tg.MessageClass{},
-		Chats:    []tg.ChatClass{},
-		Users:    []tg.UserClass{},
-	}, nil
+	return r.onMessagesExpandSearchResultsCalendar(ctx, req)
 }
 
 func (r *Router) onMessagesGetSearchResultsPositions(ctx context.Context, req *tg.MessagesGetSearchResultsPositionsRequest) (*tg.MessagesSearchResultsPositions, error) {
@@ -123,10 +27,7 @@ func (r *Router) onMessagesGetSearchResultsPositions(ctx context.Context, req *t
 	if err := r.validateSearchResultsPeer(ctx, req.Peer, req.GetSavedPeerID); err != nil {
 		return nil, err
 	}
-	return &tg.MessagesSearchResultsPositions{
-		Count:     0,
-		Positions: []tg.SearchResultPosition{},
-	}, nil
+	return r.onMessagesSearchResultsPositions(ctx, req)
 }
 
 func (r *Router) validateSearchResultsPeer(ctx context.Context, peer tg.InputPeerClass, savedPeer func() (tg.InputPeerClass, bool)) error {
@@ -173,6 +74,7 @@ func (r *Router) onMessagesGetMessagesViews(ctx context.Context, req *tg.Message
 			IDs:       req.ID,
 			Increment: req.Increment,
 			Date:      int(r.clock.Now().Unix()),
+			Source:    domain.ChannelMessageViewSourceUnknown,
 		})
 		if err != nil {
 			return nil, channelInvalidErr(err)
@@ -371,8 +273,9 @@ func (r *Router) onMessagesGetDiscussionMessage(ctx context.Context, req *tg.Mes
 	if err != nil {
 		return nil, channelInvalidErr(err)
 	}
-	// 解析讨论帖/回复作者的 user/channel 实体（store 不填 Users），否则客户端拿不到
-	// 作者实体需额外 getUser 兜底。
+	// Resolve the discussion post/reply author's user/channel entities (the store
+	// does not fill Users); otherwise clients cannot get the author entity and
+	// need an extra getUser fallback.
 	discussion = r.enrichChannelDiscussion(ctx, userID, discussion)
 	return r.tgMessagesDiscussionMessage(ctx, userID, discussion), nil
 }
@@ -396,9 +299,12 @@ func (r *Router) onMessagesReadDiscussion(ctx context.Context, req *tg.MessagesR
 		return true, nil
 	}
 	now := int(r.clock.Now().Unix())
-	// forum 话题已读：req.MsgID 是话题 id，推进 per-topic 水位（不碰频道级，消除话题间已读串扰），
-	// 向自己其它设备下发 DiscussionInbox、向话题内发送者下发 DiscussionOutbox 回执。不经
-	// GetDiscussionMessage，避免话题根消息被裁剪/删除时整条已读 400（root 不存活不应阻塞标已读）。
+	// forum topic read: req.MsgID is the topic id; advance the per-topic watermark
+	// (leaving channel-level untouched, eliminating cross-talk between topics'
+	// read state), send DiscussionInbox to the user's other devices and
+	// DiscussionOutbox receipts to senders within the topic. It does not go
+	// through GetDiscussionMessage, so a trimmed/deleted topic root message does
+	// not 400 the whole read (a non-surviving root must not block marking read).
 	topicRes, terr := r.deps.Channels.ReadTopicHistory(ctx, userID, domain.ReadChannelTopicHistoryRequest{
 		UserID:    userID,
 		ChannelID: peer.ID,
@@ -413,7 +319,8 @@ func (r *Router) onMessagesReadDiscussion(ctx context.Context, req *tg.MessagesR
 			}
 			r.pushChannelDiscussionOutboxUpdates(ctx, peer.ID, topicRes.TopicID, topicRes.OutboxUpdates)
 		}
-		// 保守叠加：同时推进频道级 inbox 水位，保持 getDialogs/getPeerDialogs 会话总未读不退化。
+		// Conservative overlay: also advance the channel-level inbox watermark so
+		// the total unread of getDialogs/getPeerDialogs does not regress.
 		if read, rerr := r.deps.Channels.ReadHistory(ctx, userID, domain.ReadChannelHistoryRequest{
 			UserID:    userID,
 			ChannelID: peer.ID,
@@ -430,8 +337,9 @@ func (r *Router) onMessagesReadDiscussion(ctx context.Context, req *tg.MessagesR
 	if !errors.Is(terr, domain.ErrChannelForumMissing) {
 		return false, channelInvalidErr(terr)
 	}
-	// 非 forum（频道-讨论组 linked comments）：只解析 target/root/boundary，禁止为了一个
-	// 已读请求加载完整 discussion message、reply stats、reactions 与 unread aggregates。
+	// Non-forum (channel-discussion-group linked comments): only resolve
+	// target/root/boundary; never load a full discussion message, reply stats,
+	// reactions and unread aggregates just for a read request.
 	readChannelID := peer.ID
 	if provider, ok := r.deps.Channels.(interface {
 		ResolveDiscussionReadTarget(context.Context, int64, int64, int, int) (domain.ChannelDiscussionReadTarget, error)
@@ -539,11 +447,14 @@ func (r *Router) onMessagesGetMessages(ctx context.Context, ids []tg.InputMessag
 	return result, nil
 }
 
-// onMessagesGetRichMessage 返回单条消息的完整富文本（Layer 227 richMessage）。消息列表
-// 投影里已带 richMessage（tgMessage），本 RPC 是客户端按 (peer,id) 拉取完整富文本的入口。
-// Phase 1 仅私聊：按 box id 从请求者自己的消息盒取出并投影；频道侧富文本留 Phase 2。
+// onMessagesGetRichMessage returns the full rich text of a single message
+// (Layer 227 richMessage). The message list projection already carries
+// richMessage (tgMessage); this RPC is the client's entry point to fetch the full
+// rich text by (peer,id). Phase 1 is private chats only: fetch by box id from the
+// requester's own message box and project; channel-side rich text is left to
+// Phase 2.
 func (r *Router) onMessagesGetRichMessage(ctx context.Context, req *tg.MessagesGetRichMessageRequest) (tg.MessagesMessagesClass, error) {
-	if r.deps.Messages == nil || req.ID <= 0 || req.ID > domain.MaxMessageBoxID {
+	if req.ID <= 0 || req.ID > domain.MaxMessageBoxID {
 		return &tg.MessagesMessages{}, nil
 	}
 	userID, _, err := r.currentUserID(ctx)
@@ -557,8 +468,42 @@ func (r *Router) onMessagesGetRichMessage(ctx context.Context, req *tg.MessagesG
 	if err != nil {
 		return nil, err
 	}
+	if peer.Type != domain.PeerTypeChannel && r.deps.Messages == nil {
+		return &tg.MessagesMessages{}, nil
+	}
 	if peer.Type == domain.PeerTypeChannel {
-		// 频道富文本留 Phase 2（channel_message 富文本列已备未接线）。
+		if r.deps.Channels == nil {
+			return &tg.MessagesMessages{}, nil
+		}
+		if err := r.checkFrozenChannelParticipants(ctx, userID, peer.ID); err != nil {
+			return nil, err
+		}
+		history, err := r.deps.Channels.GetMessages(ctx, userID, peer.ID, []int{req.ID})
+		if err != nil {
+			return nil, channelInvalidErr(err)
+		}
+		history = r.enrichChannelHistory(ctx, userID, history)
+		out := make([]tg.MessageClass, 0, 1)
+		found := make([]domain.ChannelMessage, 0, 1)
+		for _, msg := range history.Messages {
+			if msg.ID != req.ID {
+				continue
+			}
+			found = append(found, msg)
+			out = append(out, tgChannelMessage(userID, msg))
+		}
+		if len(out) == 0 {
+			out = append(out, &tg.MessageEmpty{ID: req.ID})
+		}
+		result := &tg.MessagesMessages{
+			Messages: out,
+			Chats:    tgChannels(userID, []domain.Channel{history.Channel}),
+			Users:    r.tgUsersForViewer(userID, history.Users),
+		}
+		r.applyPeerReadModelsToMessages(ctx, userID, result)
+		return result, nil
+	}
+	if r.deps.Messages == nil {
 		return &tg.MessagesMessages{}, nil
 	}
 	list, err := r.deps.Messages.GetMessages(ctx, userID, []int{req.ID})
@@ -592,18 +537,23 @@ func (r *Router) onMessagesSearchGlobal(ctx context.Context, req *tg.MessagesSea
 	}
 	query := normalizeSearchQuery(req.Q)
 	musicOnly := messagesSearchFilterMusic(req.Filter)
+	mediaCategories := mediaCategoriesForFilter(req.Filter)
+	mediaOnly := len(mediaCategories) > 0
 	communityInput, hasCommunity := req.GetCommunity()
 	if !hasCommunity && req.Community != nil {
 		communityInput, hasCommunity = req.Community, true
 	}
-	emptyCommunitySearch := query == "" && !musicOnly && hasCommunity && messagesSearchFilterEmpty(req.Filter)
-	if query == "" && !musicOnly && !emptyCommunitySearch {
+	emptyCommunitySearch := query == "" && !mediaOnly && hasCommunity && messagesSearchFilterEmpty(req.Filter)
+	if messagesSearchFilterChatPhotos(req.Filter) {
+		return &tg.MessagesMessages{}, nil
+	}
+	if query == "" && !mediaOnly && !emptyCommunitySearch {
 		return nil, searchQueryEmptyErr()
 	}
 	if utf8.RuneCountInString(query) > maxMessageSearchQLength {
 		return nil, limitInvalidErr()
 	}
-	if !musicOnly && searchFilterNeedsMediaStore(req.Filter) {
+	if !mediaOnly && searchFilterNeedsMediaStore(req.Filter) {
 		return &tg.MessagesMessages{}, nil
 	}
 	userID, _, err := r.currentUserID(ctx)
@@ -643,11 +593,12 @@ func (r *Router) onMessagesSearchGlobal(ctx context.Context, req *tg.MessagesSea
 	var private domain.MessageList
 	if !req.BroadcastsOnly && !req.GroupsOnly && r.deps.Messages != nil {
 		filter := domain.MessageFilter{
-			Query:      query,
-			OffsetID:   req.OffsetID,
-			OffsetDate: req.OffsetRate,
-			Limit:      limit + 1,
-			MusicOnly:  musicOnly,
+			Query:           query,
+			OffsetID:        req.OffsetID,
+			OffsetDate:      req.OffsetRate,
+			Limit:           limit + 1,
+			MusicOnly:       musicOnly,
+			MediaCategories: mediaCategories,
 		}
 		if communityView != nil {
 			filter.RestrictPeerIDs = true
@@ -676,6 +627,7 @@ func (r *Router) onMessagesSearchGlobal(ctx context.Context, req *tg.MessagesSea
 		BroadcastsOnly:     req.BroadcastsOnly,
 		GroupsOnly:         req.GroupsOnly,
 		MusicOnly:          musicOnly,
+		MediaCategories:    mediaCategories,
 		HasFolderID:        hasFolderID,
 		FolderID:           folderID,
 		OffsetRate:         req.OffsetRate,
@@ -693,6 +645,125 @@ func (r *Router) onMessagesSearchGlobal(ctx context.Context, req *tg.MessagesSea
 		return appendCommunitySearchChat(r.tgGlobalChannelMessages(ctx, userID, limitChannelHistory(channelHistory, limit)), communityView), nil
 	}
 	return appendCommunitySearchChat(r.tgGlobalSearchMessages(ctx, userID, limit, private, channelHistory), communityView), nil
+}
+
+// onMessagesSearchSentMedia returns recently sent media (both private chats and
+// joined channels) authored by the current account. It does not paginate; the
+// official maximum is 100 results.
+func (r *Router) onMessagesSearchSentMedia(ctx context.Context, req *tg.MessagesSearchSentMediaRequest) (tg.MessagesMessagesClass, error) {
+	userID, _, err := r.currentUserID(ctx)
+	if err != nil {
+		return nil, internalErr()
+	}
+	query := normalizeSearchQuery(req.Q)
+	if utf8.RuneCountInString(query) > maxMessageSearchQLength {
+		return nil, limitInvalidErr()
+	}
+	if req.Limit < 0 {
+		return nil, limitInvalidErr()
+	}
+	musicOnly := messagesSearchFilterMusic(req.Filter)
+	mediaCategories := mediaCategoriesForFilter(req.Filter)
+	if _, empty := req.Filter.(*tg.InputMessagesFilterEmpty); empty || req.Filter == nil {
+		mediaCategories = []domain.MediaCategory{
+			domain.MediaCategoryPhoto, domain.MediaCategoryVideo, domain.MediaCategoryGif,
+			domain.MediaCategoryFile, domain.MediaCategoryMusic, domain.MediaCategoryVoice,
+			domain.MediaCategoryRoundVideo, domain.MediaCategoryURL, domain.MediaCategoryPoll,
+		}
+	} else if len(mediaCategories) == 0 {
+		return nil, filterNotSupportedErr()
+	}
+	limit := req.Limit
+	if limit == 0 {
+		limit = domain.MaxSearchSentMediaLimit
+	}
+	if limit > domain.MaxSearchSentMediaLimit {
+		limit = domain.MaxSearchSentMediaLimit
+	}
+	var private domain.MessageList
+	if r.deps.Messages != nil {
+		filter := domain.MessageFilter{
+			Query:           query,
+			SenderUserID:    userID,
+			Limit:           limit,
+			MusicOnly:       musicOnly,
+			MediaCategories: mediaCategories,
+		}
+		private, err = r.deps.Messages.Search(ctx, userID, filter)
+		if err != nil {
+			return nil, internalErr()
+		}
+		private = r.enrichMessageList(ctx, userID, private)
+	}
+	var channelHistory domain.ChannelHistory
+	if r.deps.Channels != nil {
+		channelHistory, err = r.deps.Channels.SearchJoinedMessages(ctx, userID, domain.ChannelGlobalSearchRequest{
+			Query:           query,
+			SenderUserID:    userID,
+			MusicOnly:       musicOnly,
+			MediaCategories: mediaCategories,
+			Limit:           limit,
+		})
+		if err != nil {
+			return nil, channelInvalidErr(err)
+		}
+		channelHistory = r.enrichChannelHistory(ctx, userID, channelHistory)
+	}
+	result := r.tgGlobalSearchMessages(ctx, userID, limit, private, channelHistory)
+	if slice, ok := result.(*tg.MessagesMessagesSlice); ok {
+		result = &tg.MessagesMessages{Messages: slice.Messages, Chats: slice.Chats, Users: slice.Users}
+	}
+	return result, nil
+}
+
+// onMessagesGetPersonalChannelHistory returns one page of the target user's
+// profile "personal channel" history when that channel is visible to the viewer.
+func (r *Router) onMessagesGetPersonalChannelHistory(ctx context.Context, req *tg.MessagesGetPersonalChannelHistoryRequest) (tg.MessagesMessagesClass, error) {
+	userID, _, err := r.currentUserID(ctx)
+	if err != nil {
+		return nil, internalErr()
+	}
+	if err := validateHistoryBounds(0, 0, req.Limit, req.MaxID, req.MinID); err != nil {
+		return nil, err
+	}
+	target, found, err := r.userFromInput(ctx, userID, req.UserID)
+	if err != nil {
+		return nil, internalErr()
+	}
+	if !found {
+		return nil, userIDInvalidErr()
+	}
+	if target.PersonalChannelID == 0 || r.deps.Channels == nil {
+		return &tg.MessagesMessages{}, nil
+	}
+	view, err := r.deps.Channels.ResolveChannel(ctx, userID, target.PersonalChannelID)
+	if err != nil || view.Channel.ID == 0 || view.Channel.Deleted {
+		return &tg.MessagesMessages{}, nil
+	}
+	if err := r.checkFrozenChannelParticipants(ctx, userID, view.Channel.ID); err != nil {
+		return nil, err
+	}
+	limit := req.Limit
+	if limit <= 0 || limit > domain.MaxChannelHistoryPageLimit {
+		limit = domain.MaxChannelHistoryPageLimit
+	}
+	history, err := r.deps.Channels.GetHistory(ctx, userID, domain.ChannelHistoryFilter{
+		ChannelID:                 view.Channel.ID,
+		Limit:                     limit,
+		MaxID:                     req.MaxID,
+		MinID:                     req.MinID,
+		Hash:                      req.Hash,
+		IncludeHistoryClearAnchor: true,
+	})
+	if err != nil {
+		return nil, channelInvalidErr(err)
+	}
+	history = r.enrichChannelHistory(ctx, userID, history)
+	r.trackChannelInterest(ctx, userID, view.Channel.ID)
+	if req.Hash != 0 && history.Hash == req.Hash {
+		return &tg.MessagesMessagesNotModified{Count: history.Count}, nil
+	}
+	return r.tgChannelHistoryMessages(ctx, userID, history), nil
 }
 
 func appendCommunitySearchChat(result tg.MessagesMessagesClass, view *domain.CommunityView) tg.MessagesMessagesClass {
@@ -788,7 +859,8 @@ func tgGlobalSearchMessages(viewerUserID int64, limit int, private domain.Messag
 	for _, hit := range hits {
 		messages = append(messages, hit.message)
 	}
-	// 全局搜索命中自己发的消息时 viewer 自己会出现在 users 里，须带 self 标志。
+	// When a global search hits a message the viewer sent, the viewer appears in
+	// users and must carry the self flag.
 	users := append(tgUsersForViewer(viewerUserID, private.Users), tgUsersForViewer(viewerUserID, channel.Users)...)
 	chats := tgChannels(viewerUserID, channel.Channels)
 	if hasMore {
@@ -989,8 +1061,10 @@ func searchFilterNeedsMediaStore(filter tg.MessagesFilterClass) bool {
 	}
 }
 
-// mediaCategoriesForFilter 把客户端共享媒体标签页过滤器映射为媒体索引的基础类别并集。
-// 复合标签页(PhotoVideo / RoundVoice)映射为多个基础类别;返回 nil 表示该过滤器不走媒体索引。
+// mediaCategoriesForFilter maps a client shared-media tab filter to the union of
+// base media-index categories. Composite tabs (PhotoVideo / RoundVoice) map to
+// several base categories; returning nil means the filter does not use the media
+// index.
 func mediaCategoriesForFilter(filter tg.MessagesFilterClass) []domain.MediaCategory {
 	switch filter.(type) {
 	case *tg.InputMessagesFilterPhotos:

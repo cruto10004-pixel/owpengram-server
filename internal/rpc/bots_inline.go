@@ -192,6 +192,13 @@ func (r *Router) onMessagesSetInlineBotResults(ctx context.Context, req *tg.Mess
 	if err != nil {
 		return false, err
 	}
+	// Inline results are delivered to users verbatim when they pick one, so the
+	// chat-text policy applies to the bot's result bodies as well.
+	for _, result := range results.Results {
+		if err := r.checkChatTextPolicy(ctx, result.Message); err != nil {
+			return false, err
+		}
+	}
 	if !r.inlines.resolveContext(ctx, r.clock.Now(), botID, req.QueryID, results) {
 		return false, queryIDInvalidErr()
 	}
@@ -543,6 +550,66 @@ func (r *Router) domainInlineResultFromTG(ctx context.Context, botID int64, raw 
 				ReplyMarkup: markup,
 				Media:       media,
 			}, nil
+		case *tg.InputBotInlineMessageWidget:
+			if err := validateInlineWidgetText(msg.Message, msg.Entities); err != nil {
+				return domain.BotInlineResult{}, err
+			}
+			mediaInput := &tg.InputMediaWidget{
+				AllowQueries: msg.AllowQueries, SharedWidget: msg.SharedWidget,
+				Width: msg.Width, Height: msg.Height, HTML: msg.HTML,
+			}
+			if publicData, ok := msg.GetPublicData(); ok {
+				mediaInput.SetPublicData(publicData)
+			}
+			if chatData, ok := msg.GetChatData(); ok {
+				mediaInput.SetChatData(chatData)
+			}
+			media, err := r.domainWidgetFromInline(ctx, botID, mediaInput)
+			if err != nil {
+				return domain.BotInlineResult{}, err
+			}
+			media.InvertMedia = msg.InvertMedia
+			markup, err := domainReplyMarkupForSender(msg.ReplyMarkup, true)
+			if err != nil {
+				return domain.BotInlineResult{}, replyMarkupErr(err)
+			}
+			return domain.BotInlineResult{
+				ID:          result.ID,
+				Type:        result.Type,
+				Title:       result.Title,
+				Description: result.Description,
+				Message:     msg.Message,
+				Entities:    domainMessageEntitiesForViewer(botID, msg.Entities),
+				ReplyMarkup: markup,
+				Media:       media,
+			}, nil
+		case *tg.InputBotInlineMessageWidgetID:
+			if err := validateInlineWidgetText(msg.Message, msg.Entities); err != nil {
+				return domain.BotInlineResult{}, err
+			}
+			mediaInput := &tg.InputMediaWidgetID{WidgetID: msg.WidgetID}
+			if chatData, ok := msg.GetChatData(); ok {
+				mediaInput.SetChatData(chatData)
+			}
+			media, err := r.domainWidgetFromID(ctx, botID, mediaInput)
+			if err != nil {
+				return domain.BotInlineResult{}, err
+			}
+			media.InvertMedia = msg.InvertMedia
+			markup, err := domainReplyMarkupForSender(msg.ReplyMarkup, true)
+			if err != nil {
+				return domain.BotInlineResult{}, replyMarkupErr(err)
+			}
+			return domain.BotInlineResult{
+				ID:          result.ID,
+				Type:        result.Type,
+				Title:       result.Title,
+				Description: result.Description,
+				Message:     msg.Message,
+				Entities:    domainMessageEntitiesForViewer(botID, msg.Entities),
+				ReplyMarkup: markup,
+				Media:       media,
+			}, nil
 		default:
 			return domain.BotInlineResult{}, sendMessageTypeInvalidErr()
 		}
@@ -658,6 +725,9 @@ func domainInlineWebDocument(input tg.InputWebDocument) (*domain.BotInlineWebDoc
 	if !validInlineWebMime(input.MimeType) {
 		return nil, webDocumentMimeInvalidErr()
 	}
+	if err := validateDocumentAttributeMaskCoords(input.Attributes); err != nil {
+		return nil, webDocumentInvalidErr()
+	}
 	return &domain.BotInlineWebDocument{
 		URL:        input.URL,
 		AccessHash: randomNonZeroInt64(),
@@ -721,6 +791,18 @@ func domainInlineTextMessage(botID int64, msg *tg.InputBotInlineMessageText) (st
 		return "", nil, nil, false, replyMarkupErr(err)
 	}
 	return msg.Message, domainMessageEntitiesForViewer(botID, msg.Entities), markup, msg.NoWebpage, nil
+}
+
+// validateInlineWidgetText bounds the optional caption carried alongside an
+// inline widget message.
+func validateInlineWidgetText(message string, entities []tg.MessageEntityClass) error {
+	if utf8.RuneCountInString(message) > maxSendMessageTextLength {
+		return messageTooLongErr()
+	}
+	if len(entities) > maxMessageEntityCount {
+		return entitiesTooLongErr()
+	}
+	return nil
 }
 
 func domainInlineMediaAutoMessage(botID int64, raw tg.InputBotInlineMessageClass) (string, []domain.MessageEntity, *domain.MessageReplyMarkup, error) {
@@ -821,15 +903,11 @@ func (r *Router) domainInlinePhotoMedia(ctx context.Context, input tg.InputPhoto
 	if r.deps.Files == nil {
 		return nil, mediaInvalidErr()
 	}
-	photoID, ok := inputPhotoID(input)
-	if !ok {
-		return nil, photoInvalidErr()
-	}
-	photo, found, err := r.deps.Files.GetPhoto(ctx, photoID)
+	photo, ok, err := r.inputPhotoWithAccess(ctx, input)
 	if err != nil {
 		return nil, internalErr()
 	}
-	if !found {
+	if !ok {
 		return nil, photoInvalidErr()
 	}
 	return &domain.MessageMedia{Kind: domain.MessageMediaKindPhoto, Photo: &photo}, nil
@@ -839,20 +917,14 @@ func (r *Router) domainInlineDocumentMedia(ctx context.Context, input tg.InputDo
 	if r.deps.Files == nil {
 		return nil, mediaInvalidErr()
 	}
-	docIDs, ok := inputDocumentCandidateIDs(input)
+	doc, ok, err := r.inputDocumentWithAccess(ctx, input)
+	if err != nil {
+		return nil, internalErr()
+	}
 	if !ok {
 		return nil, mediaInvalidErr()
 	}
-	for _, docID := range docIDs {
-		doc, found, err := r.deps.Files.GetDocument(ctx, docID)
-		if err != nil {
-			return nil, internalErr()
-		}
-		if found {
-			return messageMediaFromDocument(doc, false, 0), nil
-		}
-	}
-	return nil, mediaInvalidErr()
+	return messageMediaFromDocument(doc, false, 0), nil
 }
 
 func validInlineDocumentResultType(t string) bool {
@@ -1097,7 +1169,8 @@ func tgBotInlineResult(in domain.BotInlineResult) tg.BotInlineResultClass {
 		}
 		if in.Media.Kind == domain.MessageMediaKindGeo ||
 			in.Media.Kind == domain.MessageMediaKindVenue ||
-			in.Media.Kind == domain.MessageMediaKindContact {
+			in.Media.Kind == domain.MessageMediaKindContact ||
+			in.Media.Kind == domain.MessageMediaKindWidget {
 			return out
 		}
 		mediaMsg := &tg.BotInlineMessageMediaAuto{
@@ -1217,6 +1290,32 @@ func tgBotInlineMediaMessage(in domain.BotInlineResult) tg.BotInlineMessageClass
 			msg.SetReplyMarkup(markup)
 		}
 		return msg
+	case in.Media.Kind == domain.MessageMediaKindWidget && in.Media.Widget != nil:
+		widget := in.Media.Widget
+		msg := &tg.BotInlineMessageWidget{
+			Width:    widget.Width,
+			Height:   widget.Height,
+			Payload:  append([]byte(nil), widget.Payload...),
+			Message:  in.Message,
+			Entities: tgMessageEntities(in.Entities),
+		}
+		if widget.PublicData != "" {
+			msg.SetPublicData(widget.PublicData)
+			msg.SetPublicDataHash(widget.PublicDataHash)
+		}
+		if widget.ChatData != "" {
+			msg.SetChatData(widget.ChatData)
+		}
+		if widget.WidgetID != 0 {
+			msg.SetWidgetID(widget.WidgetID)
+		}
+		if in.Media.InvertMedia {
+			msg.SetInvertMedia(true)
+		}
+		if markup := tgReplyMarkup(in.ReplyMarkup); markup != nil {
+			msg.SetReplyMarkup(markup)
+		}
+		return msg
 	default:
 		return &tg.BotInlineMessageMediaAuto{
 			Message:  in.Message,
@@ -1237,7 +1336,7 @@ func tgInlineQueryPeerType(ctx context.Context, r *Router, userID, botID int64, 
 		return &tg.InlineQueryPeerTypePM{}
 	case domain.PeerTypeChannel:
 		if r.deps.Channels != nil {
-			// 只读 Megagroup 标志：走轻量 ResolveChannel，省 dialog/读态/boost 查询。
+			// Read-only Megagroup flag: use the lightweight ResolveChannel to save the dialog/read-state/boost queries.
 			if view, err := r.deps.Channels.ResolveChannel(ctx, userID, peer.ID); err == nil && !view.Channel.Megagroup {
 				return &tg.InlineQueryPeerTypeBroadcast{}
 			}

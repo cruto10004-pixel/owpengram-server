@@ -125,7 +125,7 @@ func TestBotVerificationConstructorIDs(t *testing.T) {
 	if tg.UserTypeID != 0xb1b8cc83 || tg.ChannelTypeID != 0x7ad15240 {
 		t.Fatalf("peer constructor ids = user %#x / channel %#x", tg.UserTypeID, tg.ChannelTypeID)
 	}
-	if tg.UserFullTypeID != 0xb90c2afd || tg.ChannelFullTypeID != 0xc4c4dd40 {
+	if tg.UserFullTypeID != 0x12c774ad || tg.ChannelFullTypeID != 0xc4c4dd40 {
 		t.Fatalf("full constructor ids = userFull %#x / channelFull %#x", tg.UserFullTypeID, tg.ChannelFullTypeID)
 	}
 	if tg.ChatInviteTypeID != 0x5c9d3702 || tg.BotInfoTypeID != 0x4d8a0299 {
@@ -146,7 +146,7 @@ func TestBotVerificationTLProjectionShapes(t *testing.T) {
 	}
 	decoded := &tg.BotVerification{}
 	tlRoundTrip(t, &value, decoded)
-	if decoded.BotID != 42 || decoded.Icon != 777 || decoded.Description.Text != "Verified by Acme" {
+	if decoded.BotID != 42 || decoded.Icon != 777 || decoded.Description.Text != "Verified by Acme" || len(decoded.Description.Entities) != 0 {
 		t.Fatalf("botVerification = %+v", decoded)
 	}
 	for _, bad := range []domain.BotVerification{
@@ -173,7 +173,7 @@ func TestBotVerificationTLProjectionShapes(t *testing.T) {
 	if !decodedSettings.GetCanModifyCustomDescription() || !decodedSettings.Flags.Has(1) {
 		t.Fatalf("can_modify_custom_description not on flags.1: %032b", uint32(decodedSettings.Flags))
 	}
-	if desc, ok := decodedSettings.GetCustomDescription(); !ok || desc.Text != "Verified by Acme Trust" ||
+	if desc, ok := decodedSettings.GetCustomDescription(); !ok || desc.Text != "Verified by Acme Trust" || len(desc.Entities) != 0 ||
 		!decodedSettings.Flags.Has(0) {
 		t.Fatalf("custom_description not on flags.0: %q ok=%v flags %032b", desc, ok, uint32(decodedSettings.Flags))
 	}

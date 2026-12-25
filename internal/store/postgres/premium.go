@@ -310,15 +310,44 @@ SELECT disallow_premium_gifts FROM account_settings WHERE user_id=$1
 			domain.PremiumSubscriptionActiveError{Until: int(premiumUntil.Unix())}
 	}
 
+	// A bot buyer pays from its own Stars wallet (bot_stars_balances): the income from settled
+	// invoices is recorded there, while the bot's user identity has no row in stars_balances. Going
+	// through the personal ledger below would report insufficient funds even with a full wallet.
+	// Human buyers keep using the personal ledger.
+	var buyerIsBot bool
+	if err := tx.QueryRow(ctx, `SELECT is_bot FROM users WHERE id=$1`, form.BuyerUserID).Scan(&buyerIsBot); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.PremiumPaymentForm{}, domain.PremiumEntitlement{}, domain.User{}, domain.StarsBalance{}, domain.ErrStarsInsufficient
+		}
+		return domain.PremiumPaymentForm{}, domain.PremiumEntitlement{}, domain.User{}, domain.StarsBalance{}, fmt.Errorf("load premium buyer: %w", err)
+	}
+
 	var balance int64
 	var granted bool
-	err = tx.QueryRow(ctx, `SELECT balance,granted FROM stars_balances WHERE user_id=$1 FOR UPDATE`,
-		form.BuyerUserID).Scan(&balance, &granted)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && balance < form.AmountStars) {
-		return domain.PremiumPaymentForm{}, domain.PremiumEntitlement{}, domain.User{}, domain.StarsBalance{}, domain.ErrStarsInsufficient
-	}
-	if err != nil {
-		return domain.PremiumPaymentForm{}, domain.PremiumEntitlement{}, domain.User{}, domain.StarsBalance{}, fmt.Errorf("load premium buyer balance: %w", err)
+	if buyerIsBot {
+		if !form.EffectiveDebitStars() {
+			return domain.PremiumPaymentForm{}, domain.PremiumEntitlement{}, domain.User{}, domain.StarsBalance{}, domain.ErrStarsInsufficient
+		}
+		var walletErr error
+		balance, walletErr = debitBotStarsWallet(ctx, tx, form.BuyerUserID, form.AmountStars,
+			domain.StarsReasonBotSpend, domain.Peer{Type: domain.PeerTypeUser, ID: form.RecipientUserID}, req.Date)
+		if walletErr != nil {
+			return domain.PremiumPaymentForm{}, domain.PremiumEntitlement{}, domain.User{}, domain.StarsBalance{}, walletErr
+		}
+		// A wallet spend has no stars_transactions row, so the entitlement records no transaction id: the wallet ledger is the proof.
+	} else {
+		lockSuffix := ""
+		if form.EffectiveDebitStars() {
+			lockSuffix = " FOR UPDATE"
+		}
+		err = tx.QueryRow(ctx, `SELECT balance,granted FROM stars_balances WHERE user_id=$1`+lockSuffix,
+			form.BuyerUserID).Scan(&balance, &granted)
+		if errors.Is(err, pgx.ErrNoRows) || form.EffectiveDebitStars() && err == nil && balance < form.AmountStars {
+			return domain.PremiumPaymentForm{}, domain.PremiumEntitlement{}, domain.User{}, domain.StarsBalance{}, domain.ErrStarsInsufficient
+		}
+		if err != nil {
+			return domain.PremiumPaymentForm{}, domain.PremiumEntitlement{}, domain.User{}, domain.StarsBalance{}, fmt.Errorf("load premium buyer balance: %w", err)
+		}
 	}
 	var starsTransactionID int64
 	if err := tx.QueryRow(ctx, `UPDATE stars_balances SET balance=balance-$2,updated_at=now()

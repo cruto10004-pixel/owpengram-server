@@ -28,7 +28,7 @@ const (
 	maxContactSetBlocked  = 5000
 )
 
-// registerContacts 注册 contacts.* RPC handler。
+// registerContacts registers contacts.* RPC handlers.
 func (r *Router) registerContacts(d *tlprofile.Dispatcher) {
 	registerRPC[*tg.ContactsGetContactsRequest](d, tlprofile.SemanticMethodContactsGetContacts, func(ctx context.Context, layerRequest *tg.ContactsGetContactsRequest) (any, error) {
 		return r.onContactsGetContacts(ctx, layerRequest.
@@ -1255,6 +1255,10 @@ func tgPeerSettings(settings domain.PeerSettings) tg.PeerSettings {
 		if settings.BusinessBotCanReply {
 			out.SetBusinessBotCanReply(true)
 		}
+	}
+	if settings.Spam {
+		// Layer 235 peerSettings.spam: the viewer marked this peer as spam.
+		out.SetSpam(true)
 	}
 	return out
 }

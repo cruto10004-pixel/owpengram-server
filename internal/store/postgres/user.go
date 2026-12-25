@@ -11,16 +11,18 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"telesrv/internal/domain"
 	"telesrv/internal/store"
 	"telesrv/internal/store/postgres/sqlcgen"
 )
 
-// UserStore 用 PostgreSQL 实现 store.UserStore。
+// UserStore implements store.UserStore with PostgreSQL.
 type UserStore struct {
-	db sqlcgen.DBTX
-	q  *sqlcgen.Queries
+	db          sqlcgen.DBTX
+	q           *sqlcgen.Queries
+	walletLinks func(context.Context, []int64) ([]domain.WalletLink, error)
 }
 
 const officialUsernameClaimAttempts = 3
@@ -37,11 +39,14 @@ type OfficialUsernameClaimResult struct {
 	Changed         bool
 }
 
-// NewUserStore 基于 pgx 连接池（或事务）创建 UserStore。
+// NewUserStore creates a UserStore on top of a pgx pool (or transaction).
 func NewUserStore(db sqlcgen.DBTX) *UserStore {
 	return &UserStore{db: db, q: sqlcgen.New(db)}
 }
 
+func (s *UserStore) SetLocalWalletLinks(links func(context.Context, []int64) ([]domain.WalletLink, error)) {
+	s.walletLinks = links
+}
 func (s *UserStore) ByID(ctx context.Context, id int64) (domain.User, bool, error) {
 	row, err := s.q.GetUserByID(ctx, id)
 	if err != nil {
@@ -69,7 +74,7 @@ func (s *UserStore) ByIDs(ctx context.Context, ids []int64) ([]domain.User, erro
 }
 
 func (s *UserStore) ByPhone(ctx context.Context, phone string) (domain.User, bool, error) {
-	// bot 行 phone 为空串（0090 起 phone 唯一性只覆盖非空值），空查询必须判未找到。
+	// A bot row's phone is the empty string (since 0090 phone uniqueness covers only non-empty values), so an empty lookup must report not-found.
 	if phone == "" {
 		return domain.User{}, false, nil
 	}
@@ -204,7 +209,7 @@ func (s *UserStore) Search(ctx context.Context, currentUserID int64, query, phon
 			EmojiStatusDocumentID:  row.EmojiStatusDocumentID,
 			EmojiStatusUntil:       int(row.EmojiStatusUntil),
 			EmojiStatusCollectible: collectible,
-			Color:                  peerColorFromModel(row.ColorSet, row.Color, row.ColorBackgroundEmojiID),
+			Color:                  peerColorFromModel(row.ColorSet, row.Color, row.ColorBackgroundEmojiID, row.ColorCollectible),
 			ProfileColor:           peerColorFromModel(row.ProfileColorSet, row.ProfileColor, row.ProfileColorBackgroundEmojiID),
 			LinkedCommunityID:      row.LinkedCommunityID,
 			LastSeenAt:             int(row.LastSeenAt),
@@ -609,7 +614,21 @@ func (s *UserStore) Create(ctx context.Context, u domain.User) (domain.User, err
 	return userFromModel(row), nil
 }
 
-// SetPremiumUntil 把会员到期时间设为绝对 Unix 秒（0 = 清除会员）。
+// SetSignupIP records the account's signup client IP used to lock one-time
+// starting grants to one account per address.
+func (s *UserStore) SetSignupIP(ctx context.Context, userID int64, ip string) error {
+	if userID == 0 || ip == "" {
+		return nil
+	}
+	if _, err := s.db.Exec(ctx, `
+INSERT INTO user_signup_ips (user_id, ip) VALUES ($1, $2)
+ON CONFLICT (user_id) DO UPDATE SET ip = EXCLUDED.ip`, userID, ip); err != nil {
+		return fmt.Errorf("set signup ip: %w", err)
+	}
+	return nil
+}
+
+// SetPremiumUntil sets the Premium expiry to an absolute Unix second (0 = clear Premium).
 func (s *UserStore) SetPremiumUntil(ctx context.Context, userID int64, until int) (domain.User, error) {
 	row, err := s.q.SetUserPremiumUntil(ctx, sqlcgen.SetUserPremiumUntilParams{
 		ID:               userID,
@@ -624,7 +643,7 @@ func (s *UserStore) SetPremiumUntil(ctx context.Context, userID int64, until int
 	return userFromModel(row), nil
 }
 
-// SetVerified 设置/取消用户认证标记。
+// SetVerified sets/clears the user's verified flag.
 func (s *UserStore) SetVerified(ctx context.Context, userID int64, verified bool) (domain.User, error) {
 	row, err := s.q.SetUserVerified(ctx, sqlcgen.SetUserVerifiedParams{
 		ID:       userID,
@@ -639,7 +658,7 @@ func (s *UserStore) SetVerified(ctx context.Context, userID int64, verified bool
 	return userFromModel(row), nil
 }
 
-// SetSupport 设置/取消用户的 support 标记（官方客服账号）。
+// SetSupport sets/clears the user's support flag (official support account).
 func (s *UserStore) SetSupport(ctx context.Context, userID int64, support bool) (domain.User, error) {
 	row, err := s.q.SetUserSupport(ctx, sqlcgen.SetUserSupportParams{
 		ID:      userID,
@@ -654,7 +673,7 @@ func (s *UserStore) SetSupport(ctx context.Context, userID int64, support bool) 
 	return userFromModel(row), nil
 }
 
-// SetScamFake 设置/取消用户的 scam 与 fake 标记（bot 复用同一路径）。
+// SetScamFake sets/clears the user's scam and fake flags (bots reuse the same path).
 func (s *UserStore) SetScamFake(ctx context.Context, userID int64, scam, fake bool) (domain.User, error) {
 	if scam && fake {
 		return domain.User{}, domain.ErrPeerModerationFlagsInvalid
@@ -774,7 +793,7 @@ ORDER BY picked.user_id`, userID, limit)
 	return out, nil
 }
 
-// SweepExpiredPremium 清空到期会员行并返回清理后的用户。
+// SweepExpiredPremium clears expired Premium rows and returns the swept users.
 func (s *UserStore) SweepExpiredPremium(ctx context.Context, now int64, limit int) ([]domain.User, error) {
 	if limit <= 0 {
 		return nil, nil
@@ -808,14 +827,14 @@ func (s *UserStore) UpdateEmojiStatus(ctx context.Context, userID int64, status 
 	}
 	var row sqlcgen.User
 	if status.Collectible.Empty() {
-		row, err = updateEmojiStatusRow(ctx, s.db, s.q, userID, status, params)
+		row, err = s.updateEmojiStatusRow(ctx, s.db, s.q, userID, status, params)
 	} else {
 		// Serialize selection against transfer/export/burn. RPC-level ownership
 		// checks are advisory; this lock is the write-boundary invariant that
 		// prevents a concurrent lifecycle commit from leaving a non-owned gift
 		// installed after its invalidation trigger already ran.
 		err = withTx(ctx, s.db, "update collectible emoji status", func(tx pgx.Tx) error {
-			row, err = updateEmojiStatusRow(ctx, tx, sqlcgen.New(tx), userID, status, params)
+			row, err = s.updateEmojiStatusRow(ctx, tx, sqlcgen.New(tx), userID, status, params)
 			return err
 		})
 	}
@@ -853,7 +872,7 @@ func (s *UserStore) UpdateEmojiStatusWithEvent(ctx context.Context, userID int64
 	}
 	var row sqlcgen.User
 	err = withTx(ctx, s.db, "update emoji status with event", func(tx pgx.Tx) error {
-		row, err = updateEmojiStatusRow(ctx, tx, sqlcgen.New(tx), userID, status, params)
+		row, err = s.updateEmojiStatusRow(ctx, tx, sqlcgen.New(tx), userID, status, params)
 		if err != nil {
 			return err
 		}
@@ -874,16 +893,136 @@ func (s *UserStore) UpdateEmojiStatusWithEvent(ctx context.Context, userID int64
 	return userFromModel(row), event, nil
 }
 
-func updateEmojiStatusRow(ctx context.Context, db sqlcgen.DBTX, q *sqlcgen.Queries, userID int64, status domain.UserEmojiStatus, params sqlcgen.UpdateUserEmojiStatusParams) (sqlcgen.User, error) {
-	// telesrv has no collectible-gift ownership left to verify against, so a
-	// collectible emoji status can never be legitimately set.
+func (s *UserStore) updateEmojiStatusRow(ctx context.Context, db sqlcgen.DBTX, q *sqlcgen.Queries, userID int64, status domain.UserEmojiStatus, params sqlcgen.UpdateUserEmojiStatusParams) (sqlcgen.User, error) {
 	if !status.Collectible.Empty() {
-		return sqlcgen.User{}, domain.ErrEmojiStatusCollectibleInvalid
+		if s.walletLinks != nil {
+			if err := lockLocalWalletStatus(ctx, db, userID); err != nil {
+				return sqlcgen.User{}, err
+			}
+		}
+		var lockedID int64
+		if err := db.QueryRow(ctx, `
+SELECT id FROM unique_star_gifts WHERE id=$1 FOR UPDATE`, status.Collectible.CollectibleID).Scan(&lockedID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return sqlcgen.User{}, domain.ErrStarGiftCollectibleInvalid
+			}
+			return sqlcgen.User{}, err
+		}
+		gift, found, err := NewStarGiftStore(db).UniqueByID(ctx, lockedID)
+		if err != nil {
+			return sqlcgen.User{}, err
+		}
+		expected, valid := domain.CollectibleEmojiStatus(gift)
+		if !found || !valid || gift.Burned || expected != status.Collectible {
+			return sqlcgen.User{}, domain.ErrStarGiftCollectibleInvalid
+		}
+		if gift.Owner != (domain.Peer{Type: domain.PeerTypeUser, ID: userID}) || gift.OwnerAddress != "" {
+			if err := s.validateLocalWalletEmojiStatus(ctx, db, userID, gift); err != nil {
+				return sqlcgen.User{}, err
+			}
+		}
 	}
 	return q.UpdateUserEmojiStatus(ctx, params)
 }
 
-// UpdateBirthday 更新用户生日（零值 Birthday 表示清除）。
+func (s *UserStore) validateLocalWalletEmojiStatus(ctx context.Context, db sqlcgen.DBTX, userID int64, gift domain.UniqueStarGift) error {
+	if s.walletLinks == nil || gift.Owner != (domain.Peer{}) || gift.GiftAddress != "" || gift.OwnerAddress == "" {
+		return domain.ErrStarGiftCollectibleInvalid
+	}
+	links, err := s.walletLinks(ctx, []int64{userID})
+	if err != nil {
+		return err
+	}
+	if len(links) != 1 || links[0].UserID != userID {
+		return domain.ErrStarGiftCollectibleInvalid
+	}
+	addresses := domain.WalletAddressForms(links[0].Address)
+	if len(addresses) == 0 {
+		return domain.ErrStarGiftCollectibleInvalid
+	}
+	var owned bool
+	err = db.QueryRow(ctx, `
+SELECT EXISTS (
+  SELECT 1 FROM peer_star_gifts
+  WHERE id=$1 AND owner_peer_type='user' AND owner_peer_id=$2 AND lifecycle_status='exported'
+) AND $3=ANY($4::text[])`, gift.SourceSavedGiftID, userID, gift.OwnerAddress, addresses).Scan(&owned)
+	if err != nil {
+		return err
+	}
+	if !owned {
+		return domain.ErrStarGiftCollectibleInvalid
+	}
+	return nil
+}
+
+const localWalletStatusLockKey = `hashtextextended('local-wallet-emoji-status:' || $1::bigint::text, 0)`
+
+func lockLocalWalletStatus(ctx context.Context, db sqlcgen.DBTX, userID int64) error {
+	_, err := db.Exec(ctx, `SELECT pg_advisory_xact_lock(`+localWalletStatusLockKey+`)`, userID)
+	return err
+}
+func (s *UserStore) CommitLocalWalletLink(ctx context.Context, userID int64, commit func(func(domain.WalletLink) error) (domain.WalletLink, error)) (domain.WalletLink, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	pool, ok := s.db.(*pgxpool.Pool)
+	if !ok {
+		return domain.WalletLink{}, errors.New("wallet link commit requires a postgres pool")
+	}
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return domain.WalletLink{}, err
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(`+localWalletStatusLockKey+`)`, userID); err != nil {
+		_ = conn.Hijack().Close(context.Background())
+		return domain.WalletLink{}, err
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := conn.Exec(unlockCtx, `SELECT pg_advisory_unlock(`+localWalletStatusLockKey+`)`, userID); err != nil {
+			_ = conn.Hijack().Close(unlockCtx)
+		}
+	}()
+	return commit(func(link domain.WalletLink) error {
+		return withTx(ctx, conn, "clear old wallet status", func(tx pgx.Tx) error {
+			return clearLocalWalletStatus(ctx, tx, userID, link)
+		})
+	})
+}
+func clearLocalWalletStatus(ctx context.Context, tx pgx.Tx, userID int64, link domain.WalletLink) error {
+	addresses := domain.WalletAddressForms(link.Address)
+	var cleared int64
+	err := tx.QueryRow(ctx, `
+UPDATE public.users u
+   SET emoji_status_document_id=0, emoji_status_until=0, emoji_status_collectible_id=NULL,
+       emoji_status_collectible='{}'::jsonb, updated_at=now()
+  FROM public.unique_star_gifts g
+ WHERE u.id=$1 AND u.emoji_status_collectible_id=g.id AND g.owner_address<>''
+   AND NOT COALESCE(g.owner_address=ANY($2::text[]),false)
+RETURNING u.id`, userID, addresses).Scan(&cleared)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if err == nil {
+		if _, err := NewUpdateEventStore(tx).AppendAllocatedWithDispatch(ctx, cleared, domain.UpdateEvent{
+			Type: domain.UpdateEventUserEmojiStatus,
+			Peer: domain.Peer{Type: domain.PeerTypeUser, ID: cleared},
+			Date: int(time.Now().Unix()),
+		}, [8]byte{}, 0); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec(ctx, `
+UPDATE public.users u
+   SET color_collectible = '{}'::jsonb, updated_at=now()
+  FROM public.unique_star_gifts g
+ WHERE u.id=$1 AND u.color_collectible @> jsonb_build_object('collectible_id', g.id)
+   AND g.owner_address<>'' AND NOT COALESCE(g.owner_address=ANY($2::text[]),false)`, userID, addresses)
+	return err
+}
+
+// UpdateBirthday updates the user's birthday (a zero-value Birthday clears it).
 func (s *UserStore) UpdateBirthday(ctx context.Context, userID int64, birthday domain.Birthday) (domain.User, error) {
 	row, err := s.q.UpdateUserBirthday(ctx, sqlcgen.UpdateUserBirthdayParams{
 		ID:            userID,
@@ -900,7 +1039,24 @@ func (s *UserStore) UpdateBirthday(ctx context.Context, userID int64, birthday d
 	return userFromModel(row), nil
 }
 
-// UpdatePersonalChannel 设置/清除资料页个人频道（channelID=0 表示清除）。
+// UpdatePersonalChannel sets/clears the profile-page personal channel (channelID=0 clears it).
+// UpdateUserLanguage persists a normalized primary client language for
+// aggregate channel statistics. Invalid/empty input or missing/deleted users
+// are no-ops so telemetry never fails the calling RPC.
+func (s *UserStore) UpdateUserLanguage(ctx context.Context, userID int64, languageCode string) error {
+	language := domain.NormalizeUserLanguage(languageCode)
+	if userID == 0 || language == "" {
+		return nil
+	}
+	if err := s.q.UpdateUserLanguage(ctx, sqlcgen.UpdateUserLanguageParams{
+		ID:           userID,
+		LanguageCode: language,
+	}); err != nil {
+		return fmt.Errorf("update user language: %w", err)
+	}
+	return nil
+}
+
 func (s *UserStore) UpdatePersonalChannel(ctx context.Context, userID int64, channelID int64) (domain.User, error) {
 	row, err := s.q.UpdateUserPersonalChannel(ctx, sqlcgen.UpdateUserPersonalChannelParams{
 		ID:                userID,
@@ -931,7 +1087,12 @@ func (s *UserStore) UpdateColor(ctx context.Context, userID int64, forProfile bo
 		}
 		return userFromModel(row), nil
 	}
+	palette, err := json.Marshal(color.Collectible)
+	if err != nil {
+		return domain.User{}, err
+	}
 	row, err := s.q.UpdateUserColor(ctx, sqlcgen.UpdateUserColorParams{
+		ColorCollectible:  palette,
 		ID:                userID,
 		ColorSet:          color.HasColor,
 		Color:             int32(color.Color),
@@ -946,7 +1107,7 @@ func (s *UserStore) UpdateColor(ctx context.Context, userID int64, forProfile bo
 	return userFromModel(row), nil
 }
 
-// premiumUntilFromModel 把可空 timestamptz 转为 Unix 秒（NULL → 0）。
+// premiumUntilFromModel converts a nullable timestamptz to Unix seconds (NULL -> 0).
 func premiumUntilFromModel(t pgtype.Timestamptz) int {
 	if !t.Valid {
 		return 0
@@ -954,7 +1115,7 @@ func premiumUntilFromModel(t pgtype.Timestamptz) int {
 	return int(t.Time.Unix())
 }
 
-// premiumUntilToModel 把 Unix 秒转为可空 timestamptz（<=0 → NULL）。
+// premiumUntilToModel converts Unix seconds to a nullable timestamptz (<=0 -> NULL).
 func premiumUntilToModel(until int) pgtype.Timestamptz {
 	if until <= 0 {
 		return pgtype.Timestamptz{}
@@ -986,6 +1147,7 @@ func userFromModel(r sqlcgen.User) domain.User {
 		About:                  r.About,
 		Username:               r.Username,
 		CountryCode:            r.CountryCode,
+		LanguageCode:           r.LanguageCode,
 		Verified:               r.Verified,
 		Scam:                   r.Scam,
 		Fake:                   r.Fake,
@@ -999,7 +1161,7 @@ func userFromModel(r sqlcgen.User) domain.User {
 		Birthday:               domain.Birthday{Day: int(r.BirthdayDay), Month: int(r.BirthdayMonth), Year: int(r.BirthdayYear)},
 		PersonalChannelID:      r.PersonalChannelID,
 		LinkedCommunityID:      r.LinkedCommunityID,
-		Color:                  peerColorFromModel(r.ColorSet, r.Color, r.ColorBackgroundEmojiID),
+		Color:                  peerColorFromModel(r.ColorSet, r.Color, r.ColorBackgroundEmojiID, r.ColorCollectible),
 		ProfileColor:           peerColorFromModel(r.ProfileColorSet, r.ProfileColor, r.ProfileColorBackgroundEmojiID),
 		LastSeenAt:             int(r.LastSeenAt),
 		Deleted:                r.DeletedAt.Valid,
@@ -1047,8 +1209,15 @@ func mustDecodeEmojiStatusCollectible(id *int64, raw []byte) domain.EmojiStatusC
 	return collectible
 }
 
-func peerColorFromModel(hasColor bool, color int32, backgroundEmojiID int64) domain.PeerColor {
+func peerColorFromModel(hasColor bool, color int32, backgroundEmojiID int64, raw ...[]byte) domain.PeerColor {
+	var palette domain.CollectiblePeerColor
+	if len(raw) != 0 {
+		if err := json.Unmarshal(raw[0], &palette); err != nil || !palette.Valid() {
+			palette = domain.CollectiblePeerColor{}
+		}
+	}
 	return domain.PeerColor{
+		Collectible:       palette,
 		HasColor:          hasColor,
 		Color:             int(color),
 		BackgroundEmojiID: backgroundEmojiID,

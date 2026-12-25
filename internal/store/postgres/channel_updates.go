@@ -168,7 +168,8 @@ func (s *ChannelStore) listChannelDifferenceAttempt(ctx context.Context, req dom
 	if err := populateChannelDifferenceUnreadFlags(ctx, s.db, req.UserID, diff.NewMessages, base); err != nil {
 		return domain.ChannelDifference{}, false, err
 	}
-	// OtherUpdates 里带消息的事件未读/提及标记一次批量回填（原来逐事件一条 SQL 的 N+1）。
+	// Batch-fill the unread/mention flags for message-bearing events in OtherUpdates in one go
+	// (previously an N+1 of one SQL per event).
 	otherMsgs := make([]domain.ChannelMessage, 0, len(diff.OtherUpdates))
 	otherIdx := make([]int, 0, len(diff.OtherUpdates))
 	for i := range diff.OtherUpdates {
@@ -685,6 +686,7 @@ func adminLogEventTypesForFilter(filter domain.ChannelAdminLogFilter) []string {
 	if filter.Settings {
 		types = append(types,
 			string(domain.ChannelAdminLogToggleSignatures),
+			string(domain.ChannelAdminLogToggleSignatureProfiles),
 			string(domain.ChannelAdminLogTogglePreHistoryHidden),
 			string(domain.ChannelAdminLogToggleAntiSpam),
 			string(domain.ChannelAdminLogToggleAutotranslation),

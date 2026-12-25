@@ -8,7 +8,7 @@ import (
 	"github.com/owpengram/owpengram-td/tgerr"
 )
 
-// sendTestPoll 用 sendMedia 发一个 poll，返回消息与 poll id。
+// sendTestPoll sends a poll via sendMedia and returns the message with the poll id.
 func sendTestPoll(t *testing.T, r *Router, fromID int64, peer tg.InputPeerClass, randomID int64, mutate func(*tg.InputMediaPoll)) *tg.Message {
 	t.Helper()
 	media := &tg.InputMediaPoll{
@@ -93,7 +93,7 @@ func TestSendVotePrivateChooseChangeRetract(t *testing.T) {
 	msg := sendTestPoll(t, r, owner.ID, &tg.InputPeerUser{UserID: friend.ID, AccessHash: friend.AccessHash}, 4002, nil)
 	pollID := msg.Media.(*tg.MessageMediaPoll).Poll.ID
 
-	// friend 的 box id 与 owner 的相同（同一会话双方各自 box 计数都从 1 开始且只有这一条）。
+	// friend's box id equals owner's (in one chat, both sides' box counters start at 1 and this is the only message).
 	friendCtx := WithUserID(ctx, friend.ID)
 	updates, err := r.onMessagesSendVote(friendCtx, &tg.MessagesSendVoteRequest{
 		Peer:    peerForFriend,
@@ -118,7 +118,7 @@ func TestSendVotePrivateChooseChangeRetract(t *testing.T) {
 		t.Fatalf("option 0 = %+v, want not chosen 0 voters", v)
 	}
 
-	// 改票：单选 poll 重投另一项。
+	// Change vote: for a single-choice poll, vote for another option.
 	updates, err = r.onMessagesSendVote(friendCtx, &tg.MessagesSendVoteRequest{
 		Peer:    peerForFriend,
 		MsgID:   msg.ID,
@@ -136,7 +136,7 @@ func TestSendVotePrivateChooseChangeRetract(t *testing.T) {
 		t.Fatalf("after change option 1 = %+v, want cleared", v)
 	}
 
-	// 撤票：空 options。
+	// Retract vote: empty options.
 	updates, err = r.onMessagesSendVote(friendCtx, &tg.MessagesSendVoteRequest{
 		Peer:  peerForFriend,
 		MsgID: msg.ID,
@@ -149,7 +149,7 @@ func TestSendVotePrivateChooseChangeRetract(t *testing.T) {
 		t.Fatalf("total after retract = %d, want 0", total)
 	}
 
-	// 非法选项。
+	// Invalid option.
 	if _, err := r.onMessagesSendVote(friendCtx, &tg.MessagesSendVoteRequest{
 		Peer:    peerForFriend,
 		MsgID:   msg.ID,
@@ -157,7 +157,7 @@ func TestSendVotePrivateChooseChangeRetract(t *testing.T) {
 	}); err == nil || !tgerr.Is(err, "OPTION_INVALID") {
 		t.Fatalf("invalid option err = %v, want OPTION_INVALID", err)
 	}
-	// 单选投两项。
+	// Two options on a single-choice poll.
 	if _, err := r.onMessagesSendVote(friendCtx, &tg.MessagesSendVoteRequest{
 		Peer:    peerForFriend,
 		MsgID:   msg.ID,
@@ -183,10 +183,11 @@ func TestSendVoteQuizRevealsAndLocks(t *testing.T) {
 		in.SetCorrectAnswers([]int{1})
 		in.SetSolution("blue is correct")
 		in.SetSolutionEntities([]tg.MessageEntityClass{})
+		in.SetSolutionMedia(&tg.InputMediaDocument{ID: &tg.InputDocument{ID: 555, AccessHash: 5}})
 	})
 	friendCtx := WithUserID(ctx, friend.ID)
 
-	// 投票前（owner 自己查结果）不得泄漏 correct/solution。
+	// Before voting (the owner checking results itself), correct/solution must not leak.
 	ownerCtx := WithUserID(ctx, owner.ID)
 	preUpdates, err := r.onMessagesGetPollResults(ownerCtx, &tg.MessagesGetPollResultsRequest{
 		Peer:  &tg.InputPeerUser{UserID: friend.ID, AccessHash: friend.AccessHash},
@@ -199,13 +200,16 @@ func TestSendVoteQuizRevealsAndLocks(t *testing.T) {
 	if _, has := preResults.GetSolution(); has {
 		t.Fatal("solution must not leak before voting/closing")
 	}
+	if _, has := preResults.GetSolutionMedia(); has {
+		t.Fatal("solution media must not leak before voting/closing")
+	}
 	for _, v := range votersByOption(t, preResults) {
 		if v.Correct {
 			t.Fatal("correct flag must not leak before voting/closing")
 		}
 	}
 
-	// friend 答错：correct 标在正确选项上，solution 揭示。
+	// friend answers wrong: correct is marked on the right option and solution is revealed.
 	updates, err := r.onMessagesSendVote(friendCtx, &tg.MessagesSendVoteRequest{
 		Peer:    peerForFriend,
 		MsgID:   msg.ID,
@@ -225,8 +229,19 @@ func TestSendVoteQuizRevealsAndLocks(t *testing.T) {
 	if solution, has := results.GetSolution(); !has || solution != "blue is correct" {
 		t.Fatalf("solution = %q (%v), want revealed after voting", solution, has)
 	}
+	solutionMedia, has := results.GetSolutionMedia()
+	if !has {
+		t.Fatal("solution media missing after voting")
+	}
+	docMedia, ok := solutionMedia.(*tg.MessageMediaDocument)
+	if !ok {
+		t.Fatalf("solution media = %T, want document", solutionMedia)
+	}
+	if doc, ok := docMedia.Document.(*tg.Document); !ok || doc.ID != 555 {
+		t.Fatalf("solution media document = %#v, want id 555", docMedia.Document)
+	}
 
-	// quiz 不可改票/撤票。
+	// A quiz cannot be re-voted or retracted.
 	if _, err := r.onMessagesSendVote(friendCtx, &tg.MessagesSendVoteRequest{
 		Peer:    peerForFriend,
 		MsgID:   msg.ID,
@@ -260,7 +275,7 @@ func TestEditMessageClosePoll(t *testing.T) {
 		return req
 	}
 
-	// 非创建者不能关闭。
+	// A non-creator cannot close it.
 	friendClose := &tg.MessagesEditMessageRequest{Peer: friendPeer, ID: msg.ID}
 	friendClose.SetMedia(&tg.InputMediaPoll{Poll: tg.Poll{ID: pollID, Closed: true}})
 	if _, err := r.onMessagesEditMessage(friendCtx, friendClose); err == nil || !tgerr.Is(err, "MESSAGE_AUTHOR_REQUIRED") {
@@ -276,7 +291,7 @@ func TestEditMessageClosePoll(t *testing.T) {
 		t.Fatal("poll should be closed after edit")
 	}
 
-	// 关闭后投票必须被拒。
+	// Voting must be rejected after closing.
 	if _, err := r.onMessagesSendVote(friendCtx, &tg.MessagesSendVoteRequest{
 		Peer:    friendPeer,
 		MsgID:   msg.ID,
@@ -285,7 +300,7 @@ func TestEditMessageClosePoll(t *testing.T) {
 		t.Fatalf("vote on closed poll err = %v, want MESSAGE_POLL_CLOSED", err)
 	}
 
-	// 对端视角读取也必须看到 closed（权威覆盖快照）。
+	// The peer's view must also see closed (authoritative state overrides the snapshot).
 	res, err := r.onMessagesGetPollResults(friendCtx, &tg.MessagesGetPollResultsRequest{Peer: friendPeer, MsgID: msg.ID})
 	if err != nil {
 		t.Fatalf("getPollResults after close: %v", err)
@@ -304,7 +319,7 @@ func TestGetPollVotesPublicOnly(t *testing.T) {
 	ownerCtx := WithUserID(ctx, owner.ID)
 	friendCtx := WithUserID(ctx, friend.ID)
 
-	// 非公开 poll：getPollVotes 拒绝。
+	// Non-public poll: getPollVotes rejects.
 	anonymous := sendTestPoll(t, r, owner.ID, ownerPeer, 4005, nil)
 	if _, err := r.onMessagesGetPollVotes(ownerCtx, &tg.MessagesGetPollVotesRequest{
 		Peer: ownerPeer, ID: anonymous.ID, Limit: 10,
@@ -403,5 +418,63 @@ func TestSendMediaPollValidation(t *testing.T) {
 		in.SetCorrectAnswers([]int{0})
 	}); err == nil || !tgerr.Is(err, "MEDIA_INVALID") {
 		t.Fatalf("non-quiz with correct err = %v, want MEDIA_INVALID", err)
+	}
+}
+
+func TestGetUnreadPollVotesAndReadBoundary(t *testing.T) {
+	ctx := context.Background()
+	r, owner, friend := newMediaTestRouter(t)
+	ownerPeer := &tg.InputPeerUser{UserID: friend.ID, AccessHash: friend.AccessHash}
+	friendPeer := &tg.InputPeerUser{UserID: owner.ID, AccessHash: owner.AccessHash}
+	ownerCtx := WithUserID(ctx, owner.ID)
+	friendCtx := WithUserID(ctx, friend.ID)
+
+	msg := sendTestPoll(t, r, owner.ID, ownerPeer, 4099, nil)
+	if _, err := r.onMessagesSendVote(friendCtx, &tg.MessagesSendVoteRequest{
+		Peer:    friendPeer,
+		MsgID:   msg.ID,
+		Options: [][]byte{{1}},
+	}); err != nil {
+		t.Fatalf("sendVote: %v", err)
+	}
+	unread, err := r.onMessagesGetUnreadPollVotes(ownerCtx, &tg.MessagesGetUnreadPollVotesRequest{
+		Peer:  ownerPeer,
+		Limit: 10,
+	})
+	if err != nil {
+		t.Fatalf("getUnreadPollVotes: %v", err)
+	}
+	page, ok := unread.(*tg.MessagesMessages)
+	if !ok {
+		t.Fatalf("getUnreadPollVotes = %T, want *tg.MessagesMessages", unread)
+	}
+	if len(page.Messages) != 1 {
+		t.Fatalf("unread poll messages = %d, want 1", len(page.Messages))
+	}
+	if got, ok := page.Messages[0].(*tg.Message); !ok || got.ID != msg.ID {
+		t.Fatalf("unread poll message = %#v, want id %d", page.Messages[0], msg.ID)
+	}
+	nonCreator, err := r.onMessagesGetUnreadPollVotes(friendCtx, &tg.MessagesGetUnreadPollVotesRequest{
+		Peer:  friendPeer,
+		Limit: 10,
+	})
+	if err != nil {
+		t.Fatalf("non-creator getUnreadPollVotes: %v", err)
+	}
+	if len(nonCreator.(*tg.MessagesMessages).Messages) != 0 {
+		t.Fatalf("non-creator unread poll messages = %+v, want empty", nonCreator)
+	}
+	if _, err := r.onMessagesReadPollVotes(ownerCtx, &tg.MessagesReadPollVotesRequest{Peer: ownerPeer}); err != nil {
+		t.Fatalf("readPollVotes: %v", err)
+	}
+	after, err := r.onMessagesGetUnreadPollVotes(ownerCtx, &tg.MessagesGetUnreadPollVotesRequest{
+		Peer:  ownerPeer,
+		Limit: 10,
+	})
+	if err != nil {
+		t.Fatalf("getUnreadPollVotes after read: %v", err)
+	}
+	if len(after.(*tg.MessagesMessages).Messages) != 0 {
+		t.Fatalf("unread poll messages after read = %+v, want empty", after)
 	}
 }

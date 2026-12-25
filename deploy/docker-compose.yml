@@ -1,34 +1,28 @@
-# Optional PostgreSQL and MinIO in Docker, for anyone who would rather
-# run those themselves than use the built-in PostgreSQL and local-disk media.
-# The server does NOT start or stop any of this -- bring it up yourself before
-# the server, and keep it running:
+# telesrv phase-1 third-party dependencies (for development).
 #
-#   docker compose -f deploy/docker-compose.yml up -d
-#   docker compose -f deploy/docker-compose.yml ps
-#   docker compose -f deploy/docker-compose.yml down        (keeps the volumes)
-#   docker compose -f deploy/docker-compose.yml down -v     (deletes the data too)
+#   Start:  docker compose up -d
+#   Status: docker compose ps
+#   Stop:   docker compose down          (keeps data volumes)
+#   Reset:  docker compose down -v        (deletes data volumes too, resetting schema/data)
 #
-# Then, in the admin panel's first-run setup (or in .env), choose "My own
-# PostgreSQL" with
-#   postgres://owpengram:owpengram@127.0.0.1:5432/owpengram?sslmode=disable
-# and, for media, S3 with endpoint 127.0.0.1:9000, bucket owpengram-media,
-# access key owpengram, secret key owpengram123, path-style on.
-#
-# Container and volume names default to "owpengram"; override them with
-# TELESRV_DOCKER_PROJECT / TELESRV_DOCKER_PREFIX. An install that used to be
-# started by owpengram-ctl with the older "telesrv" names (volumes
-# telesrv_pgdata / telesrv_miniodata) must set both to "telesrv" here, or this
-# file would create new, empty volumes next to the old ones.
-name: ${TELESRV_DOCKER_PROJECT:-owpengram}
+# main / v2 use telesrv_main / telesrv_v2 respectively; the legacy telesrv database is
+# kept only for compatibility and manual migration.
+# The server-side connection strings use each branch's defaults in internal/config/config.go
+# (localhost:5432 / localhost:6399).
+name: telesrv
 
 services:
   postgres:
     image: postgres:17-alpine
-    container_name: ${TELESRV_DOCKER_PREFIX:-owpengram}-postgres
-    # 全库已去分区（普通表），max_locks_per_transaction 默认 64 已够；512 仅留余量，对内存近乎零开销。
-    # pg_stat_statements：聚合各 SQL 的累计/平均耗时与调用次数，用于定位 postgres 容器 CPU 热点
-    # （telesrv 是宿主进程，docker stats 里的 CPU 尖峰是本容器）。需 CREATE EXTENSION 后才有视图：
-    #   docker exec -i owpengram-postgres psql -U telesrv -d telesrv -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements;"
+    container_name: telesrv-postgres
+    # The whole database is de-partitioned (ordinary tables); the default
+    # max_locks_per_transaction of 64 is enough; 512 just leaves headroom at near-zero
+    # memory cost.
+    # pg_stat_statements: aggregates each SQL's cumulative/average duration and call
+    # count, to locate postgres-container CPU hotspots (telesrv is a host process, so
+    # the CPU spikes in docker stats are this container). A view exists only after
+    # CREATE EXTENSION:
+    #   docker exec -i telesrv-postgres psql -U telesrv -d telesrv -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements;"
     command:
       - "postgres"
       - "-c"
@@ -103,8 +97,7 @@ services:
       MINIO_ROOT_PASSWORD: ${TELESRV_S3_SECRET_ACCESS_KEY:-owpengram123}
       MINIO_DEFAULT_BUCKETS: ${TELESRV_S3_BUCKET:-owpengram-media}
     ports:
-      - "127.0.0.1:9000:9000" # <-- якщо S3 використовує тільки локальний бекенд
-      - "127.0.0.1:9001:9001" # <-- Web UI Minio (можна залишити без 127.0.0.1, якщо потрібен адмін-веб ззовні)
+      - "6399:6379"   # host port 6379 is often taken by other projects; telesrv exposes 6399 (still 6379 inside the container)
     volumes:
       - miniodata:/bitnami/minio/data
     healthcheck:

@@ -3,6 +3,7 @@ package links
 import (
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -136,6 +137,22 @@ func (b AppLinkBuilder) BuildUsername(username string, query url.Values) string 
 	return b.Build("resolve", query)
 }
 
+// BuildUser links a numeric user ID. The legacy shape matches the Telegram
+// tg://user?id= form under the configured app scheme; host-based clients get
+// /user?id=... under the configured host root.
+func (b AppLinkBuilder) BuildUser(userID int64) string {
+	return b.Build("user", url.Values{"id": []string{strconv.FormatInt(userID, 10)}})
+}
+
+// BuildInvite links a chat invite hash. Host-based multi-server clients get the
+// t.me path form /+HASH; the legacy scheme keeps the official join?invite= query.
+func (b AppLinkBuilder) BuildInvite(hash string) string {
+	if b.baseHost != "" {
+		return b.Build("+"+hash, nil)
+	}
+	return b.Build("join", url.Values{"invite": []string{hash}})
+}
+
 // AcceptsEntityURL reports whether a raw custom-scheme URL belongs to this
 // server's configured app-link namespace. The legacy route-as-host scheme is
 // accepted for rollout compatibility; a distinct host-based scheme is limited
@@ -234,7 +251,6 @@ func ValidateBaseURL(raw string) (string, error) {
 	if parsed.Fragment != "" {
 		return "", fmt.Errorf("fragment is not allowed")
 	}
-	parsed.Path = strings.TrimRight(parsed.Path, "/")
 	return strings.TrimRight(parsed.String(), "/"), nil
 }
 
@@ -244,12 +260,11 @@ func Build(baseURL, path string, query url.Values) string {
 		baseURL = DefaultPublicBaseURL
 	}
 	parsed, _ := url.Parse(baseURL)
-	basePath := strings.TrimRight(parsed.Path, "/")
 	path = strings.TrimLeft(path, "/")
 	if path != "" {
-		parsed.Path = basePath + "/" + path
-	} else if basePath != "" {
-		parsed.Path = basePath
+		// Preserve escaped separators in the base while escaping the new path once.
+		parsed.RawPath = parsed.EscapedPath() + "/" + (&url.URL{Path: path}).EscapedPath()
+		parsed.Path += "/" + path
 	}
 	parsed.RawQuery = query.Encode()
 	return parsed.String()
@@ -293,6 +308,27 @@ func CleanChatlistSlug(raw string) string {
 		raw = decoded
 	}
 	return raw
+}
+
+// MaxInviteHashBytes bounds the invite hash accepted on public link paths.
+const MaxInviteHashBytes = 64
+
+// ValidInviteHash accepts the base64url alphabet used by exported invite links.
+func ValidInviteHash(hash string) bool {
+	if hash == "" || len(hash) > MaxInviteHashBytes {
+		return false
+	}
+	for _, r := range hash {
+		switch {
+		case r >= 'a' && r <= 'z':
+		case r >= 'A' && r <= 'Z':
+		case r >= '0' && r <= '9':
+		case r == '_' || r == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func ValidChatlistSlug(slug string) bool {

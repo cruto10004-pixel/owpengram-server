@@ -31,13 +31,26 @@ func (s *MessageStore) EditMessage(_ context.Context, req domain.EditMessageRequ
 	}
 	authorEdit := target.Out && target.From.ID == req.OwnerUserID
 	viaBotEdit := req.ViaBotEditBotID != 0 && target.ViaBotID == req.ViaBotEditBotID
-	if !authorEdit && !viaBotEdit && !req.WebPageResolve && !validMemoryTodoParticipantEdit(req, target) {
+	if req.WidgetData != nil {
+		// A widget data patch is only ever the bot that sent the message (or the
+		// via bot); an ordinary recipient must not rewrite a bot's widget.
+		if !authorEdit && !viaBotEdit {
+			return res, domain.ErrMessageAuthorRequired
+		}
+	} else if !authorEdit && !viaBotEdit && !req.WebPageResolve && !validMemoryTodoParticipantEdit(req, target) {
 		return res, domain.ErrMessageAuthorRequired
 	}
-	// WebPageResolve：服务端内部链接预览就地替换。幂等——仅当目标当前 media 仍是匹配 id 的
-	// pending 占位才替换；只换 media、不碰 body/entities/edit_date，事件为 web_page。
+	// WebPageResolve: server-internal in-place link-preview replacement. Idempotent — it
+	// replaces only when the target's current media is still the pending placeholder with the
+	// matching id; it swaps media only, leaves body/entities/edit_date untouched, and emits a web_page event.
 	if req.WebPageResolve {
 		if req.Media == nil || !domain.IsPendingWebPageMedia(target.Media, req.ExpectedWebPageID) {
+			return res, domain.ErrMessageNotModified
+		}
+	}
+	if req.WidgetData != nil {
+		probe := cloneRequestedPeerMedia(target.Media)
+		if !domain.ApplyWidgetDataPatch(probe, req.WidgetData) {
 			return res, domain.ErrMessageNotModified
 		}
 	}
@@ -53,13 +66,33 @@ func (s *MessageStore) EditMessage(_ context.Context, req domain.EditMessageRequ
 		return res, domain.ErrMessageEmpty
 	}
 	richChanged := req.SetRichMessage && !richMessagesEqual(target.RichMessage, req.RichMessage)
-	if req.Media == nil && !req.SetReplyMarkup && !richChanged && target.Body == req.Message && target.HideEdited == req.HideEdited && equalMessageEntities(target.Entities, req.Entities) {
+	if req.Media == nil && req.WidgetData == nil && !req.SetReplyMarkup && !richChanged && target.Body == req.Message && target.HideEdited == req.HideEdited && equalMessageEntities(target.Entities, req.Entities) {
 		return res, domain.ErrMessageNotModified
 	}
 	messageSenderID := target.From.ID
 	for userID, messages := range s.m {
 		for i, msg := range messages {
 			if msg.UID == target.UID && msg.From.ID == messageSenderID {
+				if req.WidgetData != nil {
+					media := cloneRequestedPeerMedia(msg.Media)
+					if media == nil {
+						continue
+					}
+					_ = domain.ApplyWidgetDataPatch(media, req.WidgetData)
+					msg.Media = media
+					msg.Pts = s.nextPtsLocked(userID)
+					s.m[userID][i] = msg
+					event := messageWidgetDataEvent(msg)
+					if req.EditDate != 0 {
+						event.Date = req.EditDate
+					}
+					res.Edited = append(res.Edited, domain.EditedMessageForUser{
+						UserID:  userID,
+						Message: cloneMessage(msg),
+						Event:   event,
+					})
+					continue
+				}
 				if req.WebPageResolve {
 					media := *req.Media
 					msg.Media = &media
@@ -79,7 +112,7 @@ func (s *MessageStore) EditMessage(_ context.Context, req domain.EditMessageRequ
 					msg.Media = &media
 				}
 				if req.SetReplyMarkup {
-					// 替换 markup（nil/空 = 清空键盘）；双盒一致。
+					// Replace markup (nil/empty = clear the keyboard); both boxes stay consistent.
 					msg.ReplyMarkup = cloneReplyMarkup(req.ReplyMarkup)
 				}
 				if req.SetRichMessage {

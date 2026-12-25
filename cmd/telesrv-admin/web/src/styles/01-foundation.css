@@ -5,128 +5,45 @@
 @font-face { font-family: "Plus Jakarta Sans"; font-style: normal; font-weight: 800; font-display: swap; src: url("/fonts/plus-jakarta-sans-800.woff2") format("woff2"); }
 
 :root {
-  color-scheme: light;
-
-  /* Surfaces */
-  --bg: #f7f9fc;
-  --bg-accent: #eef1f5;
-  --panel: #ffffff;
-  --panel-subtle: #f7f9fc;
-  --panel-strong: #f1f5f9;
-  /* Loading placeholders. Kept as their own pair rather than reusing the
-     panel shades because the sheen has to read as lighter than the base in
-     both themes, and the panel ramp runs the opposite way in dark. */
-  --skeleton-base: #e6ebf2;
-  --skeleton-sheen: #f4f7fa;
-  --surface-soft: #f2f7fd;
-  --overlay: rgba(24, 34, 47, 0.42);
-  --topbar-bg: rgba(255, 255, 255, 0.94);
-
-  /* Lines */
-  --line: #e2e8f0;
-  --line-strong: #cbd5e1;
-
-  /* Text */
-  --heading: #101828;
-  --text: #0f1720;
-  --text-soft: #344054;
-  --muted: #64748b;
-  --muted-2: #94a3b8;
-
-  /* Brand */
-  --brand: #2563eb;
-  --brand-strong: #1d4ed8;
-  --brand-2: #38bdf8;
-  --grad: linear-gradient(135deg, #38bdf8 0%, #2563eb 55%, #1e40af 100%);
-  --brand-tint: #eaf2fd;
-  --brand-tint-border: #c7dcf9;
-  --brand-tint-text: #1e3a8a;
-
-  /* Semantic */
-  --good: #167447;
-  --good-tint: #eaf6ef;
-  --good-border: #c1e1cf;
-  --warn: #a15c07;
-  --warn-tint: #fcf4e4;
-  --warn-border: #e7d09e;
-  --danger: #b42318;
-  --danger-tint: #fcefec;
-  --danger-border: #eecac3;
-  --danger-text: #8f2f27;
-
-  /* Accent (collectibles / craft) */
-  --purple: #6a4fa3;
-  --purple-tint: #f4effb;
-  --purple-border: #dcd0f0;
-  --purple-text: #5a4590;
-
-  /* Inputs & controls */
-  --input-bg: #ffffff;
-  --btn-bg: #ffffff;
-  --btn-text: #29323d;
-  --btn-hover: #f4f7fa;
-  --switch-track: #c8d0d6;
-
-  /* Code / JSON blocks */
-  --code-bg: #1b2733;
-  --code-text: #d6e3ef;
-  --code-border: #2b3a49;
-
-  /* Sidebar */
-  --sidebar: #08080e;
-  --sidebar-soft: #12121a;
-  --sidebar-line: #222228;
-  --sidebar-row: #17171f;
-  --sidebar-text: #c6d0dc;
-  --sidebar-muted: #8fa0b4;
-  --sidebar-faint: #8492a6;
-  --sidebar-heading: #ffffff;
-
-  /* Effects */
-  --focus: rgba(37, 99, 235, 0.16);
-  --shadow: 0 28px 70px -36px rgba(5, 5, 8, 0.35);
-  --shadow-sm: 0 2px 10px rgba(24, 39, 56, 0.05);
-  --shadow-brand: 0 8px 22px rgba(37, 99, 235, 0.22);
-  --hero-glow: rgba(37, 99, 235, 0.14);
-  --hero-grid: rgba(5, 5, 8, 0.04);
-
-  /* Radii */
-  --radius-xs: 8px;
-  --radius-sm: 9px;
-  --radius: 11px;
-  --radius-lg: 14px;
-}
-
-[data-theme="dark"] {
+  /* One dark theme; there is no light variant and no switch. */
   color-scheme: dark;
 
-  --bg: #0f141a;
-  --bg-accent: #131a22;
-  --panel: #171f28;
-  --panel-subtle: #1c2530;
-  --panel-strong: #212c38;
-  --skeleton-base: #212c38;
-  --skeleton-sheen: #2e3d4c;
-  --surface-soft: #1a232d;
-  --overlay: rgba(5, 8, 12, 0.62);
-  --topbar-bg: rgba(21, 28, 36, 0.86);
+  /* Surfaces */
+  --bg: #08080e;
+  --bg-accent: #0e0e14;
+  --panel: #12121a;
+  --panel-subtle: #181822;
+  --panel-strong: #1e1e28;
+  /* Loading placeholders. Kept as their own pair rather than reusing the
+     panel shades because the sheen has to read as lighter than the base,
+     which the panel ramp does not. */
+  --skeleton-base: #1e1e28;
+  --skeleton-sheen: #2a2a34;
+  --surface-soft: #15151e;
+  --overlay: rgba(0, 0, 0, 0.66);
+  --topbar-bg: rgba(14, 14, 20, 0.86);
 
-  --line: #29333f;
-  --line-strong: #38434f;
+  /* Lines */
+  --line: #222228;
+  --line-strong: #2e2e36;
 
+  /* Text */
   --heading: #eef3f8;
   --text: #d5dde6;
   --text-soft: #c2ccd6;
   --muted: #98a4b1;
   --muted-2: #6d7885;
 
+  /* Brand */
   --brand: #5b9dff;
   --brand-strong: #7db4ff;
   --brand-2: #7cd1fb;
+  --grad: linear-gradient(135deg, #38bdf8 0%, #2563eb 55%, #1e40af 100%);
   --brand-tint: #142a4a;
   --brand-tint-border: #24466e;
   --brand-tint-text: #9dc3f5;
 
+  /* Semantic */
   --good: #47c281;
   --good-tint: #12301f;
   --good-border: #245639;
@@ -138,36 +55,47 @@
   --danger-border: #5c332d;
   --danger-text: #f0a49b;
 
+  /* Accent (collectibles / craft) */
   --purple: #ac90e2;
   --purple-tint: #221b31;
   --purple-border: #3d3357;
   --purple-text: #c9b6ef;
 
-  --input-bg: #131a22;
-  --btn-bg: #1e2731;
+  /* Inputs & controls */
+  --input-bg: #0e0e14;
+  --btn-bg: #181822;
   --btn-text: #dbe2ea;
-  --btn-hover: #26313d;
-  --switch-track: #3a454f;
+  --btn-hover: #22222c;
+  --switch-track: #34343e;
 
-  --code-bg: #0c1218;
+  /* Code / JSON blocks */
+  --code-bg: #0b0b11;
   --code-text: #cdd9e5;
-  --code-border: #232f3b;
+  --code-border: #222228;
 
-  --sidebar: #10151b;
-  --sidebar-soft: #1c242f;
-  --sidebar-line: #262f3a;
-  --sidebar-row: #161d25;
+  /* Sidebar */
+  --sidebar: #0c0c14;
+  --sidebar-soft: #181822;
+  --sidebar-line: #222228;
+  --sidebar-row: #12121a;
   --sidebar-text: #cbd4de;
   --sidebar-muted: #7c8794;
   --sidebar-faint: #6f7b88;
   --sidebar-heading: #f0f4f8;
 
+  /* Effects */
   --focus: rgba(91, 157, 255, 0.24);
   --shadow: 0 16px 40px rgba(0, 0, 0, 0.46);
   --shadow-sm: 0 2px 12px rgba(0, 0, 0, 0.38);
   --shadow-brand: 0 8px 22px rgba(91, 157, 255, 0.26);
   --hero-glow: rgba(91, 157, 255, 0.25);
   --hero-grid: rgba(255, 255, 255, 0.04);
+
+  /* Radii */
+  --radius-xs: 8px;
+  --radius-sm: 9px;
+  --radius: 11px;
+  --radius-lg: 14px;
 }
 
 * {
@@ -205,7 +133,7 @@ a {
 .shell {
   display: grid;
   min-height: 100vh;
-  grid-template-columns: 220px minmax(0, 1fr);
+  grid-template-columns: 232px minmax(0, 1fr);
 }
 
 .sidebar {
@@ -220,13 +148,26 @@ a {
   color: var(--sidebar-text);
   background: var(--sidebar);
   border-right: 1px solid var(--sidebar-line);
+  /* Firefox: thin, muted, matches the dark sidebar instead of the OS default. */
+  scrollbar-width: thin;
+  scrollbar-color: var(--sidebar-line) transparent;
 }
 
-/* Desktop keeps the sidebar fully expanded, so the expand/collapse toggle is
-   only needed on the mobile rail. Hidden here, re-enabled in the responsive
-   block. */
-.sidebar-toggle-wrap {
-  display: none;
+.sidebar::-webkit-scrollbar {
+  width: 8px;
+}
+
+.sidebar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.sidebar::-webkit-scrollbar-thumb {
+  background: var(--sidebar-line);
+  border-radius: 999px;
+}
+
+.sidebar::-webkit-scrollbar-thumb:hover {
+  background: var(--sidebar-muted);
 }
 
 .brand {
@@ -279,6 +220,35 @@ a {
   font-size: 11px;
 }
 
+.sidebar-server-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.sidebar-server-action {
+  flex: 1 1 0;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--sidebar-text);
+  background: transparent;
+  border-color: var(--sidebar-line);
+}
+
+.sidebar-server-action:hover:not(:disabled) {
+  background: var(--sidebar-line);
+}
+
+.sidebar-server-action:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.sidebar-server-action-error {
+  padding: 0 4px;
+  color: var(--danger, #e5484d);
+  font-size: 11.5px;
+}
+
 .sidebar-label {
   padding: 0 8px;
   color: var(--sidebar-faint);
@@ -286,6 +256,24 @@ a {
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.04em;
+}
+
+.sidebar-api-layer,
+.sidebar-build {
+  font-weight: 500;
+  text-transform: none;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  opacity: 0.7;
+}
+
+.sidebar-update {
+  color: var(--accent, #4aa3ff);
+  text-decoration: none;
+  text-transform: none;
+}
+
+.sidebar-update:hover {
+  text-decoration: underline;
 }
 
 .nav-list {
@@ -434,63 +422,6 @@ a {
   gap: 8px;
 }
 
-.language-switch {
-  display: inline-flex;
-  min-height: 30px;
-  align-items: center;
-  padding: 2px;
-  background: var(--panel-subtle);
-  border: 1px solid var(--line);
-  border-radius: 999px;
-}
-
-.language-switch button {
-  min-width: 42px;
-  min-height: 24px;
-  padding: 0 9px;
-  color: var(--muted);
-  background: transparent;
-  border: 0;
-  border-radius: 999px;
-  cursor: pointer;
-  font-weight: 800;
-  transition: color 140ms ease, background-color 140ms ease;
-}
-
-.language-switch button.active {
-  color: #ffffff;
-  background: var(--brand);
-}
-
-.language-switch button:focus-visible {
-  outline: 2px solid var(--brand);
-  outline-offset: 2px;
-}
-
-.theme-toggle {
-  display: inline-grid;
-  width: 34px;
-  height: 34px;
-  place-items: center;
-  color: var(--muted);
-  background: var(--panel-subtle);
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  cursor: pointer;
-  transition: color 160ms ease, background-color 160ms ease, border-color 160ms ease;
-}
-
-.theme-toggle:hover {
-  color: var(--brand);
-  border-color: var(--brand-tint-border);
-  background: var(--brand-tint);
-}
-
-.theme-toggle:focus-visible {
-  outline: 2px solid var(--brand);
-  outline-offset: 2px;
-}
-
 .actor-pill {
   display: inline-flex;
   min-height: 30px;
@@ -556,4 +487,62 @@ a {
   font-weight: 800;
   text-transform: uppercase;
   letter-spacing: 0.04em;
+}
+
+/* Collapsible navigation.
+   Scoped to the width where the sidebar is actually a sidebar: below 1120px the
+   shell already stacks it into a horizontal strip (05-responsive.css), and
+   collapsing that would just hide the labels of a bar that has room for them. */
+@media (min-width: 1121px) {
+  .shell--nav-collapsed {
+    grid-template-columns: 68px minmax(0, 1fr);
+  }
+
+  /* Everything that only makes sense with room for words goes away: the
+     wordmark beside the logo, the "Navigation" heading, the version block and
+     the Connect/Share buttons. The icons and their tooltips remain. */
+  .shell--nav-collapsed .brand > span:not(.brand-mark),
+  .shell--nav-collapsed .sidebar-label,
+  .shell--nav-collapsed .sidebar-status,
+  .shell--nav-collapsed .sidebar-server-actions,
+  .shell--nav-collapsed .nav-item-label {
+    display: none;
+  }
+
+  .shell--nav-collapsed .sidebar {
+    padding: 18px 10px;
+    align-items: center;
+  }
+
+  .shell--nav-collapsed .brand {
+    justify-content: center;
+    padding: 0;
+  }
+
+  /* One column instead of icon + label, so the glyph sits centred in the rail
+     rather than clinging to the left edge where the text used to start. */
+  .shell--nav-collapsed .nav-item {
+    grid-template-columns: 1fr;
+    justify-items: center;
+    padding: 0;
+    width: 44px;
+  }
+
+  .shell--nav-collapsed .nav-list {
+    justify-items: center;
+  }
+}
+
+/* The toggle sits with the page title rather than inside the sidebar: it has to
+   stay reachable at 68px wide, and a control that hides with the thing it
+   controls is a trap. */
+.topbar-lead {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 12px;
+}
+
+.nav-toggle {
+  flex: 0 0 auto;
 }

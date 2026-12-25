@@ -2,8 +2,8 @@ package domain
 
 import "errors"
 
-// 文件分片上传与媒体相关业务错误。rpc 层据此映射为对应 rpc_error（见 internal/rpc/errors.go）：
-// 文件分片（part invalid/parts invalid/part too big）、上传配额、照片与文档。
+// File-part upload and media-related business errors. The rpc layer maps these to the corresponding rpc_error (see internal/rpc/errors.go):
+// file parts (part invalid/parts invalid/part too big), upload quota, photos and documents.
 var (
 	ErrFilePartInvalid     = errors.New("file part invalid")
 	ErrFilePartsInvalid    = errors.New("file parts invalid")
@@ -16,8 +16,8 @@ var (
 	ErrFileTooLarge    = errors.New("file too large")
 	ErrPhotoInvalid    = errors.New("photo invalid")
 	ErrDocumentInvalid = errors.New("document invalid")
-	// ErrStorageFull is returned when the configured low-space guard rejects a
-	// write: local disk free bytes (or, on the s3 backend, the configured
-	// total-bytes budget) has fallen below the configured threshold.
-	ErrStorageFull = errors.New("storage full")
+	// ErrContentBlocked means the upload content policy rejected the bytes
+	// (client-side ciphertext, a fake header, or a blocked indicator). The rpc
+	// layer reports it as MEDIA_INVALID.
+	ErrContentBlocked = errors.New("content blocked by policy")
 )

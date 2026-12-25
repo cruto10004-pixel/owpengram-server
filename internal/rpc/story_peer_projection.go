@@ -68,6 +68,7 @@ func (r *Router) applyStoryMaxIDsToChats(ctx context.Context, viewerUserID int64
 
 func (r *Router) tgMessagesDialogs(ctx context.Context, viewerUserID int64, list domain.DialogList) tg.MessagesDialogsClass {
 	list = r.withDialogNotifySettings(ctx, viewerUserID, list)
+	list = r.withDialogSpamFlags(ctx, viewerUserID, list)
 	out := tgMessagesDialogs(viewerUserID, list)
 	switch v := out.(type) {
 	case *tg.MessagesDialogs:
@@ -80,6 +81,7 @@ func (r *Router) tgMessagesDialogs(ctx context.Context, viewerUserID int64, list
 
 func (r *Router) tgPeerDialogs(ctx context.Context, viewerUserID int64, list domain.DialogList, st domain.UpdateState) *tg.MessagesPeerDialogs {
 	list = r.withDialogNotifySettings(ctx, viewerUserID, list)
+	list = r.withDialogSpamFlags(ctx, viewerUserID, list)
 	out := tgPeerDialogs(viewerUserID, list, st)
 	r.applyPeerReadModels(ctx, viewerUserID, out.Users, out.Chats)
 	return out
@@ -147,8 +149,9 @@ func (r *Router) tgMessagesDiscussionMessage(ctx context.Context, viewerUserID i
 	if linked, ok := r.linkedDiscussionChat(ctx, viewerUserID, discussion.PostChannel.ID); ok {
 		out.Chats = replaceTGChat(out.Chats, linked)
 	}
-	// 用带 presence + self 标志的投影覆盖裸 tgUsers，防止 viewer 自己以 self=false
-	// 进入 Users（Android putUsers 会覆盖 currentUser）。
+	// Overwrite the bare tgUsers with the projection carrying presence + the self
+	// flag, preventing the viewer from entering Users with self=false (Android
+	// putUsers would overwrite currentUser).
 	out.Users = r.tgUsersForViewer(viewerUserID, discussion.Users)
 	r.applyPeerReadModels(ctx, viewerUserID, out.Users, out.Chats)
 	return out
@@ -559,6 +562,7 @@ func appendUniqueTGChats(base []tg.ChatClass, extra ...tg.ChatClass) []tg.ChatCl
 // single-peer fields and fan-out builders use the corresponding narrow/preload
 // helpers instead.
 func (r *Router) applyPeerReadModels(ctx context.Context, viewerUserID int64, users []tg.UserClass, chats []tg.ChatClass) {
+	r.applyBotOwnership(ctx, viewerUserID, users)
 	r.applyStoryMaxIDsToPeerObjects(ctx, viewerUserID, users, chats)
 	r.applyPeerIdentitiesToPeerObjects(ctx, users, chats)
 }

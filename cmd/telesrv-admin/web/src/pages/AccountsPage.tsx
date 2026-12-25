@@ -1,93 +1,170 @@
-import { Check, ChevronLeft, ChevronRight, Copy, Loader2, RefreshCw, Search, Smartphone } from "lucide-react";
-import { useEffect, useState } from "react";
+import { ArrowsRotateRight, ChevronLeft, ChevronRight, Magnifier, Smartphone } from "@gravity-ui/icons";
+import { useEffect, useRef, useState } from "react";
 import { api, errorMessage } from "../api";
-import { Alert, Badge, EmptyRow, Metric, PageFrame, QueryPanel, UsernameCell } from "../components/ui";
-import { ScamFakeBadges } from "../components/flags";
 import { Avatar } from "../components/Avatar";
-import { useI18n } from "../i18n";
-import { displayName, displayPhone, formatDate, formatUnix } from "../lib/format";
-import { accountMetrics } from "../lib/metrics";
+import { DataTable, FilterChip, type Column } from "../components/DataTable";
+import { Alert, Badge, Metric, PageFrame } from "../components/ui";
+import { ScamFakeBadges } from "../components/flags";
+import { displayName, displayPhone, displayUsername, formatDate, formatRelative, formatUnix } from "../lib/format";
+import { useDebounced } from "../lib/useDebounced";
 import type { Navigate } from "../routing";
-import type { AccountListResponse } from "../types";
+import type { AccountListResponse, AccountRow, AccountStatsResponse } from "../types";
 
-type AccountCursor = { beforeID: number; beforeActiveUS: number };
+type Cursor = { beforeID: number; beforeActiveUS: number };
+type AccountPageSize = 20 | 50 | 100;
+type AccountFilter = "premium" | "verified" | "frozen" | "email";
 
-const firstAccountPage: AccountCursor = { beforeID: 0, beforeActiveUS: 0 };
+const zeroCursor: Cursor = { beforeID: 0, beforeActiveUS: 0 };
+
+// Filters are applied by the server over every account (and combine with the
+// search), so paging walks the filtered set instead of filtering each page.
+// param is the /api/accounts query flag; count is the chip's server-wide total.
+type AccountFilterCounts = NonNullable<AccountStatsResponse["filters"]>;
+const FILTERS: { key: AccountFilter; label: string; param: string; count: keyof AccountFilterCounts }[] = [
+  { key: "premium", label: "Premium", param: "premium", count: "premium" },
+  { key: "verified", label: "Verified", param: "verified", count: "verified" },
+  { key: "frozen", label: "Frozen", param: "frozen", count: "frozen" },
+  { key: "email", label: "Has email", param: "has_email", count: "has_email" }
+];
 
 export function AccountsPage({ navigate }: { navigate: Navigate }) {
-  const { t } = useI18n();
   const [q, setQ] = useState("");
-  const [limit, setLimit] = useState("50");
+  const query = useDebounced(q.trim());
+  const [limit, setLimit] = useState<AccountPageSize>(50);
   const [data, setData] = useState<AccountListResponse | null>(null);
-  const [filters, setFilters] = useState({ q: "", limit: "50" });
-  const [cursor, setCursor] = useState<AccountCursor>(firstAccountPage);
-  const [cursorHistory, setCursorHistory] = useState<AccountCursor[]>([]);
+  const [stats, setStats] = useState<AccountStatsResponse | null>(null);
+  // history holds the cursor used to reach every page before the current
+  // one, so "Previous" can pop back without re-deriving offsets -- keyset
+  // pagination has no notion of "page N" to jump back to otherwise.
+  const [history, setHistory] = useState<Cursor[]>([]);
+  const [cursor, setCursor] = useState<Cursor>(zeroCursor);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [copiedID, setCopiedID] = useState<number | null>(null);
+  const [filters, setFilters] = useState<Set<AccountFilter>>(new Set());
+  // Responses can land out of order while typing; only the latest counts.
+  const requestSeq = useRef(0);
 
-  async function copyUserID(userID: number) {
-    try {
-      await navigator.clipboard.writeText(String(userID));
-      setCopiedID(userID);
-      setTimeout(() => setCopiedID((current) => current === userID ? null : current), 1200);
-    } catch {
-      // Clipboard is best-effort.
-    }
-  }
-
-  async function loadPage(target: AccountCursor, requestedFilters = filters, resetHistory = false) {
+  async function fetchPage(at: Cursor) {
+    const seq = ++requestSeq.current;
     setBusy(true);
     setError("");
-    const params = new URLSearchParams({ limit: requestedFilters.limit });
-    if (requestedFilters.q) {
-      params.set("q", requestedFilters.q);
-    } else if (target.beforeID > 0) {
-      params.set("before_id", String(target.beforeID));
-      params.set("before_active_us", String(target.beforeActiveUS));
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (query) params.set("q", query);
+    for (const f of FILTERS) if (filters.has(f.key)) params.set(f.param, "1");
+    if (at.beforeID || at.beforeActiveUS) {
+      params.set("before_id", String(at.beforeID));
+      params.set("before_active_us", String(at.beforeActiveUS));
     }
     try {
       const result = await api.accounts(params);
+      if (seq !== requestSeq.current) return null;
       setData(result);
-      setFilters(requestedFilters);
-      setCursor(target);
-      if (resetHistory) setCursorHistory([]);
-      return true;
+      return result;
     } catch (err) {
-      setError(errorMessage(err));
-      return false;
+      if (seq === requestSeq.current) setError(errorMessage(err));
+      return null;
     } finally {
-      setBusy(false);
+      if (seq === requestSeq.current) setBusy(false);
     }
   }
 
-  async function search() {
-    const requestedFilters = { q: q.trim(), limit };
-    await loadPage(firstAccountPage, requestedFilters, true);
+  async function loadFresh() {
+    setHistory([]);
+    setCursor(zeroCursor);
+    await fetchPage(zeroCursor);
   }
 
-  async function nextPage() {
-    if (!data?.listing || !data.has_more) return;
-    const target = { beforeID: data.next_before_id, beforeActiveUS: data.next_before_active_us };
-    if (await loadPage(target)) setCursorHistory((history) => [...history, cursor]);
+  async function loadNext() {
+    if (!data?.has_more) return;
+    const at = { beforeID: data.next_before_id, beforeActiveUS: data.next_before_active_us };
+    if (await fetchPage(at)) {
+      setHistory((prev) => [...prev, cursor]);
+      setCursor(at);
+    }
   }
 
-  async function previousPage() {
-    const target = cursorHistory[cursorHistory.length - 1];
-    if (!target) return;
-    if (await loadPage(target)) setCursorHistory((history) => history.slice(0, -1));
+  async function loadPrev() {
+    if (history.length === 0) return;
+    const at = history[history.length - 1];
+    if (await fetchPage(at)) {
+      setHistory((prev) => prev.slice(0, -1));
+      setCursor(at);
+    }
+  }
+
+  async function loadStats() {
+    try {
+      setStats(await api.accountStats());
+    } catch {
+      // Stats are a header nicety; a failure here shouldn't block the list.
+    }
   }
 
   useEffect(() => {
-    void loadPage(firstAccountPage, { q: "", limit: "50" }, true);
+    void loadFresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [query, limit, filters]);
+
+  useEffect(() => {
+    void loadStats();
   }, []);
 
-  const metrics = accountMetrics(data?.rows ?? []);
+  function toggleFilter(key: AccountFilter) {
+    setFilters((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }
+
+  const rows = data?.rows ?? [];
+  const pageStart = history.length * limit;
+
+  const columns: Column<AccountRow>[] = [
+    {
+      key: "name",
+      label: "Account",
+      sortValue: (row) => displayName(row),
+      render: (row) => (
+        <span className="cell-identity">
+          <Avatar id={row.ID} firstName={row.FirstName} lastName={row.LastName} username={row.Username} size={28} />
+          <span>
+            <span>{displayName(row)}</span>
+            {row.Username && <span className="cell-sub"> {displayUsername(row.Username)}</span>}
+          </span>
+        </span>
+      )
+    },
+    { key: "id", label: "ID", className: "mono muted-cell", sortValue: (row) => row.ID, render: (row) => row.ID },
+    { key: "phone", label: "Phone", sortValue: (row) => row.Phone, render: (row) => displayPhone(row.Phone) || <span className="muted-cell">—</span> },
+    { key: "email", label: "Email", sortValue: (row) => row.LoginEmail, render: (row) => row.LoginEmail || <span className="muted-cell">—</span> },
+    {
+      key: "active",
+      label: "Last active",
+      firstDir: "desc",
+      sortValue: (row) => new Date(row.LastActiveAt).getTime() || 0,
+      render: (row) => <span title={formatDate(row.LastActiveAt)}>{formatRelative(row.LastActiveAt)}</span>
+    },
+    { key: "devices", label: "Devices", align: "right", firstDir: "desc", sortValue: (row) => row.DeviceCount, render: (row) => row.DeviceCount },
+    {
+      key: "status",
+      label: "Status",
+      // Only what sets an account apart is shown; an ordinary account is blank.
+      render: (row) => (
+        <span className="cell-badges">
+          {row.Frozen && <Badge tone="danger">{"Frozen"}</Badge>}
+          {row.PremiumUntil > 0 && <span title={`Until ${formatUnix(row.PremiumUntil)}`}><Badge tone="good">{"Premium"}</Badge></span>}
+          {row.Verified && <Badge tone="good">{"Verified"}</Badge>}
+          <ScamFakeBadges scam={row.Scam} fake={row.Fake} />
+        </span>
+      )
+    }
+  ];
 
   return (
     <PageFrame
-      title={t("account.pageTitle")}
-      eyebrow={data?.listing === false ? t("account.queryResults") : t("account.recentActive")}
+      title={"Accounts"}
       actions={
         <>
           <button className="btn" type="button" onClick={() => loadPage(cursor)} disabled={busy}>
@@ -98,82 +175,56 @@ export function AccountsPage({ navigate }: { navigate: Navigate }) {
     >
       {error && <Alert>{error}</Alert>}
       <div className="metric-row">
-        <Metric label={t("account.currentPage")} value={String(data?.rows.length ?? 0)} />
-        <Metric label={t("account.onlineDevices")} value={String(metrics.devices)} />
-        <Metric label={t("account.premium")} value={String(metrics.premium)} tone="good" />
-        <Metric label={t("account.frozen")} value={String(metrics.frozen)} tone={metrics.frozen > 0 ? "danger" : "neutral"} />
+        <Metric label={"Accounts"} value={stats ? stats.total.toLocaleString() : "…"} loading={!stats} />
+        <Metric label={"Online now"} value={stats ? stats.online.toLocaleString() : "…"} tone="good" loading={!stats} />
       </div>
-      <QueryPanel>
-        <form className="toolbar" onSubmit={(event) => { event.preventDefault(); void search(); }}>
-          <label className="searchbox">
-            <Search size={15} />
-            <input value={q} onChange={(event) => setQ(event.target.value)} placeholder={t("account.searchPlaceholder")} />
-          </label>
-          <label className="field-inline">
-            <span>{t("common.limit")}</span>
-            <input className="small-input" value={limit} onChange={(event) => setLimit(event.target.value)} type="number" min="1" max="100" />
-          </label>
-          <button className="btn primary icon-text" type="submit" disabled={busy}>
-            {busy ? <Loader2 size={15} className="spin" /> : <Search size={15} />} {t("common.search")}
+      <div className="list-controls">
+        <label className="searchbox">
+          <Magnifier />
+          <input
+            value={q}
+            onChange={(event) => setQ(event.target.value)}
+            placeholder={"Search by name, username, phone, email or ID"}
+            aria-label={"Search accounts"}
+          />
+        </label>
+        {FILTERS.map((f) => (
+          <FilterChip
+            key={f.key}
+            label={f.label}
+            active={filters.has(f.key)}
+            count={stats?.filters?.[f.count]}
+            onToggle={() => toggleFilter(f.key)}
+          />
+        ))}
+      </div>
+      <DataTable
+        columns={columns}
+        rows={rows}
+        rowKey={(row) => row.ID}
+        onRowClick={(row) => navigate(`/accounts/${row.ID}`)}
+        loading={busy && !data}
+        empty={query || filters.size > 0 ? "No accounts match." : "No accounts yet."}
+      />
+      <div className="table-footer">
+        <span>
+          {rows.length > 0 ? `${pageStart + 1}–${pageStart + rows.length}` : ""}
+          {!query && " · most recently active first"}
+        </span>
+        <div className="pager">
+          <span>{"Rows"}</span>
+          <select value={String(limit)} onChange={(event) => setLimit(Number(event.target.value) as AccountPageSize)} aria-label={"Rows per page"}>
+            <option value="20">20</option>
+            <option value="50">50</option>
+            <option value="100">100</option>
+          </select>
+          <button className="icon-btn" type="button" aria-label={"Previous page"} onClick={() => void loadPrev()} disabled={history.length === 0 || busy}>
+            <ChevronLeft />
           </button>
-          {data?.listing && cursorHistory.length > 0 && (
-            <button className="btn icon-text" type="button" onClick={() => previousPage()} disabled={busy}>
-              <ChevronLeft size={15} /> {t("messages.previousPage")}
-            </button>
-          )}
-          {data?.listing && data.has_more && (
-            <button className="btn icon-text" type="button" onClick={() => nextPage()} disabled={busy}>
-              <ChevronRight size={15} /> {t("messages.nextPage")}
-            </button>
-          )}
-        </form>
-      </QueryPanel>
-      <div className="table-wrap">
-        <table className="data-table">
-          <thead>
-            <tr>
-              <th>{t("account.userID")}</th>
-              <th>{t("account.phone")}</th>
-              <th>{t("common.username")}</th>
-              <th>{t("common.name")}</th>
-              <th>{t("common.device")}</th>
-              <th>{t("account.lastActive")}</th>
-              <th>{t("account.premium")}</th>
-              <th>{t("common.verified")}</th>
-              <th>{t("account.frozen")}</th>
-              <th>{t("common.updatedAt")}</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            {data?.rows.map((row) => (
-              <tr key={row.ID}>
-                <td className="mono">
-                  <button
-                    className="copy-id"
-                    type="button"
-                    title={copiedID === row.ID ? t("common.copied") : t("common.copy")}
-                    onClick={() => void copyUserID(row.ID)}
-                  >
-                    <span>{row.ID}</span>
-                    {copiedID === row.ID ? <Check size={12} /> : <Copy size={12} />}
-                  </button>
-                </td>
-                <td>{displayPhone(row.Phone)}</td>
-                <td><UsernameCell username={row.Username} collectibles={row.Collectibles} /></td>
-                <td><span className="table-identity"><Avatar id={row.ID} label={displayName(row)} />{displayName(row)}</span></td>
-                <td>{row.DeviceCount}</td>
-                <td>{formatDate(row.LastActiveAt)}</td>
-                <td>{row.PremiumUntil > 0 ? <Badge tone="good">{t("account.premium")} {formatUnix(row.PremiumUntil)}</Badge> : <Badge>{t("common.none")}</Badge>}</td>
-                <td>{row.Verified ? <Badge tone="good">{t("common.verified")}</Badge> : <Badge>{t("account.notVerified")}</Badge>} <ScamFakeBadges scam={row.Scam} fake={row.Fake} /></td>
-                <td>{row.Frozen ? <Badge tone="danger">{t("account.frozen")}</Badge> : <Badge>{t("common.normal")}</Badge>}</td>
-                <td>{formatDate(row.UpdatedAt)}</td>
-                <td><button className="row-link" onClick={() => navigate(`/accounts/${row.ID}`)}>{t("common.detail")} <ChevronRight size={14} /></button></td>
-              </tr>
-            ))}
-            {(!data || data.rows.length === 0) && <EmptyRow colSpan={11} />}
-          </tbody>
-        </table>
+          <button className="icon-btn" type="button" aria-label={"Next page"} onClick={() => void loadNext()} disabled={!data?.has_more || busy}>
+            <ChevronRight />
+          </button>
+        </div>
       </div>
     </PageFrame>
   );

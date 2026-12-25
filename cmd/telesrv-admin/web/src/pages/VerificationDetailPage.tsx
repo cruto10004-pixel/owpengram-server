@@ -9,20 +9,36 @@ import {
   ShieldOff,
   User,
   XCircle
-} from "lucide-react";
+} from "../components/icons";
 import { useEffect, useState, type ReactNode } from "react";
 import { api, APIError, errorMessage } from "../api";
 import { ActionButton } from "../components/ActionButton";
 import { Alert, Badge, EmptyRow, LoadingSurface, PageFrame, SectionHead, SplitLayout, Summary } from "../components/ui";
-import { useI18n } from "../i18n";
 import { displayUsername, formatDate, safeHttpURL } from "../lib/format";
 import { permissionVerificationRevoke, usePermissions } from "../permissions";
 import type { Navigate } from "../routing";
 import type { VerificationApplicationDetail, VerificationEventKind } from "../types";
-import { VerificationStatusBadge, targetHref, targetLabel } from "./VerificationPage";
+import {
+  VerificationStatusBadge,
+  targetHref,
+  targetLabel,
+  verificationStatusLabels,
+  verificationTargetTypeLabels
+} from "./VerificationPage";
+
+const verificationEventKindLabels: Record<VerificationEventKind, string> = {
+  created: "Created",
+  updated: "Updated",
+  submitted: "Submitted",
+  claimed: "Claimed",
+  approved: "Approved",
+  rejected: "Rejected",
+  cancelled: "Cancelled",
+  revoked: "Badge revoked",
+  notified: "Applicant notified"
+};
 
 export function VerificationDetailPage({ id, navigate }: { id: string; navigate: Navigate }) {
-  const { t } = useI18n();
   const { can } = usePermissions();
   const [detail, setDetail] = useState<VerificationApplicationDetail | null>(null);
   const [note, setNote] = useState("");
@@ -58,7 +74,7 @@ export function VerificationDetailPage({ id, navigate }: { id: string; navigate:
     if (err instanceof APIError && err.status === 409) {
       setConflict(true);
       void load();
-      return t("verification.conflict");
+      return "Another admin has already changed this application. The data has been reloaded — check the status before deciding again.";
     }
     return undefined;
   }
@@ -67,7 +83,7 @@ export function VerificationDetailPage({ id, navigate }: { id: string; navigate:
     return <Alert>{error}</Alert>;
   }
   if (!detail) {
-    return <LoadingSurface label={t("verification.loadingDetail")} />;
+    return <LoadingSurface label={"Loading the application…"} />;
   }
 
   const app = detail.application;
@@ -95,21 +111,21 @@ export function VerificationDetailPage({ id, navigate }: { id: string; navigate:
 
   return (
     <PageFrame
-      title={t("verification.detailTitle", { id: app.ID })}
-      eyebrow={t("verification.detailEyebrow")}
+      title={`Application #${app.ID}`}
+      eyebrow={"Verification / Review"}
       actions={
         <>
           <button className="btn icon-text" type="button" onClick={() => navigate("/verification")}>
-            <ArrowLeft size={15} /> {t("common.backToList")}
+            <ArrowLeft size={15} /> {"Back to list"}
           </button>
           <button className="btn icon-text" type="button" onClick={refresh} disabled={busy}>
-            <RefreshCw size={15} className={busy ? "spin" : ""} /> {t("common.refresh")}
+            <RefreshCw size={15} className={busy ? "spin" : ""} /> {"Refresh"}
           </button>
         </>
       }
     >
       {error && <Alert>{error}</Alert>}
-      {conflict && <Alert>{t("verification.conflict")}</Alert>}
+      {conflict && <Alert>{"Another admin has already changed this application. The data has been reloaded — check the status before deciding again."}</Alert>}
       <SplitLayout
         main={
           <div className="stacked-sections">
@@ -117,127 +133,127 @@ export function VerificationDetailPage({ id, navigate }: { id: string; navigate:
               <div>
                 <div className="entity-title">{targetLabel(app)}</div>
                 <div className="entity-subtitle mono">
-                  #{app.ID} · {t(`verification.type.${app.TargetType}`)}:{app.TargetID} · v{app.Version}
+                  #{app.ID} · {verificationTargetTypeLabels[app.TargetType]}:{app.TargetID} · v{app.Version}
                 </div>
               </div>
               <div className="entity-badges">
                 <VerificationStatusBadge status={app.Status} />
-                {verified && <Badge tone="good"><BadgeCheck size={12} /> {t("verification.alreadyVerified")}</Badge>}
+                {verified && <Badge tone="good"><BadgeCheck size={12} /> {"Badge already on"}</Badge>}
                 <Badge tone={controls ? "good" : "danger"}>
-                  {controls ? t("verification.controlsOk") : t("verification.controlsLost")}
+                  {controls ? "Control confirmed" : "No control over the target"}
                 </Badge>
               </div>
             </section>
 
             <section className="section-block">
               <SectionHead
-                title={t("verification.targetSection")}
-                text={t("verification.targetHint")}
+                title={"Target"}
+                text={"The peer the badge would be attached to, as it exists right now."}
                 action={
                   <button className="btn icon-text" type="button" onClick={() => navigate(targetHref(app))}>
-                    <ExternalLink size={15} /> {t("verification.openTarget")}
+                    <ExternalLink size={15} /> {"Open target"}
                   </button>
                 }
               />
               <div className="summary-grid">
-                <Summary label={t("common.type")} value={t(`verification.type.${app.TargetType}`)} />
-                <Summary label={t("common.username")} value={displayUsername(app.TargetUsername) || "-"} />
-                <Summary label={t("verification.targetTitle")} value={app.TargetTitle || "-"} />
-                <Summary label={t("verification.targetID")} value={app.TargetID} mono />
+                <Summary label={"Type"} value={verificationTargetTypeLabels[app.TargetType]} />
+                <Summary label={"Username"} value={displayUsername(app.TargetUsername) || "-"} />
+                <Summary label={"Title"} value={app.TargetTitle || "-"} />
+                <Summary label={"Peer ID"} value={app.TargetID} mono />
               </div>
             </section>
 
             <section className="section-block">
               <SectionHead
-                title={t("verification.applicantSection")}
-                text={t("verification.applicantHint")}
+                title={"Applicant"}
+                text={"Who filed the application and whether they still hold rights on the target."}
                 action={
                   <button className="btn icon-text" type="button" onClick={() => navigate(`/accounts/${app.ApplicantUserID}`)}>
-                    <User size={15} /> {t("verification.openApplicant")}
+                    <User size={15} /> {"Open account"}
                   </button>
                 }
               />
               <div className="summary-grid">
-                <Summary label={t("common.username")} value={displayUsername(app.ApplicantUsername) || "-"} />
-                <Summary label={t("common.name")} value={app.ApplicantName || "-"} />
-                <Summary label={t("verification.applicantID")} value={app.ApplicantUserID} mono />
-                <Summary label={t("verification.submittedAt")} value={formatDate(app.SubmittedAt) || "-"} />
+                <Summary label={"Username"} value={displayUsername(app.ApplicantUsername) || "-"} />
+                <Summary label={"Name"} value={app.ApplicantName || "-"} />
+                <Summary label={"User ID"} value={app.ApplicantUserID} mono />
+                <Summary label={"Submitted"} value={formatDate(app.SubmittedAt) || "-"} />
               </div>
               {controls
-                ? <p className="bot-create-note">{t("verification.controlsOkHint")}</p>
-                : <Alert>{t("verification.controlsLostHint")}</Alert>}
+                ? <p className="bot-create-note">{"The applicant controls the target right now — checked against the live records, not against the submission snapshot."}</p>
+                : <Alert>{"The applicant no longer controls the target. Approving would hand the badge to someone who does not hold the peer — normally a reason to reject."}</Alert>}
             </section>
 
             <section className="section-block">
-              <SectionHead title={t("verification.applicationSection")} text={t("verification.applicationHint")} />
+              <SectionHead title={"Application"} text={"Everything the applicant submitted, rendered as plain text."} />
               <div className="stacked-sections">
                 <div className="summary-grid">
-                  <Summary label={t("verification.category")} value={app.Category || "-"} />
-                  <Summary label={t("verification.correlationID")} value={app.CorrelationID || "-"} mono />
-                  <Summary label={t("verification.createdAt")} value={formatDate(app.CreatedAt) || "-"} />
-                  <Summary label={t("common.updatedAt")} value={formatDate(app.UpdatedAt) || "-"} />
+                  <Summary label={"Category"} value={app.Category || "-"} />
+                  <Summary label={"Correlation ID"} value={app.CorrelationID || "-"} mono />
+                  <Summary label={"Created"} value={formatDate(app.CreatedAt) || "-"} />
+                  <Summary label={"Updated"} value={formatDate(app.UpdatedAt) || "-"} />
                 </div>
-                <FieldBlock label={t("verification.description")}>
+                <FieldBlock label={"Description"}>
                   {app.Description
                     ? <p className="about-text">{app.Description}</p>
-                    : <p className="bot-create-note">{t("verification.notProvided")}</p>}
+                    : <p className="bot-create-note">{"Not provided"}</p>}
                 </FieldBlock>
-                <FieldBlock label={t("verification.officialWebsite")}>
+                <FieldBlock label={"Official website"}>
                   {app.OfficialWebsite
                     ? <div className="about-text"><SafeLink value={app.OfficialWebsite} /></div>
-                    : <p className="bot-create-note">{t("verification.notProvided")}</p>}
+                    : <p className="bot-create-note">{"Not provided"}</p>}
                 </FieldBlock>
-                <FieldBlock label={t("verification.socialLinks")}>
+                <FieldBlock label={"Social links"}>
                   <LinkList values={app.SocialLinks} />
                 </FieldBlock>
-                <FieldBlock label={t("verification.pressLinks")}>
+                <FieldBlock label={"Press coverage"}>
                   <LinkList values={app.PressLinks} />
                 </FieldBlock>
-                <FieldBlock label={t("verification.additionalNote")}>
+                <FieldBlock label={"Applicant comment"}>
                   {app.AdditionalNote
                     ? <p className="about-text">{app.AdditionalNote}</p>
-                    : <p className="bot-create-note">{t("verification.notProvided")}</p>}
+                    : <p className="bot-create-note">{"Not provided"}</p>}
                 </FieldBlock>
-                <p className="bot-create-note">{t("verification.linkSafetyHint")}</p>
+                <p className="bot-create-note">{"Only http:// and https:// links are clickable and open in a new tab; anything else is shown as text."}</p>
               </div>
             </section>
 
             <section className="section-block">
-              <SectionHead title={t("verification.decisionSection")} text={t("verification.decisionHint")} />
+              <SectionHead title={"Decision"} text={"What was decided, by whom, and with which wording."} />
               <div className="stacked-sections">
                 <div className="summary-grid">
-                  <Summary label={t("verification.reviewer")} value={app.ReviewerAdminID || "-"} />
-                  <Summary label={t("verification.reviewedAt")} value={formatDate(app.ReviewedAt) || "-"} />
-                  <Summary label={t("common.status")} value={t(`verification.status.${app.Status}`)} />
-                  <Summary label={t("verification.version")} value={app.Version} mono />
+                  <Summary label={"Reviewer"} value={app.ReviewerAdminID || "-"} />
+                  <Summary label={"Decided"} value={formatDate(app.ReviewedAt) || "-"} />
+                  <Summary label={"Status"} value={verificationStatusLabels[app.Status]} />
+                  <Summary label={"Version (optimistic lock)"} value={app.Version} mono />
                 </div>
-                <FieldBlock label={t("verification.decisionReason")}>
+                <FieldBlock label={"Decision reason"}>
                   {app.DecisionReason
                     ? <p className="about-text">{app.DecisionReason}</p>
-                    : <p className="bot-create-note">{t("verification.noDecision")}</p>}
+                    : <p className="bot-create-note">{"No decision yet"}</p>}
                 </FieldBlock>
                 {/* The internal note is the reviewer handover text and is labelled
                     as admin-only wherever it appears. */}
-                <FieldBlock label={`${t("verification.internalNote")} · ${t("verification.adminOnly")}`}>
+                <FieldBlock label={`${"Internal note"} · ${"admins only"}`}>
                   {app.InternalNote
                     ? <p className="about-text">{app.InternalNote}</p>
-                    : <p className="bot-create-note">{t("verification.notProvided")}</p>}
+                    : <p className="bot-create-note">{"Not provided"}</p>}
                 </FieldBlock>
               </div>
             </section>
 
             <section className="section-block">
-              <SectionHead title={t("verification.eventsSection")} text={t("verification.eventsHint")} />
+              <SectionHead title={"History"} text={"Immutable trail of every status transition, with actor and reason."} />
               <div className="table-wrap">
                 <table className="data-table">
                   <thead>
                     <tr>
-                      <th>{t("verification.eventKind")}</th>
-                      <th>{t("verification.transition")}</th>
-                      <th>{t("audit.actor")}</th>
-                      <th>{t("audit.reason")}</th>
-                      <th>{t("verification.eventNote")}</th>
-                      <th>{t("common.time")}</th>
+                      <th>{"Event"}</th>
+                      <th>{"From → to"}</th>
+                      <th>{"Actor"}</th>
+                      <th>{"Reason"}</th>
+                      <th>{"Internal note"}</th>
+                      <th>{"Time"}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -262,15 +278,15 @@ export function VerificationDetailPage({ id, navigate }: { id: string; navigate:
         }
         side={
           <section className="action-dock">
-            <div className="dock-title">{t("verification.actionDock")}</div>
+            <div className="dock-title">{"Review actions"}</div>
             {!canClaim && !canDecide && !canRevoke && (
-              <p className="bot-create-note">{t("verification.noActions")}</p>
+              <p className="bot-create-note">{"This status has no available actions."}</p>
             )}
             {canClaim && (
               <>
                 <div className="action-stack">
                   <ActionButton
-                    label={t("verification.claim")}
+                    label={"Take into review"}
                     icon={<Handshake size={15} />}
                     tone="neutral"
                     path={`/api/verification/applications/${app.ID}/claim`}
@@ -279,7 +295,7 @@ export function VerificationDetailPage({ id, navigate }: { id: string; navigate:
                     onError={handleActionError}
                   />
                 </div>
-                <p className="bot-create-note">{t("verification.claimHint")}</p>
+                <p className="bot-create-note">{"Assigns the application to you and moves it to in review, so two reviewers never work on the same one."}</p>
               </>
             )}
             {/* One optional note field feeds every decision on this page,
@@ -287,24 +303,24 @@ export function VerificationDetailPage({ id, navigate }: { id: string; navigate:
             {(canDecide || canRevoke) && (
               <>
                 <label className="duration-field">
-                  <span>{t("verification.internalNote")}</span>
+                  <span>{"Internal note"}</span>
                   <textarea
                     value={note}
                     onChange={(event) => setNote(event.target.value)}
                     rows={3}
-                    placeholder={t("verification.internalNotePlaceholder")}
+                    placeholder={"Handover note for other reviewers"}
                   />
                 </label>
-                <p className="bot-create-note">{t("verification.internalNoteHint")}</p>
+                <p className="bot-create-note">{"Optional. Stored with the decision and visible to admins only — never sent to the applicant."}</p>
               </>
             )}
             {canDecide && (
               <>
-                {!controls && <Alert>{t("verification.controlsLostHint")}</Alert>}
-                {verified && <p className="bot-create-note">{t("verification.alreadyVerifiedHint")}</p>}
+                {!controls && <Alert>{"The applicant no longer controls the target. Approving would hand the badge to someone who does not hold the peer — normally a reason to reject."}</Alert>}
+                {verified && <p className="bot-create-note">{"The target already carries the badge; approving only records the decision."}</p>}
                 <div className="action-stack">
                   <ActionButton
-                    label={t("verification.approve")}
+                    label={"Approve"}
                     icon={<CheckCircle2 size={15} />}
                     tone="neutral"
                     path={`/api/verification/applications/${app.ID}/approve`}
@@ -313,7 +329,7 @@ export function VerificationDetailPage({ id, navigate }: { id: string; navigate:
                     onError={handleActionError}
                   />
                   <ActionButton
-                    label={t("verification.reject")}
+                    label={"Reject"}
                     icon={<XCircle size={15} />}
                     tone="warn"
                     path={`/api/verification/applications/${app.ID}/reject`}
@@ -322,16 +338,16 @@ export function VerificationDetailPage({ id, navigate }: { id: string; navigate:
                     onError={handleActionError}
                   />
                 </div>
-                <p className="bot-create-note">{t("verification.approveHint")}</p>
-                <p className="bot-create-note">{t("verification.rejectHint")}</p>
+                <p className="bot-create-note">{"Grants the official badge to the target and closes the application."}</p>
+                <p className="bot-create-note">{"The reason is mandatory: it is the wording the applicant is told, so write what exactly was missing."}</p>
               </>
             )}
             {canRevoke && (
               <>
-                <div className="dock-title"><ShieldOff size={14} /> {t("verification.dangerZone")}</div>
+                <div className="dock-title"><ShieldOff size={14} /> {"Danger zone"}</div>
                 <div className="danger-zone">
                   <ActionButton
-                    label={t("verification.revoke")}
+                    label={"Revoke verification"}
                     icon={<Ban size={15} />}
                     tone="danger"
                     path="/api/actions/revoke-verification"
@@ -348,8 +364,8 @@ export function VerificationDetailPage({ id, navigate }: { id: string; navigate:
                     onDone={afterDecision}
                     onError={handleActionError}
                   />
-                  <p className="bot-create-note">{t("verification.revokeHint")}</p>
-                  {!verified && <p className="bot-create-note">{t("verification.revokeNotVerified")}</p>}
+                  <p className="bot-create-note">{"Clears the badge from the target. The approved application stays in history."}</p>
+                  {!verified && <p className="bot-create-note">{"The target carries no badge right now — there is nothing to revoke."}</p>}
                 </div>
               </>
             )}
@@ -385,10 +401,9 @@ function SafeLink({ value }: { value: string }) {
 }
 
 function LinkList({ values }: { values: string[] | null }) {
-  const { t } = useI18n();
   const links = (values ?? []).filter((item) => item.trim() !== "");
   if (links.length === 0) {
-    return <p className="bot-create-note">{t("verification.notProvided")}</p>;
+    return <p className="bot-create-note">{"Not provided"}</p>;
   }
   return (
     <div className="about-text">
@@ -400,7 +415,6 @@ function LinkList({ values }: { values: string[] | null }) {
 }
 
 function EventKind({ kind }: { kind: VerificationEventKind }) {
-  const { t } = useI18n();
   const tone = kind === "approved"
     ? "good"
     : kind === "rejected" || kind === "revoked" || kind === "cancelled"
@@ -408,5 +422,5 @@ function EventKind({ kind }: { kind: VerificationEventKind }) {
       : kind === "submitted" || kind === "claimed"
         ? "warn"
         : "neutral";
-  return <Badge tone={tone}>{t(`verification.kind.${kind}`)}</Badge>;
+  return <Badge tone={tone}>{verificationEventKindLabels[kind]}</Badge>;
 }

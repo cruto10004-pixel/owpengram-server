@@ -21,39 +21,30 @@ import { useI18n } from "../i18n";
 import type { Navigate } from "../routing";
 import type { AccountRow, PremiumPlan } from "../types";
 
-function newPlan(label: string): PremiumPlan {
+type PlanDraft = {
+  durationDays: string;
+  amountStars: string;
+  label: string;
+  sortOrder: string;
+  enabled: boolean;
+};
+
+function draftFromPlan(plan: PremiumPlan): PlanDraft {
   return {
-    Months: 1,
-    DurationDays: 30,
-    AmountStars: 100,
-    FiatCurrency: "USD",
-    FiatAmount: 100,
-    StoreProduct: "",
-    StoreQuantity: 0,
-    Enabled: true,
-    SortOrder: 40,
-    Label: label,
-    ManagedBy: "admin",
-    Version: 0,
-    UpdatedAt: 0
+    durationDays: String(plan.DurationDays),
+    amountStars: String(plan.AmountStars),
+    label: plan.Label,
+    sortOrder: String(plan.SortOrder),
+    enabled: plan.Enabled
   };
 }
 
-function validPlan(plan: PremiumPlan): boolean {
-  const hasProduct = plan.StoreProduct.trim().length > 0;
-  return Number.isInteger(plan.Months) && plan.Months > 0 && plan.Months <= 120 &&
-    Number.isInteger(plan.DurationDays) && plan.DurationDays > 0 && plan.DurationDays <= 36500 &&
-    Number.isSafeInteger(plan.AmountStars) && plan.AmountStars > 0 &&
-    Number.isSafeInteger(plan.FiatAmount) && plan.FiatAmount > 0 &&
-    /^[A-Z]{3}$/.test(plan.FiatCurrency.trim().toUpperCase()) &&
-    plan.StoreProduct.trim().length <= 256 &&
-    ((!hasProduct && plan.StoreQuantity === 0) ||
-      (hasProduct && Number.isInteger(plan.StoreQuantity) && plan.StoreQuantity > 0)) &&
-    Number.isInteger(plan.SortOrder) && plan.Label.trim().length > 0;
-}
+const emptyDraft: PlanDraft = { durationDays: "30", amountStars: "100", label: "", sortOrder: "0", enabled: true };
 
-export function PremiumPlansPage({ navigate }: { navigate: Navigate }) {
-  const { t } = useI18n();
+// Premium plan catalog management: prices/durations shown to buyers via
+// payments.getPremiumGiftCodeOptions and payments.getPaymentForm, plus a
+// lookup-and-reverse form for a paid Stars purchase (internal/app/premium).
+export function PremiumPlansPage() {
   const [plans, setPlans] = useState<PremiumPlan[]>([]);
   const [draft, setDraft] = useState<PremiumPlan | null>(null);
   const [selectedUser, setSelectedUser] = useState<AccountRow | null>(null);
@@ -71,114 +62,30 @@ export function PremiumPlansPage({ navigate }: { navigate: Navigate }) {
   const enabledPlans = plans.filter((plan) => plan.Enabled).length;
 
   async function load() {
-    setLoading(true);
+    setBusy(true);
     setError("");
     try {
-      const catalog = await api.premiumPlans();
-      setPlans(catalog.plans ?? []);
+      const rows = (await api.premiumPlans()).rows ?? [];
+      setPlans(rows);
+      setDrafts(Object.fromEntries(rows.map((plan) => [plan.Months, draftFromPlan(plan)])));
     } catch (err) {
       setError(errorMessage(err));
     } finally {
-      setLoading(false);
+      setBusy(false);
     }
   }
 
   useEffect(() => { void load(); }, []);
 
-  function patch(months: number, update: Partial<PremiumPlan>) {
-    setPlans((current) => current.map((plan) => plan.Months === months ? { ...plan, ...update } : plan));
+  function updateDraft(months: number, patch: Partial<PlanDraft>) {
+    setDrafts((prev) => ({ ...prev, [months]: { ...(prev[months] ?? emptyDraft), ...patch } }));
   }
 
-  function payload(plan: PremiumPlan) {
-    return {
-      months: plan.Months,
-      duration_days: plan.DurationDays,
-      amount_stars: plan.AmountStars,
-      fiat_currency: plan.FiatCurrency.trim().toUpperCase(),
-      fiat_amount: plan.FiatAmount,
-      store_product: plan.StoreProduct.trim(),
-      store_quantity: plan.StoreProduct.trim() ? plan.StoreQuantity : 0,
-      enabled: plan.Enabled,
-      sort_order: plan.SortOrder,
-      label: plan.Label.trim(),
-      expected_version: plan.Version
-    };
-  }
-
-  function Field({ label, children, wide = false }: {
-    label: string;
-    children: ReactNode;
-    wide?: boolean;
-  }) {
-    return <label className={`premium-plan-field ${wide ? "wide" : ""}`}><span>{label}</span>{children}</label>;
-  }
-
-  function PlanFields({ plan, onChange, create = false }: {
-    plan: PremiumPlan;
-    onChange: (update: Partial<PremiumPlan>) => void;
-    create?: boolean;
-  }) {
-    return (
-      <div className="premium-plan-groups">
-        <section className="premium-plan-group">
-          <div className="premium-plan-group-title"><Crown size={15} /><strong>{t("premium.planDetails")}</strong></div>
-          <div className="premium-plan-field-grid">
-            <Field label={t("premium.label")} wide>
-              <input value={plan.Label} onChange={(event) => onChange({ Label: event.target.value })} />
-            </Field>
-            <Field label={t("premium.months")}>
-              <input type="number" min={1} max={120} value={plan.Months} disabled={!create}
-                onChange={(event) => onChange({ Months: Number(event.target.value) })} />
-            </Field>
-            <Field label={t("premium.durationDays")}>
-              <input type="number" min={1} max={36500} value={plan.DurationDays}
-                onChange={(event) => onChange({ DurationDays: Number(event.target.value) })} />
-            </Field>
-            <Field label={t("premium.sortOrder")}>
-              <input type="number" value={plan.SortOrder}
-                onChange={(event) => onChange({ SortOrder: Number(event.target.value) })} />
-            </Field>
-          </div>
-        </section>
-
-        <section className="premium-plan-group">
-          <div className="premium-plan-group-title"><Coins size={15} /><strong>{t("premium.pricing")}</strong></div>
-          <div className="premium-plan-field-grid">
-            <Field label={t("premium.amountStars")} wide>
-              <div className="premium-input-affix"><span>★</span><input type="number" min={1} value={plan.AmountStars}
-                onChange={(event) => onChange({ AmountStars: Number(event.target.value) })} /></div>
-            </Field>
-            <Field label={t("premium.fiatCurrency")}>
-              <input maxLength={3} value={plan.FiatCurrency}
-                onChange={(event) => onChange({ FiatCurrency: event.target.value.toUpperCase() })} />
-            </Field>
-            <Field label={t("premium.fiatAmount")}>
-              <input type="number" min={1} value={plan.FiatAmount}
-                onChange={(event) => onChange({ FiatAmount: Number(event.target.value) })} />
-            </Field>
-          </div>
-        </section>
-
-        <section className="premium-plan-group">
-          <div className="premium-plan-group-title"><Package size={15} /><strong>{t("premium.storeSettings")}</strong></div>
-          <div className="premium-plan-field-grid">
-            <Field label={t("premium.storeProduct")} wide>
-              <input value={plan.StoreProduct} placeholder={t("premium.storeProductPlaceholder")}
-                onChange={(event) => {
-                  const storeProduct = event.target.value;
-                  onChange({ StoreProduct: storeProduct, ...(!storeProduct.trim() ? { StoreQuantity: 0 } : {}) });
-                }} />
-            </Field>
-            <Field label={t("premium.storeQuantity")}>
-              <input type="number" min={0} value={plan.StoreQuantity} disabled={!plan.StoreProduct.trim()}
-                onChange={(event) => onChange({ StoreQuantity: Number(event.target.value) })} />
-            </Field>
-            <p className="premium-store-hint">{t("premium.storeSettingsHint")}</p>
-          </div>
-        </section>
-      </div>
-    );
-  }
+  const sorted = [...plans].sort((x, y) => x.SortOrder - y.SortOrder || x.Months - y.Months);
+  // The dearest price per month among visible plans (usually the shortest
+  // one) is the baseline each card shows its discount against, as a store
+  // page would.
+  const baseMonthly = Math.max(0, ...plans.filter((p) => p.Enabled && p.Months > 0).map((p) => p.AmountStars / p.Months));
 
   return (
     <PageFrame title={t("premium.title")} eyebrow={t("premium.eyebrow")} actions={
@@ -210,86 +117,103 @@ export function PremiumPlansPage({ navigate }: { navigate: Navigate }) {
                   disabled={!selectedUserID || !Number.isSafeInteger(parsedStars) || parsedStars <= 0}
                   payload={() => ({ user_id: selectedUserID, amount: parsedStars })} />
               </div>
-            </div>
-          </div>
-
-          <div className="premium-quick-action premium">
-            <div className="premium-quick-action-head">
-              <span><Crown size={14} /></span><strong>{t("premium.months")}</strong>
-            </div>
-            <div className="premium-quick-action-control">
-              <input aria-label={t("premium.months")} type="number" min={1} max={120} value={premiumMonths}
-                onChange={(event) => setPremiumMonths(event.target.value)} />
-              <div className="premium-action-submit">
-                <ActionButton compact tone="neutral" icon={<Crown size={14} />} label={t("premium.grantPremium")}
-                  path="/api/actions/grant-premium"
-                  disabled={!selectedUserID || !Number.isInteger(parsedMonths) || parsedMonths <= 0 || parsedMonths > 120}
-                  payload={() => ({ user_id: selectedUserID, months: parsedMonths })} />
+              <div className="plan-fields">
+                <label>
+                  <span>{"Price, Stars"}</span>
+                  <input type="number" min="1" value={draft.amountStars} onChange={(event) => updateDraft(plan.Months, { amountStars: event.target.value })} />
+                </label>
+                <label>
+                  <span>{"Lasts, days"}</span>
+                  <input type="number" min="1" value={draft.durationDays} onChange={(event) => updateDraft(plan.Months, { durationDays: event.target.value })} />
+                </label>
+                <label className="wide">
+                  <span>{"Label"}</span>
+                  <input value={draft.label} placeholder={`${plan.Months} months`} onChange={(event) => updateDraft(plan.Months, { label: event.target.value })} />
+                </label>
+                <label>
+                  <span>{"Order"}</span>
+                  <input type="number" value={draft.sortOrder} onChange={(event) => updateDraft(plan.Months, { sortOrder: event.target.value })} />
+                </label>
               </div>
-            </div>
-          </div>
-        </div>
-      </section>
+              <footer className="plan-card-foot">
+                <span className="plan-meta">{`${plan.ManagedBy || "console"} · v${plan.Version}`}</span>
+                <div className="plan-card-actions">
+                  <ActionButton
+                    compact
+                    tone="neutral"
+                    label={plan.Enabled ? "Hide" : "Show"}
+                    path="/api/actions/premium-upsert-plan"
+                    payload={() => payload(!plan.Enabled)}
+                    onDone={() => void load()}
+                  />
+                  {dirty && (
+                    <ActionButton compact tone="primary" label={"Save"} path="/api/actions/premium-upsert-plan" payload={() => payload(plan.Enabled)} onDone={() => void load()} />
+                  )}
+                </div>
+              </footer>
+            </article>
+          );
+        })}
 
-      <section className="surface premium-catalog-compact">
-        <SectionHead title={t("premium.catalog")} text={t("premium.catalogHint")} action={
-          <div className="premium-catalog-actions">
-            <span className="premium-catalog-count">
-              {t("premium.catalogSummary", { total: plans.length, enabled: enabledPlans })}
-            </span>
-            <button className="btn icon-text" type="button" onClick={() => setDraft(newPlan(t("premium.defaultPlanLabel")))}>
-              <Plus size={15} /> {t("premium.addPlan")}
-            </button>
+        <article className="plan-card plan-new">
+          <header className="plan-card-head">
+            <div>
+              <span className="plan-months-unit">{"New plan"}</span>
+            </div>
+            <Plus size={16} />
+          </header>
+          <div className="plan-fields">
+            <label>
+              <span>{"Months"}</span>
+              <input type="number" min="1" max="120" value={newMonths} onChange={(event) => setNewMonths(event.target.value)} />
+            </label>
+            <label>
+              <span>{"Lasts, days"}</span>
+              <input type="number" min="1" value={newDraft.durationDays} onChange={(event) => setNewDraft((p) => ({ ...p, durationDays: event.target.value }))} />
+            </label>
+            <label>
+              <span>{"Price, Stars"}</span>
+              <input type="number" min="1" value={newDraft.amountStars} onChange={(event) => setNewDraft((p) => ({ ...p, amountStars: event.target.value }))} />
+            </label>
+            <label>
+              <span>{"Order"}</span>
+              <input type="number" value={newDraft.sortOrder} onChange={(event) => setNewDraft((p) => ({ ...p, sortOrder: event.target.value }))} />
+            </label>
+            <label className="wide">
+              <span>{"Label"}</span>
+              <input value={newDraft.label} placeholder={"e.g. 3 months"} onChange={(event) => setNewDraft((p) => ({ ...p, label: event.target.value }))} />
+            </label>
           </div>
-        } />
-        {error && <Alert>{error}</Alert>}
-        <div className="premium-plan-list">
-          {plans.map((plan) => (
-            <details className="premium-plan-card" key={plan.Months}>
-              <summary>
-                <span className="premium-plan-chevron"><ChevronDown size={16} /></span>
-                <span className="premium-plan-identity">
-                  <strong>{plan.Label}</strong>
-                  <span>{t("premium.planTerm", { months: plan.Months, days: plan.DurationDays })}</span>
-                </span>
-                <span className="premium-plan-summary-value">
-                  <small>{t("premium.amountStars")}</small><strong>★ {plan.AmountStars}</strong>
-                </span>
-                <span className="premium-plan-summary-value">
-                  <small>{t("premium.fiatPrice")}</small><strong>{plan.FiatCurrency} {plan.FiatAmount}</strong>
-                </span>
-                <Badge tone={plan.ManagedBy === "admin" ? "good" : "neutral"}>
-                  {plan.ManagedBy === "admin" ? t("premium.sourceAdmin") : t("premium.sourceConfig")}
-                </Badge>
-                <span className={`premium-plan-state ${plan.Enabled ? "enabled" : ""}`}>
-                  <i />{plan.Enabled ? t("common.enabled") : t("common.disabled")}
-                </span>
-                <span className="premium-plan-edit"><Settings2 size={14} />{t("premium.editPlan")}</span>
-              </summary>
-              <div className="premium-plan-editor">
-                <PlanFields plan={plan} onChange={(update) => patch(plan.Months, update)} />
-                <footer className="premium-plan-footer">
-                  <div className="premium-plan-meta">
-                    <span>{t("premium.source")}: <strong>{plan.ManagedBy === "admin" ? t("premium.sourceAdmin") : t("premium.sourceConfig")}</strong></span>
-                    <span>{t("premium.version")}: <strong>{plan.Version}</strong></span>
-                  </div>
-                  <label className="gift-switch">
-                    <input type="checkbox" checked={plan.Enabled}
-                      onChange={(event) => patch(plan.Months, { Enabled: event.target.checked })} />
-                    <span className="gift-switch-track"><span /></span>
-                    {plan.Enabled ? t("common.enabled") : t("common.disabled")}
-                  </label>
-                  <ActionButton compact tone="neutral" icon={<Save size={13} />} label={t("premium.save")}
-                    path="/api/actions/upsert-premium-plan" disabled={!validPlan(plan)}
-                    payload={() => payload(plan)} onDone={() => void load()} />
-                </footer>
-              </div>
-            </details>
-          ))}
-          {!loading && plans.length === 0 && <table><tbody><EmptyRow colSpan={1} /></tbody></table>}
-          {loading && <div className="loading-line">{t("common.loading")}</div>}
-        </div>
-      </section>
+          <footer className="plan-card-foot">
+            <label className="gift-switch">
+              <input type="checkbox" checked={newDraft.enabled} onChange={(event) => setNewDraft((p) => ({ ...p, enabled: event.target.checked }))} />
+              <span className="gift-switch-track" aria-hidden="true"><span /></span>
+              <span>{"Visible"}</span>
+            </label>
+            <ActionButton
+              compact
+              tone="primary"
+              label={"Add plan"}
+              icon={<Plus size={14} />}
+              path="/api/actions/premium-upsert-plan"
+              payload={() => ({
+                months: Number(newMonths),
+                duration_days: Number(newDraft.durationDays),
+                amount_stars: Number(newDraft.amountStars),
+                label: newDraft.label,
+                sort_order: Number(newDraft.sortOrder),
+                enabled: newDraft.enabled,
+                expected_version: 0
+              })}
+              onDone={() => {
+                setNewDraft(emptyDraft);
+                void load();
+              }}
+            />
+          </footer>
+        </article>
+      </div>
+      {plans.length === 0 && !busy && <div className="plans-empty">{"No plans yet. Add the first one above."}</div>}
 
       {/* The giveaway used to be a tab of its own. It is a bulk write on every
           real account, so it sits last, behind its own warned frame, and it
@@ -341,5 +265,68 @@ export function PremiumPlansPage({ navigate }: { navigate: Navigate }) {
         document.body
       )}
     </PageFrame>
+  );
+}
+
+function RefundSection() {
+  const [paymentID, setPaymentID] = useState("");
+  const [payment, setPayment] = useState<PremiumPaymentIntent | null>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function lookup() {
+    if (!paymentID.trim()) return;
+    setBusy(true);
+    setError("");
+    setPayment(null);
+    try {
+      setPayment(await api.premiumPayment(paymentID.trim()));
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="refund-panel">
+      <header>
+        <h2>{"Refund a purchase"}</h2>
+        <p>{"Look up a paid Premium purchase by its payment intent ID and return the Stars."}</p>
+      </header>
+      <form className="refund-search" onSubmit={(event) => { event.preventDefault(); void lookup(); }}>
+        <label className="searchbox">
+          <Search size={15} />
+          <input value={paymentID} onChange={(event) => setPaymentID(event.target.value)} placeholder={"Payment intent ID"} />
+        </label>
+        <button className="btn icon-text" type="submit" disabled={busy || !paymentID.trim()}>
+          {busy ? <Loader2 size={15} className="spin" /> : <Search size={15} />} {"Look up"}
+        </button>
+      </form>
+      {error && <Alert>{error}</Alert>}
+      {payment && (
+        <div className="refund-card">
+          <dl>
+            <div><dt>{"Kind"}</dt><dd>{payment.Kind}</dd></div>
+            <div><dt>{"Buyer"}</dt><dd className="mono">{payment.BuyerUserID}</dd></div>
+            <div><dt>{"Recipient"}</dt><dd className="mono">{payment.RecipientUserID}</dd></div>
+            <div><dt>{"Months"}</dt><dd>{payment.Months}</dd></div>
+            <div><dt>{"Amount"}</dt><dd>{`★ ${payment.AmountStars}`}</dd></div>
+            <div><dt>{"Status"}</dt><dd><Badge tone={payment.Status === "paid" ? "good" : "neutral"}>{payment.Status}</Badge></dd></div>
+          </dl>
+          {payment.Status === "paid" ? (
+            <ActionButton
+              tone="danger"
+              label={"Refund this purchase"}
+              path="/api/actions/premium-refund"
+              payload={() => ({ payment_intent_id: payment.ID })}
+              onDone={() => void lookup()}
+            />
+          ) : (
+            <span className="refund-note">{`Can't be refunded (status: ${payment.Status})`}</span>
+          )}
+        </div>
+      )}
+    </section>
   );
 }

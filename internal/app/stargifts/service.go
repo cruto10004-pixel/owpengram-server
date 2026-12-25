@@ -507,6 +507,32 @@ func (s *Service) CollectibleAnimationJSON(ctx context.Context, giftID int64, ki
 	if s == nil || s.store == nil {
 		return nil, false, nil
 	}
+	// PostgreSQL keeps the queryable animation projection in JSONB, but JSONB
+	// canonicalization is not a lossless source for every Lottie/TGS document.
+	// Prefer the immutable content-addressed TGS blob and decompress it back to
+	// the original JSON for renderers; the JSONB path remains a compatibility
+	// fallback for memory/test stores and older rows without a blob.
+	if s.blobs != nil {
+		if blobStore, ok := s.store.(interface {
+			CollectibleAnimationBlob(context.Context, int64, domain.StarGiftCollectibleAttributeKind, int64) (domain.FileBlob, bool, error)
+		}); ok {
+			blob, found, err := blobStore.CollectibleAnimationBlob(ctx, giftID, kind, attributeID)
+			if err != nil {
+				return nil, false, err
+			}
+			if found {
+				data, err := s.blobs.Get(ctx, blob.ObjectKey)
+				if err != nil {
+					return nil, false, fmt.Errorf("get collectible animation blob bytes: %w", err)
+				}
+				raw, err := decompressSingleTGS(data)
+				if err != nil {
+					return nil, false, fmt.Errorf("decompress collectible animation blob: %w", err)
+				}
+				return raw, true, nil
+			}
+		}
+	}
 	return s.store.CollectibleAnimationJSON(ctx, giftID, kind, attributeID)
 }
 
@@ -616,6 +642,14 @@ func (s *Service) IssuePurchaseForm(ctx context.Context, form domain.StarGiftPur
 	return domain.StarGiftPurchaseForm{}, domain.ErrStarGiftUnavailable
 }
 
+// SettledStarGiftPurchase checks the durable command before issuing another form.
+func (s *Service) SettledStarGiftPurchase(ctx context.Context, req domain.StarGiftPurchaseRequest) (domain.StarGiftPurchaseResult, bool, error) {
+	if s == nil || s.lifecycle == nil {
+		return domain.StarGiftPurchaseResult{}, false, domain.ErrStarGiftUnavailable
+	}
+	return s.lifecycle.SettledStarGiftPurchase(ctx, req)
+}
+
 // ValidatePurchaseForm is a read-only preflight used for precise RPC errors.
 // The PostgreSQL purchase transaction repeats this validation while holding a
 // row lock; callers must not treat this preflight as the atomicity boundary.
@@ -712,6 +746,23 @@ func (s *Service) ResolveOffer(ctx context.Context, req domain.StarGiftResolveOf
 	return s.lifecycle.ResolveStarGiftOffer(ctx, req)
 }
 
+// SendOnchainOffer announces an on-chain marketplace offer as a service message
+// so the client learns its message id (payments.sendStarGiftOnchainOffer).
+func (s *Service) SendOnchainOffer(ctx context.Context, req domain.StarGiftOfferRequest) (domain.StarGiftOfferResult, error) {
+	if s == nil || s.lifecycle == nil {
+		return domain.StarGiftOfferResult{}, domain.ErrStarGiftOfferInvalid
+	}
+	return s.lifecycle.SendStarGiftOnchainOffer(ctx, req)
+}
+
+// ResolveOnchainOffer resolves an on-chain offer by its service-message id.
+func (s *Service) ResolveOnchainOffer(ctx context.Context, req domain.StarGiftResolveOfferRequest) (domain.StarGiftOfferResult, error) {
+	if s == nil || s.lifecycle == nil {
+		return domain.StarGiftOfferResult{}, domain.ErrStarGiftOfferInvalid
+	}
+	return s.lifecycle.ResolveStarGiftOnchainOffer(ctx, req)
+}
+
 func (s *Service) ListCraft(ctx context.Context, userID, giftID int64, offset string, limit int) (domain.SavedStarGiftPage, error) {
 	if s == nil || s.lifecycle == nil {
 		return domain.SavedStarGiftPage{}, domain.ErrStarGiftCraftUnavailable
@@ -806,12 +857,16 @@ func (s *Service) Withdraw(ctx context.Context, req domain.StarGiftWithdrawalReq
 		return domain.StarGiftWithdrawal{}, domain.ErrStarGiftWithdrawalUnavailable
 	}
 	saved, found, err := s.store.GetByRef(ctx, req.Ref)
-	if err != nil || !found || saved.Owner != (domain.Peer{Type: domain.PeerTypeUser, ID: req.UserID}) ||
-		saved.UniqueGiftID == 0 || !saved.LifecycleStatus.Live() || saved.CanExportAt > req.Date {
-		if err != nil {
-			return domain.StarGiftWithdrawal{}, err
-		}
+	if err != nil {
+		return domain.StarGiftWithdrawal{}, err
+	}
+	if !found || saved.Owner != (domain.Peer{Type: domain.PeerTypeUser, ID: req.UserID}) ||
+		saved.UniqueGiftID == 0 || !saved.LifecycleStatus.Live() {
 		return domain.StarGiftWithdrawal{}, domain.ErrStarGiftTransferUnavailable
+	}
+	// can_export_at trusts only the server clock: a client tampering with the timestamp cannot trigger the export early.
+	if saved.CanExportAt > req.Date {
+		return domain.StarGiftWithdrawal{}, domain.ErrStarGiftExportCooldown
 	}
 	unique, found, err := s.store.UniqueByID(ctx, saved.UniqueGiftID)
 	if err != nil || !found || unique.Burned || unique.Owner != saved.Owner {
@@ -834,6 +889,16 @@ func (s *Service) Withdraw(ctx context.Context, req domain.StarGiftWithdrawalReq
 	return recorded, nil
 }
 
+// DeleteStarGift implements payments.deleteStarGift (Layer 232): the owner
+// removes a received gift from the profile. The gift row survives as audit
+// history, so the delete is a lifecycle transition owned by the store.
+func (s *Service) DeleteStarGift(ctx context.Context, req domain.StarGiftDeleteRequest) (domain.StarGiftDeleteResult, error) {
+	if s == nil || s.lifecycle == nil {
+		return domain.StarGiftDeleteResult{}, domain.ErrStarGiftDeleteUnavailable
+	}
+	return s.lifecycle.DeleteStarGift(ctx, req)
+}
+
 func (s *Service) ResolveWithdrawal(ctx context.Context, providerRequestID string) (domain.StarGiftWithdrawal, bool, error) {
 	if s == nil || s.lifecycle == nil {
 		return domain.StarGiftWithdrawal{}, false, nil
@@ -846,6 +911,22 @@ func (s *Service) CompleteWithdrawal(ctx context.Context, providerRequestID stri
 		return domain.StarGiftWithdrawal{}, domain.ErrStarGiftWithdrawalUnavailable
 	}
 	return s.lifecycle.CompleteStarGiftWithdrawal(ctx, providerRequestID, date)
+}
+
+// CompleteWithdrawalOnChain is deliberately separate from the legacy local
+// completion path. CustomFragment calls it only after independently reading the
+// NFT owner, index and collection from TON mainnet.
+func (s *Service) CompleteWithdrawalOnChain(ctx context.Context, providerRequestID, ownerAddress, giftAddress string, date int) (domain.StarGiftWithdrawal, error) {
+	if s == nil || s.lifecycle == nil {
+		return domain.StarGiftWithdrawal{}, domain.ErrStarGiftWithdrawalUnavailable
+	}
+	completer, ok := s.lifecycle.(interface {
+		CompleteStarGiftWithdrawalOnChain(context.Context, string, string, string, int) (domain.StarGiftWithdrawal, error)
+	})
+	if !ok {
+		return domain.StarGiftWithdrawal{}, domain.ErrStarGiftWithdrawalUnavailable
+	}
+	return completer.CompleteStarGiftWithdrawalOnChain(ctx, providerRequestID, ownerAddress, giftAddress, date)
 }
 
 // IssueChannelRevenueWithdrawal creates a short-lived same-origin bearer URL
@@ -896,6 +977,16 @@ func (s *Service) CompleteRevenueWithdrawal(ctx context.Context, token string, d
 	return s.lifecycle.CompleteChannelRevenueWithdrawal(ctx, digest[:], date)
 }
 
+// WithdrawChannelRevenueToWallet is the wallet-direct payout used by
+// payments.withdrawStarsRevenueToWallet: it debits the channel's revenue and
+// credits the creator immediately, with no claim URL.
+func (s *Service) WithdrawChannelRevenueToWallet(ctx context.Context, req domain.ChannelRevenueWalletWithdrawalRequest) (domain.ChannelRevenueWithdrawal, error) {
+	if s == nil || s.lifecycle == nil {
+		return domain.ChannelRevenueWithdrawal{}, domain.ErrChannelRevenueWithdrawalUnavailable
+	}
+	return s.lifecycle.WithdrawChannelRevenueToWallet(ctx, req)
+}
+
 func (s *Service) ChannelRevenueWithdrawalAvailable() bool {
 	if s == nil || s.lifecycle == nil {
 		return false
@@ -911,6 +1002,16 @@ func (s *Service) TonBalance(ctx context.Context, userID int64) (int64, error) {
 	return s.lifecycle.TonBalance(ctx, userID)
 }
 
+// CreditWalletTon credits a user's internal TON wallet from a settled external
+// top-up (on-ramp gateway). It returns the new balance and is idempotent on
+// commandKey.
+func (s *Service) CreditWalletTon(ctx context.Context, userID, amountNanoton int64, commandKey string, date int) (int64, error) {
+	if s == nil || s.lifecycle == nil {
+		return 0, domain.ErrStarsInvalidAmount
+	}
+	return s.lifecycle.CreditWalletTon(ctx, userID, amountNanoton, commandKey, date)
+}
+
 func (s *Service) TonTransactions(ctx context.Context, userID int64, query domain.StarsTransactionQuery) (domain.TonTransactionPage, error) {
 	if s == nil || s.lifecycle == nil {
 		return domain.TonTransactionPage{}, nil
@@ -920,6 +1021,13 @@ func (s *Service) TonTransactions(ctx context.Context, userID int64, query domai
 		return domain.TonTransactionPage{}, err
 	}
 	return s.lifecycle.TonTransactions(ctx, userID, query)
+}
+
+func (s *Service) TonTransactionsByIDs(ctx context.Context, userID int64, ids []int64) ([]domain.TonTransaction, error) {
+	if s == nil || s.lifecycle == nil {
+		return nil, nil
+	}
+	return s.lifecycle.TonTransactionsByIDs(ctx, userID, ids)
 }
 
 func (s *Service) ChannelStarsBalance(ctx context.Context, channelID int64) (int64, error) {
@@ -947,6 +1055,13 @@ func (s *Service) ChannelStarsTransactions(ctx context.Context, channelID int64,
 	return s.lifecycle.ChannelStarsTransactions(ctx, channelID, query)
 }
 
+func (s *Service) ChannelStarsTransactionsByIDs(ctx context.Context, channelID int64, ids []int64) ([]domain.StarsTransaction, error) {
+	if s == nil || s.lifecycle == nil {
+		return nil, nil
+	}
+	return s.lifecycle.ChannelStarsTransactionsByIDs(ctx, channelID, ids)
+}
+
 func (s *Service) ChannelTonBalance(ctx context.Context, channelID int64) (int64, error) {
 	if s == nil || s.lifecycle == nil {
 		return 0, nil
@@ -970,6 +1085,70 @@ func (s *Service) ChannelTonTransactions(ctx context.Context, channelID int64, q
 		return domain.TonTransactionPage{}, err
 	}
 	return s.lifecycle.ChannelTonTransactions(ctx, channelID, query)
+}
+
+func (s *Service) ChannelTonTransactionsByIDs(ctx context.Context, channelID int64, ids []int64) ([]domain.TonTransaction, error) {
+	if s == nil || s.lifecycle == nil {
+		return nil, nil
+	}
+	return s.lifecycle.ChannelTonTransactionsByIDs(ctx, channelID, ids)
+}
+
+// BotStarsBalance returns a bot's own revenue wallet balance. Without the
+// lifecycle store (isolated memory test adapters) the wallet reads zero, which
+// matches a bot that has never been paid.
+func (s *Service) BotStarsBalance(ctx context.Context, botUserID int64) (int64, error) {
+	if s == nil || s.lifecycle == nil {
+		return 0, nil
+	}
+	return s.lifecycle.BotStarsBalance(ctx, botUserID)
+}
+
+// BotStarsOverallRevenue returns the bot's lifetime positive revenue, which
+// stays monotonic across refunds and spends.
+func (s *Service) BotStarsOverallRevenue(ctx context.Context, botUserID int64) (int64, error) {
+	if s == nil || s.lifecycle == nil {
+		return 0, nil
+	}
+	return s.lifecycle.BotStarsOverallRevenue(ctx, botUserID)
+}
+
+func (s *Service) BotStarsTransactions(ctx context.Context, botUserID int64, query domain.StarsTransactionQuery) (domain.StarsTransactionPage, error) {
+	if s == nil || s.lifecycle == nil {
+		return domain.StarsTransactionPage{}, nil
+	}
+	query, err := domain.NormalizeStarsTransactionQuery(query)
+	if err != nil {
+		return domain.StarsTransactionPage{}, err
+	}
+	return s.lifecycle.BotStarsTransactions(ctx, botUserID, query)
+}
+
+func (s *Service) BotStarsTransactionsByIDs(ctx context.Context, botUserID int64, ids []int64) ([]domain.StarsTransaction, error) {
+	if s == nil || s.lifecycle == nil {
+		return nil, nil
+	}
+	return s.lifecycle.BotStarsTransactionsByIDs(ctx, botUserID, ids)
+}
+
+// CreditBotStarsWallet settles one invoice into the bot's own wallet. The
+// second return value is false when InvoiceKey was already settled, which makes
+// the call safe to retry after a transport timeout.
+func (s *Service) CreditBotStarsWallet(ctx context.Context, credit domain.BotStarsCredit) (int64, bool, error) {
+	if s == nil || s.lifecycle == nil {
+		return 0, false, domain.ErrStarGiftLifecycleInvalid
+	}
+	return s.lifecycle.CreditBotStarsWallet(ctx, credit)
+}
+
+// BotStarsRevenueSeries returns the per-day revenue series backing the bot
+// revenue chart. Without the lifecycle store the series is empty, which the
+// RPC layer projects as a "no data" graph.
+func (s *Service) BotStarsRevenueSeries(ctx context.Context, botUserID int64, fromUnix, toUnix int) ([]domain.BotStarsRevenuePoint, error) {
+	if s == nil || s.lifecycle == nil {
+		return nil, nil
+	}
+	return s.lifecycle.BotStarsRevenueSeries(ctx, botUserID, fromUnix, toUnix)
 }
 
 func (s *Service) SweepLifecycle(ctx context.Context, now, limit int) error {
@@ -1035,6 +1214,20 @@ func (s *Service) ListSavedFiltered(ctx context.Context, filter domain.SavedStar
 		filter.Limit = domain.MaxSavedStarGiftsLimit
 	}
 	return s.store.ListByOwnerFiltered(ctx, filter)
+}
+
+// CrossCraftCapability is projected only to an eligible owner's own saved gifts.
+func (s *Service) CrossCraftCapability(ctx context.Context, userID int64) (bool, int, error) {
+	if s == nil || s.lifecycle == nil {
+		return false, 0, nil
+	}
+	capability, ok := s.lifecycle.(interface {
+		CrossCraftCapability(context.Context, int64) (bool, int, error)
+	})
+	if !ok {
+		return false, 0, nil
+	}
+	return capability.CrossCraftCapability(ctx, userID)
 }
 
 func (s *Service) GetSaved(ctx context.Context, ref domain.SavedStarGiftRef) (domain.SavedStarGift, bool, error) {

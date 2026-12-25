@@ -23,22 +23,36 @@ the two decoupled avoids ever having to think about that again.
 ## Custody
 
 Full custodial: the server holds the mnemonic, encrypted at rest with
-AES-256-GCM. **Works out of the box, no manual setup step:**
+AES-256-GCM.
+
+**Off by default**, via `TELESRV_DONATIONS_ENABLED` (default `false`). This is
+the important operational note in this document: enabling the feature means
+generating a real custodial wallet and polling third-party chain endpoints, so
+neither should happen to a deployment that did not ask for it. With the switch
+off, no wallet is provisioned, no key file is written, and no chain is
+contacted; the admin Donations page still lists the chain registry read-only so
+you can see what turning it on would involve.
+
+Once enabled, there is no further manual step:
 
 - The encryption key is a local file, `data/donation_wallet.key` by default
   (`TELESRV_DONATION_WALLET_KEY_PATH`), generated automatically the first
-  time the server ever runs -- the exact same pattern
+  time the server runs with donations enabled -- the exact same pattern
   `internal/mtprotoedge.LoadOrGenerateRSAKey` already uses for the server's
   MTProto RSA key. An operator who wants to supply their own key instead
   (e.g. from a secrets manager) can set `TELESRV_DONATION_WALLET_KEY` to a
   literal 64-hex-char value, which overrides the file entirely.
 - The wallet mnemonic itself is generated automatically the first time
-  `cmd/telesrv` starts against a database with no wallet row yet
-  (`donationsService.EnsureWallet`, called right after construction iff
-  `!Ready()`). The freshly generated recovery phrase is logged once, at
-  `Warn` level, with an explicit "back this up now" message -- that log line
-  is the only place it is ever shown. Every later restart loads the
-  already-encrypted wallet from the database instead.
+  `cmd/telesrv` starts with donations enabled against a database with no
+  wallet row yet (`donationsService.EnsureWallet`, called iff `!Ready()`).
+  The recovery phrase is never printed or logged -- it only ever exists
+  encrypted in the database -- and every later restart loads the
+  already-encrypted wallet instead.
+
+Enabling the switch does **not** enable any chain. Each chain is turned on in
+the admin panel after its RPC endpoint is filled in, and a watcher only starts
+for a row that is both enabled and has a URL; an enabled row with no endpoint
+logs one warning per boot and is skipped rather than dialled.
 
 Losing the key file (and not having backed up the mnemonic from that first
 log line) is exactly like losing a hardware wallet's seed phrase -- there is
@@ -55,16 +69,22 @@ below).
 
 ## Chains
 
-`donation_chains` ships **empty**: migration
-`20260925120000_donations_empty_defaults` deleted the original seed rows
-(all except any that already had deposit history) once the admin panel could
-add chains itself. Nothing is watched, and nothing is offered in
-`/deposit`, until an operator adds a network on the Donations page -- either
-from a curated preset (Ethereum, BSC, Base, Polygon, Arbitrum, Optimism,
-Sepolia; chain id, native currency, a public RPC endpoint, the block
-explorer and the price-source id pre-filled, all still editable) or from a
-blank custom form. Ganache is deliberately **not** a preset: it is a local
-dev node, and the tests that need one create their chain row themselves.
+`donation_chains` is a normal table, seeded by migration
+`20260924140000_donations` with six rows: **Ganache** (local dev,
+`http://127.0.0.1:7545`), **Sepolia** (testnet), Ethereum mainnet, Base,
+Polygon and BNB Smart Chain.
+
+**No chain ships enabled.** The seed migration enabled Ganache and Sepolia,
+which was wrong in practice: Sepolia had no endpoint filled in at all, and
+Ganache pointed at a port that exists only on a developer's laptop, so every
+boot of every real deployment dialled `127.0.0.1:7545` and logged an ERROR.
+Migration `20261017010000_donation_chains_off_by_default` clears both -- and
+only rows still carrying the seeded placeholder endpoint, so a deployment that
+had already configured a real endpoint is not switched off by the migration.
+
+An operator fills in an RPC endpoint and flips `enabled` in the admin panel
+once ready; no migration or deploy needed. A watcher starts only for a row
+that is enabled *and* has a URL (`domain.DonationChain.Watchable`).
 
 `donation_tokens` holds the stablecoin contracts per chain, also added by
 hand from the same page. Contract addresses differ per network for the same
@@ -91,8 +111,14 @@ wired up):
    for testnets and 12 for mainnets) it flips to `confirmed`.
 4. Confirmed deposits are priced and credited to Stars in the same pass.
 
-A deposit is uniquely identified by `(chain_key, tx_hash, log_index)`
-(`log_index = -1` for a native transfer, which has no log). Re-scanning a
+A deposit is uniquely identified by
+`(chain_key, tx_hash, token_symbol, log_index)`. For ERC-20 transfers
+`log_index` is the transaction-local ordinal among that token contract's
+`Transfer` logs (stable across a shallow reorg when preceding logs change);
+the same ordinal can occur for two different tokens in one transaction, so
+`token_symbol` is part of the key. Native transfers have `log_index = -1`
+and an empty `token_symbol`. Legacy rows that stored a block-wide log index
+are still recognized by verification as a fallback. Re-scanning a
 block range that was already covered is a safe no-op: `RecordDonationDeposit`
 is `ON CONFLICT DO NOTHING`, and `CreditDonationDeposit` only fires from a
 `WHERE status = 'confirmed'` guard, so nothing can ever be credited twice --
@@ -241,8 +267,23 @@ end to end against a real Ganache node in
   address today; ideally it'd also send a QR image via `botReply.Media`.
 - **"Support the project"**, the separate single-operator-wallet flow for
   the site and admin panel -- unrelated to per-user crediting, not started.
-- **Reorg handling.** A deposit currently only moves forward
-  (`pending → confirmed → credited`); there is no `orphaned` transition yet
-  if a block gets reorganized out before reaching depth. Ganache/Sepolia
-  testing at low confirmation counts makes this more likely to matter in
-  practice than it will once mainnet chains (12+ confirmations) are enabled.
+- **Chainlink price feeds** for native currency, replacing the manual rate.
+- **Manual, operator-triggered sweep** of accumulated funds out of
+  per-user deposit addresses into a treasury address. `Wallet.PrivateKeyHex`
+  exists for this; nothing calls it yet.
+
+Reorg/orphan handling is implemented: pending and confirmed non-canonical
+transfers transition to `orphaned` and are never credited. If the same
+transaction/log is later detected again as canonical, `RecordDonationDeposit`
+revives the orphaned row to `pending` so the normal confirmation/verification
+path can credit it. Verification checks the canonical receipt height rather
+than requiring the original block number, and a shallow reorg that re-includes
+the transaction at a different height updates the stored block number and
+confirmation count instead of orphaning a valid transfer. A transient receipt or
+transaction lookup miss is retried; a deposit whose transaction stays missing
+(`ethereum.NotFound`, e.g. a dropped/replaced transaction) is orphaned after a
+24-hour grace window from `detected_at`. A removed/unconfigured donation token
+row, a changed token contract address for the same symbol (recognized from the
+matching transfer log under another contract), or a missing per-user deposit
+address assignment is treated as operator configuration drift and defers the
+deposit without orphaning it or blocking other deposits on the chain.

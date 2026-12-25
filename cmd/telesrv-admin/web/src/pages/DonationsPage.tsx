@@ -77,12 +77,19 @@ export function DonationsPage({ navigate }: { navigate: Navigate }) {
   const [wallet, setWallet] = useState<DonationWalletStatus | null>(null);
   const [chains, setChains] = useState<DonationChain[]>([]);
   const [tokens, setTokens] = useState<DonationToken[]>([]);
-  const [drafts, setDrafts] = useState<Record<string, ChainDraft>>({});
   const [deposits, setDeposits] = useState<DonationDepositRow[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [beforeID, setBeforeID] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [editingChain, setEditingChain] = useState<DonationChain | null>(null);
+  const [tokensChain, setTokensChain] = useState<DonationChain | null>(null);
+  const [sweepingChain, setSweepingChain] = useState<DonationChain | null>(null);
+  const [addingChain, setAddingChain] = useState(false);
+  const [balances, setBalances] = useState<Record<string, DonationChainBalance>>({});
+  const [balanceErrors, setBalanceErrors] = useState<Record<string, string>>({});
+  const [balancesLoading, setBalancesLoading] = useState<Set<string>>(new Set());
+  const [starPriceMicros, setStarPriceMicros] = useState(DEFAULT_STAR_PRICE_MICROS);
 
   async function load(reset: boolean) {
     setBusy(true);
@@ -95,6 +102,11 @@ export function DonationsPage({ navigate }: { navigate: Navigate }) {
         api.donationChains(),
         api.donationDeposits(params)
       ]);
+      // Best-effort: an older server without the settings endpoint just
+      // leaves the default in place rather than breaking the whole page.
+      api.donationSettings()
+        .then((settings) => setStarPriceMicros(settings.star_price_micros || DEFAULT_STAR_PRICE_MICROS))
+        .catch(() => undefined);
       setWallet(walletStatus);
       setChains(chainsResp.chains);
       setTokens(chainsResp.tokens);
@@ -397,6 +409,34 @@ export function DonationsPage({ navigate }: { navigate: Navigate }) {
           </div>
         )}
       </section>
+
+      {editingChain && (
+        <ChainEditModal
+          chain={editingChain}
+          starPriceMicros={starPriceMicros}
+          onClose={() => setEditingChain(null)}
+          onSaved={() => { setEditingChain(null); void load(); }}
+        />
+      )}
+      {tokensChain && (
+        <ChainTokensModal
+          chain={tokensChain}
+          tokens={tokens.filter((t) => t.ChainKey === tokensChain.Key)}
+          onClose={() => setTokensChain(null)}
+          onChanged={() => void load()}
+        />
+      )}
+      {sweepingChain && (
+        <SweepChainModal chain={sweepingChain} onClose={() => setSweepingChain(null)} />
+      )}
+      {addingChain && (
+        <AddChainModal
+          existingKeys={new Set(chains.map((c) => c.Key))}
+          starPriceMicros={starPriceMicros}
+          onClose={() => setAddingChain(false)}
+          onAdded={() => { setAddingChain(false); void load(); }}
+        />
+      )}
     </PageFrame>
   );
 }

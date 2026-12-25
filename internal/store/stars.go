@@ -7,56 +7,42 @@ import (
 	"telesrv/internal/domain"
 )
 
-// StarsStore persists the Stars local ledger: per-user balance + transaction
-// history. Debit/credit/grant must each complete atomically within a single
-// transaction (balance and transactions must never drift apart).
+// StarsStore persists the local Stars ledger: per-user balance + transaction journal.
+// Debit/credit/grant must each complete atomically in a single transaction (balance and
+// journal must not drift).
 type StarsStore interface {
-	// GetBalance returns the account's current balance; a missing row returns
-	// the zero value (Balance 0, Granted false).
+	// GetBalance returns the account's current balance; with no row it returns zero values (Balance 0, Granted false).
 	GetBalance(ctx context.Context, userID int64) (domain.StarsBalance, error)
-	// EnsureGrant idempotently applies the one-time starting grant: only when
-	// never granted before does it credit amount, set granted=true and write
-	// a grant transaction, all within one transaction. Returns the latest
-	// balance plus whether this call actually performed the grant.
+	// EnsureGrant idempotently applies a one-time starting grant: only when never granted does it
+	// credit amount, set granted=true, and write one grant journal entry, all in a single
+	// transaction. Returns the latest balance + whether this call actually granted.
 	EnsureGrant(ctx context.Context, userID, amount int64, date int) (domain.StarsBalance, bool, error)
-	// Credit credits the account (amount>0) and writes a transaction
-	// (amount=+x) within one transaction; a missing balance row is created.
+	// Credit credits the account (amount>0) and writes the journal entry (amount=+x) in a single transaction; the balance row is created if absent.
 	Credit(ctx context.Context, userID, amount int64, reason domain.StarsTransactionReason, peer domain.Peer, date int, title, desc string) (domain.StarsBalance, error)
-	// Debit checks sufficiency with SELECT ... FOR UPDATE within one
-	// transaction before deducting (amount>0) and writing a transaction
-	// (amount=-x). Insufficient balance returns domain.ErrStarsInsufficient.
+	// Debit debits (amount>0) after a SELECT ... FOR UPDATE sufficiency check in a single
+	// transaction, and writes the journal entry (amount=-x). Insufficient balance returns
+	// domain.ErrStarsInsufficient.
 	Debit(ctx context.Context, userID, amount int64, reason domain.StarsTransactionReason, peer domain.Peer, date int, title, desc string) (domain.StarsBalance, error)
-	// ListTransactions keyset-paginates by direction and order, returning one
-	// page of transactions plus the current balance.
+	// ListTransactions paginates by keyset over direction and order, returning one page of the journal + the current balance.
 	ListTransactions(ctx context.Context, userID int64, query domain.StarsTransactionQuery) (domain.StarsTransactionPage, error)
-	// ClaimMonthly atomically applies the once-per-cooldown free Stars claim
-	// (e.g. @premiumbot's /claim): credits amount and records the claim only
-	// when no prior claim exists or the prior one is older than cooldown,
-	// all within one transaction (SELECT ... FOR UPDATE against the claim
-	// row). claimed reports whether this call performed the credit; nextAt
-	// is when the next claim becomes available either way.
-	ClaimMonthly(ctx context.Context, userID, amount int64, date int, cooldown time.Duration) (bal domain.StarsBalance, claimed bool, nextAt time.Time, err error)
-	// DeviceFingerprintGranted reports whether at least threshold accounts
-	// other than excludeUserID have, from this exact device_model+
-	// system_version+platform+ip fingerprint (an authorizations row),
-	// already been actually credited the starting grant or a monthly claim
-	// -- an account whose grant was withheld by this very guard (see
-	// SkipStartingGrant) never counts, or the fingerprint would stay
-	// permanently poisoned for every other account on it, including the
-	// original legitimate one. threshold>1 tolerates an isolated coincidence
-	// (two unrelated real users sharing a NAT'd IP and a common phone
-	// model/OS build) while still catching a fingerprint reused many times;
-	// see the implementation's doc comment for the production data that
-	// motivated this. This is the live enforcement of the same heuristic
-	// cmd/telesrv-admin's SharedDeviceGroup already surfaces read-only.
-	// deviceModel and ip must be non-empty -- callers never invoke this with
-	// an unknown fingerprint (see app/stars.Service.GuardStartingGrant/GuardClaim).
-	DeviceFingerprintGranted(ctx context.Context, excludeUserID int64, deviceModel, systemVersion, platform, ip string, threshold int) (bool, error)
-	// SkipStartingGrant idempotently marks the starting grant as already
-	// handled without crediting anything (balance 0, granted=true), so
-	// EnsureGrant's lazy first-read path never retries it. Used when
-	// GuardStartingGrant withholds the grant for a duplicate device+IP.
-	SkipStartingGrant(ctx context.Context, userID int64) error
+	// TransactionsByIDs returns the owner's transactions matching the requested
+	// ledger ids. The caller preserves request order and rejects missing ids.
+	TransactionsByIDs(ctx context.Context, userID int64, ids []int64) ([]domain.StarsTransaction, error)
+	// PaidMessagesRevenue sums the recipient's credited paid-message entries
+	// whose payer is payerUserID.
+	PaidMessagesRevenue(ctx context.Context, ownerUserID, payerUserID int64) (int64, error)
+	// PaidMessagesChannelRevenue sums the creator share actually credited to a
+	// parent channel's balance for paid channel direct messages sent by payerUserID.
+	PaidMessagesChannelRevenue(ctx context.Context, payerUserID, channelID int64) (int64, error)
+}
+
+// PaidMessageChargeStore is an optional StarsStore capability used by the
+// memory backend so paid private/channel sends update the same ledger that
+// PaidMessagesRevenue and PaidMessagesChannelRevenue query. PostgreSQL records
+// these rows inside the message send transaction directly.
+type PaidMessageChargeStore interface {
+	ChargePrivatePaidMessage(ctx context.Context, senderUserID, recipientUserID, amount int64, date int) (*domain.PaidStarsCharge, error)
+	ChargeChannelPaidMessage(ctx context.Context, senderUserID, channelID, amount int64, date int) (domain.StarsBalance, error)
 }
 
 // StarsPurchaseStore owns fiat self-topup, friend-gift and giveaway-launch
@@ -74,9 +60,26 @@ type StarsPurchaseStore interface {
 	PurchaseStars(context.Context, domain.StarsPurchaseRequest) (domain.StarsPurchaseResult, error)
 }
 
-// StarsGiveawayStore exposes the viewer-specific state of launch cards
-// without forcing lightweight purchase-store fakes to implement the read
-// model. Also unimplemented for now -- see StarsPurchaseStore.
+// StarsPurchaseFormStore is the optional capability to read a persisted fiat
+// Stars form (used by the payment reconciler to settle without a client).
+type StarsPurchaseFormStore interface {
+	StarsPurchaseFormByID(ctx context.Context, formID int64) (domain.StarsPurchaseForm, bool, error)
+}
+
+// StarsGiveawayStore exposes the viewer-specific state of launch cards without
+// forcing lightweight purchase-store fakes to implement the read model.
 type StarsGiveawayStore interface {
 	GetStarsGiveawayInfo(context.Context, int64, int64, int, int) (domain.StarsGiveawayInfo, error)
+}
+
+// StarsAirdropStore is the optional capability to bulk-credit "all real users" (the admin's
+// GrantStarsAll). Only the postgres backend implements it; the in-memory backend is used for
+// fast RPC tests and need not simulate a full users table.
+type StarsAirdropStore interface {
+	// CountCreditAllUsers returns the number of candidate accounts for bulk crediting (users table is_bot=false, excluding system accounts).
+	CountCreditAllUsers(ctx context.Context) (int64, error)
+	// CreditAll credits amount to all real users in a single transaction (new accounts get a row
+	// with granted=true; existing accounts accumulate and also set granted=true to absorb the
+	// starting grant), writing one journal entry per person; returns the affected account count.
+	CreditAll(ctx context.Context, amount int64, reason domain.StarsTransactionReason, date int, title, desc string) (int64, error)
 }

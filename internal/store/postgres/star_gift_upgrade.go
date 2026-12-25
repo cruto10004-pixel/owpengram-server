@@ -72,12 +72,14 @@ func (s *StarGiftUpgradeStore) GrantUniqueStarGift(ctx context.Context, req doma
 		},
 	}}
 	messageReq := domain.SendPrivateTextRequest{
-		SenderUserID:           req.SenderID,
-		RecipientUserID:        req.Recipient.ID,
-		RandomID:               lifecycleCommandRandomID("admin-collectible-grant", req.Recipient.ID, req.CommandKey),
-		Date:                   req.Date,
-		OriginUserID:           req.SenderID,
-		RecipientBlocked:       req.RecipientBlocked,
+		SenderUserID:    req.SenderID,
+		RecipientUserID: req.Recipient.ID,
+		RandomID:        lifecycleCommandRandomID("admin-collectible-grant", req.Recipient.ID, req.CommandKey),
+		Date:            req.Date,
+		OriginUserID:    req.SenderID,
+		// WHY: grant recipients keep the gift even when they blocked the
+		// system; the recipient box must be allocated for the owner message id.
+		RecipientBlocked:       false,
 		IdempotencyFingerprint: fingerprint[:],
 		Media:                  placeholder,
 	}
@@ -183,11 +185,11 @@ INSERT INTO unique_star_gifts
     (id, gift_id, collectible_revision_id, source_saved_gift_id, title, slug, num,
      owner_peer_type, owner_peer_id, model_attribute_id, pattern_attribute_id,
      backdrop_attribute_id, keep_original_details, original_owner_peer_type, original_owner_peer_id,
-     craft_chance_permille, offer_min_stars)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,true,$13,$14,$15,$16)`,
+     released_by_peer_type, released_by_peer_id, craft_chance_permille, offer_min_stars)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,true,$13,$14,$15,$16,$17,$18)`,
 				uniqueID, gift.ID, revision.ID, savedID, gift.Title, slug, num,
 				string(req.Recipient.Type), req.Recipient.ID, modelID, patternID, backdropID,
-				string(req.Recipient.Type), req.Recipient.ID, craftChancePermille, s.lifecycle.OfferMinStars); err != nil {
+				string(req.Recipient.Type), req.Recipient.ID, nullableStarGiftPeerType(gift.ReleasedBy), nullableStarGiftPeerID(gift.ReleasedBy), craftChancePermille, s.lifecycle.OfferMinStars); err != nil {
 				return fmt.Errorf("insert admin unique star gift: %w", err)
 			}
 			if _, err := tx.Exec(ctx, `UPDATE star_gift_collectible_revisions SET issued=issued+1 WHERE id=$1`, revision.ID); err != nil {
@@ -346,7 +348,7 @@ func (s *StarGiftUpgradeStore) UpgradeStarGift(ctx context.Context, req domain.S
 		(req.Ref.Owner.Type == domain.PeerTypeUser && req.Ref.Owner.ID != req.UserID) ||
 		(req.Ref.Owner.Type != domain.PeerTypeUser && req.Ref.Owner.Type != domain.PeerTypeChannel) ||
 		req.ChargeStars < 0 || (req.RequirePrepaid && (req.ChargeStars != 0 || req.FormID != 0)) ||
-		(!req.RequirePrepaid && (req.ChargeStars <= 0 || req.FormID == 0)) ||
+		(!req.RequirePrepaid && req.ChargeStars > 0 && req.FormID == 0) ||
 		req.Date <= 0 || strings.TrimSpace(req.CommandKey) == "" || len(req.CommandKey) > 256 {
 		return domain.StarGiftUpgradeResult{}, domain.ErrStarGiftCollectibleInvalid
 	}
@@ -417,6 +419,11 @@ func (s *StarGiftUpgradeStore) UpgradeStarGift(ctx context.Context, req domain.S
 			if locked.UniqueGiftID != 0 {
 				return domain.ErrStarGiftAlreadyUpgraded
 			}
+			// A deleted gift keeps its row for the audit trail but has left the
+			// profile; it is no longer something the owner can upgrade.
+			if !locked.LifecycleStatus.Live() {
+				return domain.ErrStarGiftNotFound
+			}
 
 			revision, err := lockActiveCollectibleRevision(ctx, tx, locked.GiftID)
 			if err != nil {
@@ -441,10 +448,11 @@ WHERE collectible_revision_id=$1 AND crafted
 					canCraftAt = starGiftCraftReadyAt(req.Date, s.lifecycle.CraftDelaySeconds)
 				}
 			}
-			// issued 恒等于已铸造的藏品数量（每次铸造占用 [1..supply_total] 中一个
-			// 互不相同的号码，触发器又强制 issued 只能 +1），所以只要还有中标礼物等着
-			// 领号，issued 必然 < supply_total——这道闸门不会拦住中标者。真正判定中标号
-			// 是否越界或被占用的是 allocateCollectibleGiftNum。
+			// issued always equals the number of minted collectibles (each mint consumes one distinct
+			// number from [1..supply_total], and a trigger forces issued to increase by only +1), so as
+			// long as an auction-winning gift is still waiting for its number, issued must be <
+			// supply_total -- this gate never blocks a winner. What actually decides whether a winning
+			// number is out of range or occupied is allocateCollectibleGiftNum.
 			if revision.Issued >= revision.SupplyTotal {
 				return domain.ErrStarGiftCollectibleSoldOut
 			}
@@ -485,8 +493,10 @@ WHERE collectible_revision_id=$1 AND crafted
 				return fmt.Errorf("allocate unique star gift id: %w", err)
 			}
 			var title string
-			if err := tx.QueryRow(ctx, `SELECT title FROM star_gift_catalog_revisions WHERE id=$1`, locked.RevisionID).Scan(&title); err != nil {
-				return fmt.Errorf("load upgrade gift title: %w", err)
+			var releasedByType string
+			var releasedByID int64
+			if err := tx.QueryRow(ctx, `SELECT title, COALESCE(released_by_peer_type,''), COALESCE(released_by_peer_id,0) FROM star_gift_catalog_revisions WHERE id=$1`, locked.RevisionID).Scan(&title, &releasedByType, &releasedByID); err != nil {
+				return fmt.Errorf("load upgrade gift released by: %w", err)
 			}
 			slug := fmt.Sprintf("%s-%d", revision.SlugPrefix, num)
 			if _, err := tx.Exec(ctx, `
@@ -494,11 +504,11 @@ INSERT INTO unique_star_gifts
     (id, gift_id, collectible_revision_id, source_saved_gift_id, title, slug, num,
      owner_peer_type, owner_peer_id, model_attribute_id, pattern_attribute_id,
      backdrop_attribute_id, keep_original_details, original_owner_peer_type, original_owner_peer_id,
-     craft_chance_permille, offer_min_stars)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+     released_by_peer_type, released_by_peer_id, craft_chance_permille, offer_min_stars)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
 				uniqueID, locked.GiftID, revision.ID, locked.ID, title, slug, num,
 				string(locked.Owner.Type), locked.Owner.ID, modelID, patternID, backdropID, req.KeepOriginalDetails,
-				string(locked.Owner.Type), locked.Owner.ID, craftChancePermille, s.lifecycle.OfferMinStars); err != nil {
+				string(locked.Owner.Type), locked.Owner.ID, nullableStarGiftPeerType(domain.Peer{Type: domain.PeerType(releasedByType), ID: releasedByID}), nullableStarGiftPeerID(domain.Peer{Type: domain.PeerType(releasedByType), ID: releasedByID}), craftChancePermille, s.lifecycle.OfferMinStars); err != nil {
 				return fmt.Errorf("insert unique star gift: %w", err)
 			}
 			if _, err := tx.Exec(ctx, `UPDATE star_gift_collectible_revisions SET issued=issued+1 WHERE id=$1`, revision.ID); err != nil {
@@ -960,13 +970,14 @@ WHERE c.gift_id=$1 FOR UPDATE OF r`, giftID).Scan(
 	return revision, nil
 }
 
-// allocateCollectibleGiftNum 决定新藏品的编号。
+// allocateCollectibleGiftNum decides the new collectible's number.
 //
-// 拍卖中标的礼物在结算时就拿到了发行号（peer_star_gifts.gift_num，等于
-// star_gift_auction_acquired.gift_num）——那才是用户真正赢到的号码，升级成藏品
-// 时必须沿用，不能按"谁先点升级"重新编号。其余路径（普通购买、管理员发放）仍沿
-// 发行计数器递增，但必须跳过已发行的号码以及被尚未升级的中标礼物预留的号码，否
-// 则会撞上 unique_star_gift_number_uniq，或抢走中标者应得的号码。
+// An auction-winning gift already received its issue number at settlement (peer_star_gifts.gift_num,
+// equal to star_gift_auction_acquired.gift_num) -- that is the number the user actually won and must
+// be carried over when upgrading to a collectible, not renumbered by "who clicked upgrade first".
+// The other paths (normal purchase, admin grant) still advance the issue counter, but must skip
+// numbers already issued and numbers reserved by not-yet-upgraded winning gifts, otherwise they
+// would hit unique_star_gift_number_uniq or take the number the winner deserves.
 func allocateCollectibleGiftNum(ctx context.Context, tx pgx.Tx, giftID int64, wonNum int, revision domain.StarGiftCollectibleRevision) (int, error) {
 	if wonNum > 0 {
 		if wonNum > revision.SupplyTotal {
@@ -978,8 +989,9 @@ func allocateCollectibleGiftNum(ctx context.Context, tx pgx.Tx, giftID int64, wo
 			return 0, fmt.Errorf("check auction collectible number: %w", err)
 		}
 		if taken {
-			// 中标号被别的藏品占用属于数据损坏。宁可让升级失败并暴露出来，也不能
-			// 悄悄发一个错号——那正是本次修复要消灭的行为。
+			// A winning number being taken by another collectible is data corruption. It is better to
+			// let the upgrade fail and surface it than to silently issue a wrong number -- which is
+			// exactly the behavior this fix eliminates.
 			return 0, domain.ErrStarGiftCollectibleUnavailable
 		}
 		return wonNum, nil
@@ -1044,6 +1056,8 @@ func resolveCollectibleAttribute(ctx context.Context, tx pgx.Tx, table string, r
 	extra := ""
 	if table == "star_gift_collectible_models" {
 		extra = " AND NOT crafted"
+	} else if table == "star_gift_collectible_backdrops" {
+		extra = " AND name NOT LIKE 'Crafted Gradient %'"
 	}
 	var ok bool
 	if err := tx.QueryRow(ctx, fmt.Sprintf(`SELECT EXISTS (SELECT 1 FROM %s
@@ -1061,6 +1075,8 @@ func chooseCollectibleAttribute(ctx context.Context, tx pgx.Tx, table string, re
 	extra := ""
 	if table == "star_gift_collectible_models" {
 		extra = " AND NOT crafted"
+	} else if table == "star_gift_collectible_backdrops" {
+		extra = " AND name NOT LIKE 'Crafted Gradient %'"
 	}
 	rows, err := tx.Query(ctx, fmt.Sprintf(`SELECT id, rarity_permille FROM %s
 WHERE collectible_revision_id=$1 AND rarity_kind='permille' AND rarity_permille > 0%s

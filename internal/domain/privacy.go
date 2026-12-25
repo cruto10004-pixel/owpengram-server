@@ -81,6 +81,13 @@ func DefaultPrivacyRules(key PrivacyKey) []PrivacyRule {
 		return []PrivacyRule{{Kind: PrivacyRuleDisallowAll}}
 	case PrivacyKeyBirthday:
 		return []PrivacyRule{{Kind: PrivacyRuleAllowContacts}}
+	case PrivacyKeyChatInvite:
+		// By default only contacts may add the account to groups/channels, preventing strangers from adding it arbitrarily.
+		return []PrivacyRule{{Kind: PrivacyRuleAllowContacts}}
+	case PrivacyKeyPhoneP2P:
+		// Safe default: a P2P call exposes both parties' real IPs, so by default only contacts connect directly,
+		// and everything else falls back to the TURN relay (consistent with the rpc layer's mutual-contact hard gate).
+		return []PrivacyRule{{Kind: PrivacyRuleAllowContacts}}
 	default:
 		return []PrivacyRule{{Kind: PrivacyRuleAllowAll}}
 	}

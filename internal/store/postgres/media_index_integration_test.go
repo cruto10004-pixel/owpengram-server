@@ -7,8 +7,9 @@ import (
 	"telesrv/internal/domain"
 )
 
-// TestChannelMediaIndexSearch 端到端验证频道共享媒体索引(迁移 0118):发送各类媒体消息 →
-// 写路径建索引 → SearchChannelMedia 按标签页类别返回正确消息。门控于 TELESRV_TEST_POSTGRES_DSN。
+// TestChannelMediaIndexSearch verifies the channel shared media index end to end (migration 0118):
+// sending various media messages → the write path builds the index → SearchChannelMedia returns
+// the right messages by tab category. Gated on TELESRV_TEST_POSTGRES_DSN.
 func TestChannelMediaIndexSearch(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
@@ -53,7 +54,7 @@ func TestChannelMediaIndexSearch(t *testing.T) {
 	videoID := send(3, "vid", docMedia(domain.DocumentAttribute{Kind: domain.DocAttrVideo, W: 1, H: 1}), nil)
 	urlID := send(4, "see https://x.test", nil, []domain.MessageEntity{{Type: domain.MessageEntityURL, Offset: 4, Length: 14}})
 	musicID := send(6, "song", docMedia(domain.DocumentAttribute{Kind: domain.DocAttrAudio, Title: "song"}), nil)
-	_ = send(5, "plain text only", nil, nil) // 不进任何标签页
+	_ = send(5, "plain text only", nil, nil) // does not go into any tab
 
 	search := func(cats ...domain.MediaCategory) domain.ChannelHistory {
 		h, err := channels.SearchChannelMedia(ctx, owner.ID, channelID, domain.MediaSearchRequest{Categories: cats, Limit: 50})
@@ -88,6 +89,21 @@ func TestChannelMediaIndexSearch(t *testing.T) {
 	wantIDs("music", search(domain.MediaCategoryMusic), musicID)
 	wantIDs("photoVideo", search(domain.MediaCategoryPhoto, domain.MediaCategoryVideo), videoID, photoID) // newest-first
 	wantIDs("voice empty", search(domain.MediaCategoryVoice))
+	globalSearch := func(query string, cats ...domain.MediaCategory) domain.ChannelHistory {
+		h, err := channels.SearchJoinedMessages(ctx, owner.ID, domain.ChannelGlobalSearchRequest{
+			Query: query, MediaCategories: cats, Limit: 50,
+		})
+		if err != nil {
+			t.Fatalf("global channel media search q=%q cats=%v: %v", query, cats, err)
+		}
+		return h
+	}
+	wantIDs("global photos", globalSearch("", domain.MediaCategoryPhoto), photoID)
+	wantIDs("global files", globalSearch("", domain.MediaCategoryFile), fileID)
+	wantIDs("global video with query", globalSearch("VID", domain.MediaCategoryVideo), videoID)
+	wantIDs("global photoVideo", globalSearch("", domain.MediaCategoryPhoto, domain.MediaCategoryVideo), videoID, photoID)
+	wantIDs("global url", globalSearch("", domain.MediaCategoryURL), urlID)
+	wantIDs("global voice empty", globalSearch("", domain.MediaCategoryVoice))
 	combined, err := channels.SearchChannelMedia(ctx, owner.ID, channelID, domain.MediaSearchRequest{
 		Categories:   []domain.MediaCategory{domain.MediaCategoryVideo},
 		Query:        "VID",
@@ -121,7 +137,8 @@ func TestChannelMediaIndexSearch(t *testing.T) {
 	wantCount("initial", counts, domain.MediaCategoryURL, 1)
 	wantCount("initial", counts, domain.MediaCategoryVoice, 0)
 
-	// 编辑把视频消息换成语音 → 索引类别应随之迁移(video 标签页不再含它,voice 含它)。
+	// An edit changes the video message into voice → the index category should migrate accordingly
+	// (the video tab no longer contains it, voice does).
 	if _, err := channels.EditChannelMessage(ctx, domain.EditChannelMessageRequest{
 		UserID: owner.ID, ChannelID: channelID, ID: videoID, Message: "now voice", EditDate: 1700002999,
 		Media: docMedia(domain.DocumentAttribute{Kind: domain.DocAttrAudio, Voice: true}),
@@ -212,6 +229,21 @@ func TestPrivateMediaCategoryCountsMaterialized(t *testing.T) {
 	}
 	wantCount("alice initial", alice.ID, bob.ID, domain.MediaCategoryFile, 1)
 	wantCount("bob initial", bob.ID, alice.ID, domain.MediaCategoryFile, 1)
+	globalPrivate, err := messages.ListByUser(ctx, bob.ID, domain.MessageFilter{
+		MediaCategories: []domain.MediaCategory{domain.MediaCategoryFile}, Limit: 10,
+	})
+	if err != nil {
+		t.Fatalf("global private media search: %v", err)
+	}
+	if len(globalPrivate.Messages) != 1 || globalPrivate.Messages[0].Body != "doc" {
+		t.Fatalf("global private media messages = %+v, want one doc message", globalPrivate.Messages)
+	}
+	globalPrivateCount, err := messages.ListByUser(ctx, bob.ID, domain.MessageFilter{
+		MediaCategories: []domain.MediaCategory{domain.MediaCategoryFile}, CountOnly: true,
+	})
+	if err != nil || globalPrivateCount.Count != 1 {
+		t.Fatalf("global private media count = %+v err=%v, want 1", globalPrivateCount, err)
+	}
 
 	if _, err := messages.EditMessage(ctx, domain.EditMessageRequest{
 		OwnerUserID: alice.ID,
@@ -227,6 +259,18 @@ func TestPrivateMediaCategoryCountsMaterialized(t *testing.T) {
 	wantCount("alice voice after edit", alice.ID, bob.ID, domain.MediaCategoryVoice, 1)
 	wantCount("bob file after edit", bob.ID, alice.ID, domain.MediaCategoryFile, 0)
 	wantCount("bob voice after edit", bob.ID, alice.ID, domain.MediaCategoryVoice, 1)
+	globalPrivate, err = messages.ListByUser(ctx, bob.ID, domain.MessageFilter{
+		MediaCategories: []domain.MediaCategory{domain.MediaCategoryFile}, Limit: 10,
+	})
+	if err != nil || len(globalPrivate.Messages) != 0 {
+		t.Fatalf("global private file after edit = %+v err=%v, want empty", globalPrivate.Messages, err)
+	}
+	globalPrivate, err = messages.ListByUser(ctx, bob.ID, domain.MessageFilter{
+		MediaCategories: []domain.MediaCategory{domain.MediaCategoryVoice}, Limit: 10,
+	})
+	if err != nil || len(globalPrivate.Messages) != 1 || globalPrivate.Messages[0].Body != "voice" {
+		t.Fatalf("global private voice after edit = %+v err=%v, want one voice message", globalPrivate.Messages, err)
+	}
 
 	if _, err := messages.DeleteMessages(ctx, domain.DeleteMessagesRequest{
 		OwnerUserID: alice.ID, IDs: []int{sent.SenderMessage.ID}, Revoke: true, Date: 1700003102,

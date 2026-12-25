@@ -79,6 +79,9 @@ func tgMessage(m domain.Message) tg.MessageClass {
 	if m.NoForwards {
 		msg.SetNoforwards(true)
 	}
+	if m.PaidStars > 0 {
+		msg.SetPaidMessageStars(m.PaidStars)
+	}
 	if m.Pinned {
 		msg.SetPinned(true)
 	}
@@ -88,8 +91,9 @@ func tgMessage(m domain.Message) tg.MessageClass {
 	if fwd := tgMessageFwdHeader(m.Forward); fwd != nil {
 		msg.SetFwdFrom(*fwd)
 	}
-	// self-chat 消息恒带 saved_peer_id（收藏夹子会话分组键）：TDesktop 不做
-	// 本地 fwd 推导，缺失会把转发消息错归 My Notes。
+	// A self-chat message always carries saved_peer_id (the favorites sub-session
+	// grouping key): TDesktop does not derive fwd locally, and a missing value would
+	// mis-file a forwarded message under My Notes.
 	if m.SavedPeer.ID != 0 {
 		if saved := tgPeer(m.SavedPeer); saved != nil {
 			msg.SetSavedPeerID(saved)
@@ -104,18 +108,18 @@ func tgMessage(m domain.Message) tg.MessageClass {
 	if m.GroupedID != 0 {
 		msg.SetGroupedID(m.GroupedID)
 	}
-	// 消息特效（私聊专属）：非零则下发，客户端据此播放一次动画。
+	// Message effect (private-chat only): sent when nonzero, the client plays the animation once from it.
 	if m.Effect != 0 {
 		msg.SetEffect(m.Effect)
 	}
 	if !m.Media.IsZero() {
 		msg.SetMedia(tgMessageMedia(m.Media))
-		// invert_media 是 message 级标志，但存于媒体快照（免消息表列）：仅当有媒体时投影。
+		// invert_media is a message-level flag but is stored in the media snapshot (avoiding a message-table column): project it only when there is media.
 		if m.Media.InvertMedia {
 			msg.SetInvertMedia(true)
 		}
 	}
-	// reply_markup（bot reply/inline keyboard）：仅普通 tg.Message 携带（service 消息不带）。
+	// reply_markup (bot reply/inline keyboard): carried only by a normal tg.Message (service messages do not carry it).
 	if markup := tgReplyMarkup(m.ReplyMarkup); markup != nil {
 		msg.SetReplyMarkup(markup)
 	}
@@ -139,8 +143,17 @@ func tgMessageServiceAction(msg domain.Message) tg.MessageActionClass {
 	switch m.ServiceAction.Kind {
 	case domain.MessageServiceActionHistoryClear:
 		return &tg.MessageActionHistoryClear{}
-	case domain.MessageServiceActionCustomText:
-		return &tg.MessageActionCustomAction{Message: m.ServiceAction.Text}
+	case domain.MessageServiceActionScreenshotTaken:
+		return &tg.MessageActionScreenshotTaken{}
+	case domain.MessageServiceActionSuggestBirthday:
+		if m.ServiceAction.Birthday == nil || !m.ServiceAction.Birthday.IsSet() {
+			return &tg.MessageActionEmpty{}
+		}
+		birthday := tg.Birthday{Day: m.ServiceAction.Birthday.Day, Month: m.ServiceAction.Birthday.Month}
+		if m.ServiceAction.Birthday.Year != 0 {
+			birthday.SetYear(m.ServiceAction.Birthday.Year)
+		}
+		return &tg.MessageActionSuggestBirthday{Birthday: birthday}
 	case domain.MessageServiceActionSuggestProfilePhoto:
 		if m.ServiceAction.Photo == nil || m.ServiceAction.Photo.ID == 0 {
 			return &tg.MessageActionEmpty{}
@@ -262,14 +275,100 @@ func tgMessageServiceAction(msg domain.Message) tg.MessageActionClass {
 			ButtonID: shared.ButtonID,
 			Peers:    tgPeerList(shared.Peers),
 		}
+	case domain.MessageServiceActionStarGift:
+		return tgMessageActionStarGiftForViewer(m.ServiceAction.StarGift, msg.OwnerUserID)
+	case domain.MessageServiceActionGiftStars:
+		action := m.ServiceAction.GiftStars
+		if action == nil || action.Currency == "" || action.Amount <= 0 || action.Stars <= 0 {
+			return &tg.MessageActionEmpty{}
+		}
+		out := &tg.MessageActionGiftStars{
+			Currency: action.Currency,
+			Amount:   action.Amount,
+			Stars:    action.Stars,
+		}
+		// Telegram only exposes the provider transaction id to the receiver.
+		if !msg.Out && action.TransactionID != "" {
+			out.SetTransactionID(action.TransactionID)
+		}
+		return out
+	case domain.MessageServiceActionStarGiftUnique:
+		return tgMessageActionStarGiftUniqueForViewer(m.ServiceAction.StarGiftUnique, msg.OwnerUserID)
+	case domain.MessageServiceActionStarGiftOffer:
+		action := m.ServiceAction.StarGiftOffer
+		if action == nil {
+			return &tg.MessageActionEmpty{}
+		}
+		return &tg.MessageActionStarGiftPurchaseOffer{Accepted: action.Accepted, Declined: action.Declined,
+			Gift: tgUniqueStarGift(action.Gift), Price: tgStarGiftAmount(action.Price), ExpiresAt: action.ExpiresAt}
+	case domain.MessageServiceActionStarGiftOfferDeclined:
+		action := m.ServiceAction.StarGiftOfferDeclined
+		if action == nil {
+			return &tg.MessageActionEmpty{}
+		}
+		return &tg.MessageActionStarGiftPurchaseOfferDeclined{Expired: action.Expired,
+			Gift: tgUniqueStarGift(action.Gift), Price: tgStarGiftAmount(action.Price)}
+	case domain.MessageServiceActionStarGiftOnchainOffer:
+		return tgMessageActionStarGiftOnchainOffer(m.ServiceAction.StarGiftOnchainOffer)
+	case domain.MessageServiceActionGramTransfer:
+		action := m.ServiceAction.GramTransfer
+		if action == nil || action.Amount <= 0 {
+			return &tg.MessageActionEmpty{}
+		}
+		out := &tg.MessageActionGramTransfer{
+			Amount:           action.Amount,
+			PeerAddress:      action.PeerAddress,
+			TransactionID:    action.TransactionID,
+			CommentEncrypted: action.CommentEncrypted,
+		}
+		if action.Comment != "" {
+			out.SetComment(action.Comment)
+		}
+		return out
+	case domain.MessageServiceActionGiftPremium:
+		action := m.ServiceAction.GiftPremium
+		if action == nil || action.Currency == "" || action.Amount <= 0 || action.Days <= 0 {
+			return &tg.MessageActionEmpty{}
+		}
+		out := &tg.MessageActionGiftPremium{
+			Currency: action.Currency,
+			Amount:   action.Amount,
+			Days:     action.Days,
+		}
+		if action.Message.Text != "" {
+			out.SetMessage(tg.TextWithEntities{
+				Text:     action.Message.Text,
+				Entities: tgMessageEntities(action.Message.Entities),
+			})
+		}
+		return out
 	default:
 		return &tg.MessageActionEmpty{}
 	}
 }
 
-// tgMessageActionStarGiftUnique projects the collectible snapshot written by
-// upgrade/craft/transfer/resale. Without it the client gets messageActionEmpty
-// ("Empty Message") and never plays the upgrade reveal.
+func tgMessageActionStarGiftOnchainOffer(action *domain.MessageStarGiftOnchainOfferAction) tg.MessageActionClass {
+	if action == nil {
+		return &tg.MessageActionEmpty{}
+	}
+	out := &tg.MessageActionStarGiftOnchainOffer{
+		Accepted:     action.Accepted,
+		Declined:     action.Declined,
+		Cancelled:    action.Cancelled,
+		Expired:      action.Expired,
+		Settled:      action.Settled,
+		Buyer:        action.Buyer,
+		Cancelling:   action.Cancelling,
+		OfferID:      action.OfferID,
+		Gift:         tgUniqueStarGift(action.Gift),
+		Amount:       action.Amount,
+		FeeBps:       action.FeeBps,
+		ExpiresAt:    action.ExpiresAt,
+		OfferAddress: action.OfferAddress,
+	}
+	return out
+}
+
 func tgMessageActionStarGiftUnique(action *domain.MessageStarGiftUniqueAction) tg.MessageActionClass {
 	if action == nil {
 		return &tg.MessageActionEmpty{}
@@ -442,7 +541,7 @@ func tgMessageReplyHeader(m domain.Message) tg.MessageReplyHeaderClass {
 	if m.ReplyTo == nil {
 		return nil
 	}
-	// story 回复（评论）投影为独立的 messageReplyStoryHeader（peer=story 作者 + story_id）。
+	// A story reply (comment) is projected as a separate messageReplyStoryHeader (peer=story author + story_id).
 	if m.ReplyTo.StoryID > 0 {
 		peer := tgPeer(m.ReplyTo.Peer)
 		if peer == nil {
@@ -477,13 +576,18 @@ func tgMessageReplyHeader(m domain.Message) tg.MessageReplyHeaderClass {
 		}
 		if m.ReplyTo.QuoteText == "" && external.Text != "" {
 			header.SetQuoteText(external.Text)
-			header.SetQuoteEntities(tgMessageEntities(external.Entities))
+			if externalEntities := tgMessageEntities(external.Entities); len(externalEntities) > 0 {
+				header.SetQuoteEntities(externalEntities)
+			}
 		}
 	}
 	if m.ReplyTo.QuoteText != "" {
 		header.SetQuote(true)
 		header.SetQuoteText(m.ReplyTo.QuoteText)
-		header.SetQuoteEntities(tgMessageEntities(m.ReplyTo.QuoteEntities))
+		// WHY: the layer-228 adapter rejects a set quote_entities flag with nil; a plain-text quote has none.
+		if quoteEntities := tgMessageEntities(m.ReplyTo.QuoteEntities); len(quoteEntities) > 0 {
+			header.SetQuoteEntities(quoteEntities)
+		}
 		header.SetQuoteOffset(m.ReplyTo.QuoteOffset)
 	}
 	return header
@@ -549,6 +653,13 @@ func tgMessageReactions(viewerUserID int64, in *domain.ChannelMessageReactions) 
 		if len(recent) > 0 {
 			out.SetRecentReactions(recent)
 		}
+	}
+	// Paid reaction: inject a ReactionPaid count + top reactors (My/chosen is driven
+	// by the in.Paid viewpoint data; the caller has already erased My/MyStars for
+	// other viewpoints). Injected uniformly here, covering all channel message read
+	// paths.
+	if in.Paid != nil {
+		injectPaidReaction(out, *in.Paid)
 	}
 	if out.Results == nil {
 		out.Results = []tg.ReactionCount{}
@@ -667,9 +778,10 @@ func domainMessageEntities(entities []tg.MessageEntityClass) []domain.MessageEnt
 	return domainMessageEntitiesForViewer(0, entities)
 }
 
-// domainMessageEntitiesForViewer 把客户端实体转成 domain 形态并原样保留语义
-// 字段；inputMessageEntityMentionName 携带 InputUser，inputUserSelf 解析为
-// viewerUserID（viewer 未知时该实体丢弃而不是落成 user_id=0）。
+// domainMessageEntitiesForViewer converts client entities into the domain shape,
+// preserving semantic fields verbatim; inputMessageEntityMentionName carries an
+// InputUser, and inputUserSelf resolves to viewerUserID (when the viewer is unknown,
+// the entity is dropped rather than stored as user_id=0).
 func domainMessageEntitiesForViewer(viewerUserID int64, entities []tg.MessageEntityClass) []domain.MessageEntity {
 	if len(entities) == 0 {
 		return nil

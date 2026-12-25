@@ -127,7 +127,7 @@ func ParseManifest(data []byte) (Manifest, error) {
 			continue
 		}
 		u := g.Upgrade
-		if strings.TrimSpace(u.SlugPrefix) == "" {
+		if strings.TrimSpace(u.SlugPrefix) == "" || u.UpgradeStars < 0 || u.SupplyTotal <= 0 {
 			return Manifest{}, fmt.Errorf("pack manifest: gift %q: upgrade.slug_prefix is required", g.Title)
 		}
 		if len(u.Models) == 0 || len(u.Patterns) == 0 || len(u.Backdrops) == 0 {

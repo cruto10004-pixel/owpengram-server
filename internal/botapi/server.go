@@ -3,6 +3,8 @@ package botapi
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -15,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"go.uber.org/zap"
 
@@ -25,13 +28,41 @@ type BotsService interface {
 	BotInfo(ctx context.Context, botUserID int64) (domain.BotProfile, bool, error)
 	SetBotCommands(ctx context.Context, botUserID int64, commands []domain.BotCommand) (int, error)
 	GetBotCommands(ctx context.Context, botUserID int64) ([]domain.BotCommand, error)
+	SetBotCommandsForScope(ctx context.Context, botUserID int64, scope domain.BotCommandScope, commands []domain.BotCommand) (int, error)
+	GetBotCommandsForScope(ctx context.Context, botUserID int64, scope domain.BotCommandScope) ([]domain.BotCommand, error)
 	SetBotMenuButton(ctx context.Context, botUserID int64, button domain.BotMenuButton) (int, error)
 	GetBotMenuButton(ctx context.Context, botUserID int64) (domain.BotMenuButton, error)
+	SetBotMenuButtonForUser(ctx context.Context, botUserID, userID int64, button domain.BotMenuButton) (int, error)
+	GetBotMenuButtonForUser(ctx context.Context, botUserID, userID int64) (domain.BotMenuButton, error)
+	GetBotInfo(ctx context.Context, botUserID int64) (name, about, description string, err error)
+	SetBotInfo(ctx context.Context, botUserID int64, upd domain.BotInfoUpdate) (int, error)
 	BotEmojiStatusPermission(ctx context.Context, botUserID, userID int64) (bool, error)
+	// Default administrator rights a bot requests for itself, per group/channel
+	// scope (Bot API set/getMyDefaultAdministratorRights).
+	SetBotDefaultAdminRights(ctx context.Context, botUserID int64, forChannels bool, rights domain.ChannelAdminRights) error
+	GetBotDefaultAdminRights(ctx context.Context, botUserID int64, forChannels bool) (domain.ChannelAdminRights, bool, error)
 }
 
 type UsersService interface {
 	UpdateEmojiStatus(ctx context.Context, userID int64, status domain.UserEmojiStatus) (domain.User, error)
+}
+
+type InvoiceService interface {
+	BotAPISendInvoice(ctx context.Context, botID, chatID int64, title, description, payload string, amount int64) (domain.Message, error)
+	BotAPIRefundStarPayment(ctx context.Context, botID, userID int64, telegramPaymentChargeID string) (bool, error)
+}
+
+// StarGiftGatewayService exposes the Star Gift catalog and purchase to bots. It is
+// optional so lightweight Bot API gateways retain the smaller core interface; the
+// production RPC router implements it through the same durable Stars payment
+// pipeline as MTProto payments.sendStarsForm.
+type StarGiftGatewayService interface {
+	BotAPIAvailableGifts(ctx context.Context) ([]domain.StarGift, error)
+	// BotAPISendStarGift purchases and sends one gift out of the bot's Stars
+	// balance. userID and chatID are the two mutually exclusive Bot API recipient
+	// selectors; the gateway resolves whichever is non-zero into a peer. requestID
+	// is the telesrv idempotency key (empty means "charge again").
+	BotAPISendStarGift(ctx context.Context, botID, giftID, userID, chatID int64, payForUpgrade bool, message domain.PremiumGiftMessage, requestID string) (bool, error)
 }
 
 type WebAppService interface {
@@ -54,10 +85,35 @@ type GatewayService interface {
 	BotAPIGetFile(ctx context.Context, botID int64, locationKey string, offset int64, limit int) (domain.FileChunk, bool, error)
 }
 
+// MessageActionGatewayService carries the Bot API methods that act on an
+// existing chat or message instead of sending a new one: sendChatAction,
+// editMessageCaption and editMessageReplyMarkup (gramsrv#137). Like the other
+// optional surfaces it is reached by type assertion; gateway_contract_test
+// pins the production Router to it.
+type MessageActionGatewayService interface {
+	BotAPISendChatAction(ctx context.Context, botID, chatID int64, action domain.BotAPIChatAction, topMessageID int) (bool, error)
+	BotAPIEditMessageCaption(ctx context.Context, botID, chatID int64, messageID int, caption string, entities []domain.MessageEntity, setReplyMarkup bool, replyMarkup *domain.MessageReplyMarkup) (domain.Message, error)
+	BotAPIEditMessageReplyMarkup(ctx context.Context, botID, chatID int64, messageID int, replyMarkup *domain.MessageReplyMarkup) (domain.Message, error)
+}
+
 type EphemeralGatewayService interface {
 	BotAPISendEphemeral(ctx context.Context, input domain.BotAPIEphemeralSendInput) (domain.EphemeralMessage, error)
 	BotAPIEditEphemeral(ctx context.Context, input domain.BotAPIEphemeralEditInput) (bool, error)
 	BotAPIDeleteEphemeral(ctx context.Context, botUserID, chatID, receiverUserID int64, messageID int) (bool, error)
+}
+
+// PremiumGatewayService is optional so lightweight Bot API gateways retain the
+// smaller core interface. The production RPC router implements it through the
+// same durable Premium payment pipeline as MTProto payments.sendStarsForm.
+type PremiumGatewayService interface {
+	BotAPIGiftPremiumSubscription(
+		ctx context.Context,
+		botID, userID int64,
+		monthCount int,
+		starCount int64,
+		message domain.PremiumGiftMessage,
+		requestID string,
+	) (bool, error)
 }
 
 type GatewayUpdateWaiter interface {
@@ -88,14 +144,26 @@ type GatewayWebhookControl interface {
 	ConfirmBotAPIWebhookDelivery(ctx context.Context, botID, updateID int64) error
 }
 
-func Start(ctx context.Context, addr string, bots BotsService, users UsersService, webapps WebAppService, gateway GatewayService, logger *zap.Logger) (*http.Server, error) {
+// Option configures the Bot API gateway.
+type Option func(*handler)
+
+// WithPrivateWebhookNetworks permits internal webhook destinations for trusted
+// self-hosted bots. It grants every bot access to the server's network.
+func WithPrivateWebhookNetworks(allow bool) Option {
+	return func(h *handler) { h.webhookClient = webhookHTTPClient(allow) }
+}
+
+func Start(ctx context.Context, addr string, bots BotsService, users UsersService, webapps WebAppService, invoices InvoiceService, gateway GatewayService, logger *zap.Logger, options ...Option) (*http.Server, error) {
 	if strings.TrimSpace(addr) == "" {
 		return nil, nil
 	}
 	if logger == nil {
 		logger = zap.NewNop()
 	}
-	handler := &handler{bots: bots, users: users, webapps: webapps, gateway: gateway, logger: logger, webhookClient: newWebhookHTTPClient()}
+	handler := &handler{bots: bots, users: users, webapps: webapps, invoices: invoices, gateway: gateway, logger: logger, webhookClient: newWebhookHTTPClient()}
+	for _, option := range options {
+		option(handler)
+	}
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           handler.routes(),
@@ -133,6 +201,90 @@ type handler struct {
 	logger        *zap.Logger
 	polls         botAPIPollRegistry
 	webhookClient *http.Client
+	freezes       BotAPIFreezeChecker
+	freezePolicy  string
+}
+
+// BotAPIFreezeChecker reports whether a bot or its owner is frozen.
+type BotAPIFreezeChecker interface {
+	AccountFreeze(ctx context.Context, userID int64) (domain.AccountFreeze, bool, error)
+}
+
+// WithFreezeChecker installs the freeze lookup for Bot API requests. Under the
+// default "ban" policy every request from a frozen bot or owner is refused with
+// 401 BOT_BANNED; under "readonly" only write methods are refused.
+func WithFreezeChecker(checker BotAPIFreezeChecker) Option {
+	return func(h *handler) { h.freezes = checker }
+}
+
+// WithFrozenAccountPolicy selects how a frozen bot or owner is handled.
+// "readonly" permits the finite set of Bot API read methods and refuses every
+// other method with 401 BOT_BANNED; any other value (including the default
+// empty value) refuses all methods.
+func WithFrozenAccountPolicy(policy string) Option {
+	return func(h *handler) { h.freezePolicy = strings.ToLower(strings.TrimSpace(policy)) }
+}
+
+// botAPIReadOnlyMethods is the complete set of Bot API methods that do not
+// mutate state. Any method not listed here is treated as a write so a new or
+// unknown method cannot bypass the frozen-account gate in readonly mode.
+var botAPIReadOnlyMethods = map[string]struct{}{
+	"getme":                           {},
+	"getmyname":                       {},
+	"getmydescription":                {},
+	"getmyshortdescription":           {},
+	"getmycommands":                   {},
+	"getmydefaultadministratorrights": {},
+	"getchat":                         {},
+	"getchatmembercount":              {},
+	"getchatadministrators":           {},
+	"getchatmember":                   {},
+	"getuserchatboosts":               {},
+	"getuserprofilephotos":            {},
+	"getforumtopiciconstickers":       {},
+	"getchatmenubutton":               {},
+	"getupdates":                      {},
+	"getfile":                         {},
+	"getwebhookinfo":                  {},
+	"getstartransactions":             {},
+	"getavailablegifts":               {},
+	"getmystarbalance":                {},
+}
+
+func botAPIReadOnlyMethod(method string) bool {
+	_, ok := botAPIReadOnlyMethods[strings.ToLower(strings.TrimSpace(method))]
+	return ok
+}
+
+// botBanned reports whether the bot or its owner is frozen for method. A lookup
+// failure is distinguished from a freeze so the caller can return 500, not 401.
+func (h *handler) botBanned(ctx context.Context, botID int64, method string) (bool, error) {
+	if h.freezes == nil {
+		return false, nil
+	}
+	if h.freezePolicy == "readonly" && botAPIReadOnlyMethod(method) {
+		return false, nil
+	}
+	profile, found, err := h.bots.BotInfo(ctx, botID)
+	if err != nil {
+		return false, err
+	}
+	if !found {
+		return true, nil
+	}
+	for _, id := range []int64{botID, profile.OwnerUserID} {
+		if id == 0 {
+			continue
+		}
+		freeze, ok, err := h.freezes.AccountFreeze(ctx, id)
+		if err != nil {
+			return false, err
+		}
+		if ok && freeze.Frozen {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 type botAPIPollRegistry struct {
@@ -166,6 +318,10 @@ const (
 	botAPILongPollFallback        = 5 * time.Second
 )
 
+// botAPIMultipartSem bounds concurrent multipart parsing/copying so bursts of
+// 25 MiB uploads cannot multiply memory usage without limit.
+var botAPIMultipartSem = make(chan struct{}, 8)
+
 type uploadedFile struct {
 	Name     string
 	MimeType string
@@ -194,15 +350,112 @@ func (h *handler) handle(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusUnauthorized, "ACCESS_TOKEN_INVALID")
 		return
 	}
-	switch strings.ToLower(method) {
+	method = strings.ToLower(method)
+	if banned, err := h.botBanned(r.Context(), botID, method); err != nil {
+		h.logger.Error("bot api freeze lookup failed", zap.Int64("bot_id", botID), zap.Error(err))
+		writeAPIError(w, http.StatusInternalServerError, "INTERNAL_SERVER_ERROR")
+		return
+	} else if banned {
+		writeAPIError(w, http.StatusUnauthorized, "BOT_BANNED")
+		return
+	}
+	switch method {
 	case "getme":
 		h.getMe(w, r, botID)
+	case "getmyname":
+		h.getMyName(w, r, botID)
+	case "setmyname":
+		h.setMyName(w, r, botID)
+	case "getmydescription":
+		h.getMyDescription(w, r, botID)
+	case "setmydescription":
+		h.setMyDescription(w, r, botID)
+	case "getmyshortdescription":
+		h.getMyShortDescription(w, r, botID)
+	case "setmyshortdescription":
+		h.setMyShortDescription(w, r, botID)
 	case "setmycommands":
 		h.setMyCommands(w, r, botID)
 	case "deletemycommands":
 		h.deleteMyCommands(w, r, botID)
 	case "getmycommands":
 		h.getMyCommands(w, r, botID)
+	case "getchat":
+		h.getChat(w, r, botID)
+	case "getchatmembercount":
+		h.getChatMemberCount(w, r, botID)
+	case "getchatadministrators":
+		h.getChatAdministrators(w, r, botID)
+	case "getchatmember":
+		h.getChatMember(w, r, botID)
+	case "getuserchatboosts":
+		h.getUserChatBoosts(w, r, botID)
+	case "getuserprofilephotos":
+		h.getUserProfilePhotos(w, r, botID)
+	case "leavechat":
+		h.leaveChat(w, r, botID)
+	case "setchattitle":
+		h.setChatTitle(w, r, botID)
+	case "setchatdescription":
+		h.setChatDescription(w, r, botID)
+	case "setchatphoto":
+		h.setChatPhoto(w, r, botID)
+	case "deletechatphoto":
+		h.deleteChatPhoto(w, r, botID)
+	case "pinchatmessage":
+		h.pinChatMessage(w, r, botID)
+	case "unpinchatmessage":
+		h.unpinChatMessage(w, r, botID)
+	case "unpinallchatmessages":
+		h.unpinAllChatMessages(w, r, botID)
+	case "banchatmember":
+		h.banChatMember(w, r, botID)
+	case "unbanchatmember":
+		h.unbanChatMember(w, r, botID)
+	case "restrictchatmember":
+		h.restrictChatMember(w, r, botID)
+	case "promotechatmember":
+		h.promoteChatMember(w, r, botID)
+	case "setchatpermissions":
+		h.setChatPermissions(w, r, botID)
+	case "getforumtopiciconstickers":
+		h.getForumTopicIconStickers(w, r, botID)
+	case "createforumtopic":
+		h.createForumTopic(w, r, botID)
+	case "editforumtopic":
+		h.editForumTopic(w, r, botID)
+	case "closeforumtopic":
+		h.closeForumTopic(w, r, botID)
+	case "reopenforumtopic":
+		h.reopenForumTopic(w, r, botID)
+	case "deleteforumtopic":
+		h.deleteForumTopic(w, r, botID)
+	case "editgeneralforumtopic":
+		h.editGeneralForumTopic(w, r, botID)
+	case "closegeneralforumtopic":
+		h.closeGeneralForumTopic(w, r, botID)
+	case "reopengeneralforumtopic":
+		h.reopenGeneralForumTopic(w, r, botID)
+	case "hidegeneralforumtopic":
+		h.hideGeneralForumTopic(w, r, botID)
+	case "unhidegeneralforumtopic":
+		h.unhideGeneralForumTopic(w, r, botID)
+	case "getmydefaultadministratorrights":
+		h.getMyDefaultAdministratorRights(w, r, botID)
+	case "setmydefaultadministratorrights":
+		h.setMyDefaultAdministratorRights(w, r, botID)
+	case "close":
+		h.closeBot(w, r, botID)
+	case "logout":
+		h.logOutBot(w, r, botID)
+	case "forwardmessage":
+		h.forwardMessage(w, r, botID)
+	case "forwardmessages":
+		h.forwardMessages(w, r, botID)
+	case "copymessage":
+		h.copyMessage(w, r, botID)
+	case "copymessages":
+		h.copyMessages(w, r, botID)
 	case "getupdates":
 		h.getUpdates(w, r, botID)
 	case "sendmessage":
@@ -227,14 +480,36 @@ func (h *handler) handle(w http.ResponseWriter, r *http.Request) {
 		h.sendMedia(w, r, botID, "video_note")
 	case "sendvoice":
 		h.sendMedia(w, r, botID, "voice")
+	case "sendmediagroup":
+		h.sendMediaGroup(w, r, botID)
+	case "senddice":
+		h.sendDice(w, r, botID)
+	case "sendpoll":
+		h.sendPoll(w, r, botID)
+	case "stoppoll":
+		h.stopPoll(w, r, botID)
 	case "sendcontact":
 		h.sendEphemeralContact(w, r, botID)
 	case "sendlocation":
 		h.sendEphemeralLocation(w, r, botID, false)
 	case "sendvenue":
 		h.sendEphemeralLocation(w, r, botID, true)
+	case "editmessagemedia":
+		h.editMessageMedia(w, r, botID)
+	case "editmessagelivelocation":
+		h.editMessageLiveLocation(w, r, botID)
+	case "stopmessagelivelocation":
+		h.stopMessageLiveLocation(w, r, botID)
 	case "editmessagetext":
 		h.editMessageText(w, r, botID)
+	case "editmessagecaption":
+		h.editMessageCaption(w, r, botID)
+	case "editmessagereplymarkup":
+		h.editMessageReplyMarkup(w, r, botID)
+	case "sendchataction":
+		h.sendChatAction(w, r, botID)
+	case "setmessagereaction":
+		h.setMessageReaction(w, r, botID)
 	case "deletemessage":
 		h.deleteMessage(w, r, botID)
 	case "editephemeralmessagetext":
@@ -267,11 +542,236 @@ func (h *handler) handle(w http.ResponseWriter, r *http.Request) {
 		h.answerWebAppQuery(w, r, botID)
 	case "savepreparedinlinemessage":
 		h.savePreparedInlineMessage(w, r, botID)
-	case "answershippingquery", "answerprecheckoutquery":
-		writeAPIError(w, http.StatusNotImplemented, "BLOCKED_DURABLE_QUERY_STATE_MISSING")
+	case "getstartransactions":
+		h.getStarTransactions(w, r, botID)
+	case "createinvoicelink":
+		h.createInvoiceLink(w, r, botID)
+	case "getavailablegifts":
+		h.getAvailableGifts(w, r, botID)
+	case "sendgift":
+		h.sendGift(w, r, botID)
+	case "giftpremiumsubscription":
+		h.giftPremiumSubscription(w, r, botID)
+	case "sendinvoice":
+		h.sendInvoice(w, r, botID)
+	case "refundstarpayment":
+		h.refundStarPayment(w, r, botID)
+	case "getmystarbalance":
+		h.getMyStarBalance(w, r, botID)
+	case "answerprecheckoutquery":
+		h.answerPreCheckoutQuery(w, r, botID)
+	case "answershippingquery":
+		// Shipping never becomes part of a Stars purchase: telesrv settles XTR
+		// only, so there is no shipping step to answer.
+		writeAPIError(w, http.StatusNotImplemented, "METHOD_NOT_FOUND")
 	default:
 		writeAPIError(w, http.StatusNotFound, "METHOD_NOT_FOUND")
 	}
+}
+
+func (h *handler) giftPremiumSubscription(w http.ResponseWriter, r *http.Request, botID int64) {
+	gateway, ok := h.gateway.(PremiumGatewayService)
+	if !ok {
+		writeAPIError(w, http.StatusNotImplemented, "METHOD_NOT_FOUND")
+		return
+	}
+	values, err := requestValues(r)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "BAD_REQUEST")
+		return
+	}
+	userID, err := strconv.ParseInt(strings.TrimSpace(values["user_id"]), 10, 64)
+	if err != nil || userID <= 0 {
+		writeAPIError(w, http.StatusBadRequest, "USER_ID_INVALID")
+		return
+	}
+	monthCount, err := strconv.Atoi(strings.TrimSpace(values["month_count"]))
+	if err != nil || monthCount <= 0 || monthCount > domain.MaxPremiumPlanMonths {
+		writeAPIError(w, http.StatusBadRequest, "MONTH_COUNT_INVALID")
+		return
+	}
+	starCount, err := strconv.ParseInt(strings.TrimSpace(values["star_count"]), 10, 64)
+	if err != nil || starCount <= 0 || starCount > domain.MaxPremiumPlanAmountStars {
+		writeAPIError(w, http.StatusBadRequest, "STAR_COUNT_INVALID")
+		return
+	}
+	text, entities, err := botAPIFormattedTextRaw(
+		values["text"], values["text_parse_mode"], values["text_entities"],
+		domain.MaxPremiumGiftMessageRunes, false,
+	)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !premiumGiftBotAPIEntitiesAllowed(entities) {
+		writeAPIError(w, http.StatusBadRequest, "ENTITY_TYPE_UNSUPPORTED")
+		return
+	}
+	requestID := strings.TrimSpace(values["request_id"])
+	headerID := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if requestID != "" && headerID != "" && requestID != headerID {
+		writeAPIError(w, http.StatusBadRequest, "IDEMPOTENCY_KEY_INVALID")
+		return
+	}
+	if requestID == "" {
+		requestID = headerID
+	}
+	if requestID == "" {
+		requestID = randomBotAPIOwner()
+	}
+	if !validBotAPIIdempotencyKey(requestID) {
+		writeAPIError(w, http.StatusBadRequest, "IDEMPOTENCY_KEY_INVALID")
+		return
+	}
+	success, err := gateway.BotAPIGiftPremiumSubscription(
+		r.Context(),
+		botID,
+		userID,
+		monthCount,
+		starCount,
+		domain.PremiumGiftMessage{Text: text, Entities: entities},
+		requestID,
+	)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, apiErrorDescription(err))
+		return
+	}
+	writeAPIOK(w, success)
+}
+
+// sendGift implements the Bot API sendGift: a bot buys a star gift from its own Stars balance
+// and sends it to a user or channel.
+//
+// Parameters follow the official Bot API shape: gift_id is required, user_id and chat_id are
+// mutually exclusive, pay_for_upgrade buys a collectible upgrade, and
+// text/text_parse_mode/text_entities is the short text shown with the gift. request_id and the
+// Idempotency-Key header are telesrv idempotency extensions with the same semantics as
+// giftPremiumSubscription: the same key with the same request returns true and charges no more,
+// while the same key with a different request errors.
+func (h *handler) sendGift(w http.ResponseWriter, r *http.Request, botID int64) {
+	gateway, ok := h.gateway.(StarGiftGatewayService)
+	if !ok {
+		writeAPIError(w, http.StatusNotImplemented, "METHOD_NOT_FOUND")
+		return
+	}
+	values, err := requestValues(r)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "BAD_REQUEST")
+		return
+	}
+	giftID, err := strconv.ParseInt(strings.TrimSpace(values["gift_id"]), 10, 64)
+	if err != nil || giftID <= 0 {
+		writeAPIError(w, http.StatusBadRequest, "GIFT_ID_INVALID")
+		return
+	}
+	userID, userErr := botAPIOptionalInt64(values["user_id"])
+	chatID, chatErr := botAPIOptionalInt64(values["chat_id"])
+	// Giving neither or both is not a valid request: in the official model they are mutually exclusive, and the recipient cannot be determined when missing.
+	if userErr != nil || chatErr != nil ||
+		(userID == 0 && chatID == 0) || (userID != 0 && chatID != 0) {
+		writeAPIError(w, http.StatusBadRequest, "CHAT_ID_INVALID")
+		return
+	}
+	text, entities, err := botAPIFormattedTextRaw(
+		values["text"], values["text_parse_mode"], values["text_entities"],
+		domain.MaxPremiumGiftMessageRunes, false,
+	)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !premiumGiftBotAPIEntitiesAllowed(entities) {
+		writeAPIError(w, http.StatusBadRequest, "ENTITY_TYPE_UNSUPPORTED")
+		return
+	}
+	requestID, err := botAPIRequestID(r, values)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	success, err := gateway.BotAPISendStarGift(
+		r.Context(),
+		botID,
+		giftID,
+		userID,
+		chatID,
+		apiBool(values["pay_for_upgrade"]),
+		domain.PremiumGiftMessage{Text: text, Entities: entities},
+		requestID,
+	)
+	if err != nil {
+		// STAR_GIFT_UNAVAILABLE means the gift subsystem itself is unavailable (the
+		// catalog/journal is not responding), not that the request was invalid: 500,
+		// otherwise the bot would think its call was wrong.
+		if description := apiErrorDescription(err); description == "STAR_GIFT_UNAVAILABLE" {
+			writeAPIError(w, http.StatusInternalServerError, description)
+			return
+		} else {
+			writeAPIError(w, http.StatusBadRequest, description)
+			return
+		}
+	}
+	writeAPIOK(w, success)
+}
+
+// botAPIOptionalInt64 parses an optional integer field: an empty value means "not provided", while invalid content is an error.
+func botAPIOptionalInt64(raw string) (int64, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, nil
+	}
+	value, err := strconv.ParseInt(trimmed, 10, 64)
+	if err != nil {
+		return 0, err
+	}
+	return value, nil
+}
+
+// botAPIRequestID normalizes the idempotency key: when both the local request_id and the
+// Idempotency-Key header are present they must agree, and when missing a random key is generated --
+// a retry with no key charges again, so it is better to give every call a unique key.
+func botAPIRequestID(r *http.Request, values map[string]string) (string, error) {
+	requestID := strings.TrimSpace(values["request_id"])
+	headerID := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if requestID != "" && headerID != "" && requestID != headerID {
+		return "", errors.New("IDEMPOTENCY_KEY_INVALID")
+	}
+	if requestID == "" {
+		requestID = headerID
+	}
+	if requestID == "" {
+		requestID = randomBotAPIOwner()
+	}
+	if !validBotAPIIdempotencyKey(requestID) {
+		return "", errors.New("IDEMPOTENCY_KEY_INVALID")
+	}
+	return requestID, nil
+}
+
+func premiumGiftBotAPIEntitiesAllowed(entities []domain.MessageEntity) bool {
+	for _, entity := range entities {
+		if !domain.PremiumGiftEntityTypeAllowed(entity.Type) {
+			return false
+		}
+	}
+	return true
+}
+
+func validBotAPIIdempotencyKey(value string) bool {
+	if value == "" || len(value) > 128 {
+		return false
+	}
+	for _, r := range value {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' {
+			continue
+		}
+		switch r {
+		case '-', '_', '.', ':':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func splitBotPath(path string) (token, method string, ok bool) {
@@ -417,6 +917,56 @@ func randomBotAPIOwner() string {
 	return fmt.Sprintf("fallback-%d", time.Now().UnixNano())
 }
 
+// dropPendingUpdates implements the Bot API dropPendingUpdates. It discards the
+// queued updates the bot has not confirmed yet, which is how a bot that fell
+// behind stops trying to work through a backlog.
+func (h *handler) dropPendingUpdates(w http.ResponseWriter, r *http.Request, botID int64) {
+	if h.gateway == nil {
+		writeAPIError(w, http.StatusNotImplemented, "METHOD_NOT_FOUND")
+		return
+	}
+	if err := h.gateway.BotAPIDropPendingUpdates(r.Context(), botID); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "INTERNAL_SERVER_ERROR")
+		return
+	}
+	writeAPIOK(w, true)
+}
+
+// webhookLeaseWait bounds how long setWebhook/deleteWebhook wait for an
+// in-flight delivery. A delivery holds the lease for at most one webhook round
+// trip (webhookHTTPClient timeout), so this outlasts it with some slack.
+var webhookLeaseWait = 20 * time.Second
+
+// acquireWebhookLeaseWaiting takes the webhook lease for a config change,
+// waiting out a running delivery instead of failing: Telegram never rejects
+// setWebhook/deleteWebhook because an update is being delivered, and bots that
+// call deleteWebhook right after a delivery would otherwise keep a webhook and
+// get 409 from getUpdates.
+func acquireWebhookLeaseWaiting(ctx context.Context, control GatewayWebhookControl, botID int64, owner string) (bool, error) {
+	deadline := time.NewTimer(webhookLeaseWait)
+	defer deadline.Stop()
+	backoff := 25 * time.Millisecond
+	for {
+		acquired, err := control.AcquireBotAPIWebhookLease(ctx, botID, owner, webhookLeaseTTL)
+		if err != nil || acquired {
+			return acquired, err
+		}
+		retry := time.NewTimer(backoff)
+		select {
+		case <-retry.C:
+		case <-deadline.C:
+			retry.Stop()
+			return false, nil
+		case <-ctx.Done():
+			retry.Stop()
+			return false, ctx.Err()
+		}
+		if backoff < 500*time.Millisecond {
+			backoff *= 2
+		}
+	}
+}
+
 func (h *handler) deleteWebhook(w http.ResponseWriter, r *http.Request, botID int64) {
 	values, err := requestValues(r)
 	if err != nil {
@@ -433,7 +983,7 @@ func (h *handler) deleteWebhook(w http.ResponseWriter, r *http.Request, botID in
 		writeAPIError(w, http.StatusInternalServerError, "INTERNAL_SERVER_ERROR")
 		return
 	} else if found {
-		acquired, err := control.AcquireBotAPIWebhookLease(r.Context(), botID, leaseOwner, 30*time.Second)
+		acquired, err := acquireWebhookLeaseWaiting(r.Context(), control, botID, leaseOwner)
 		if err != nil {
 			writeAPIError(w, http.StatusInternalServerError, "INTERNAL_SERVER_ERROR")
 			return
@@ -579,7 +1129,7 @@ func (h *handler) sendMessage(w http.ResponseWriter, r *http.Request, botID int6
 	if self, err := h.gateway.BotAPISelf(r.Context(), botID); err == nil && self.ID != 0 {
 		users = append(users, self)
 	}
-	writeAPIOK(w, apiMessage(msg, users))
+	writeAPIOK(w, apiMessage(botID, msg, users))
 }
 
 func (h *handler) sendRichMessage(w http.ResponseWriter, r *http.Request, botID int64) {
@@ -644,7 +1194,7 @@ func (h *handler) sendRichMessage(w http.ResponseWriter, r *http.Request, botID 
 	if self, err := h.gateway.BotAPISelf(r.Context(), botID); err == nil && self.ID != 0 {
 		users = append(users, self)
 	}
-	writeAPIOK(w, apiMessage(msg, users))
+	writeAPIOK(w, apiMessage(botID, msg, users))
 }
 
 func (h *handler) sendMedia(w http.ResponseWriter, r *http.Request, botID int64, kind string) {
@@ -678,12 +1228,12 @@ func (h *handler) sendMedia(w http.ResponseWriter, r *http.Request, botID int64,
 	var file, secondary domain.BotAPIFileInput
 	var ok bool
 	if kind == "live_photo" {
-		file, ok = botAPIFileInput(values["photo"], files, "photo", values)
+		file, ok = botAPIFileInput(botID, values["photo"], files, "photo", values)
 		if ok {
-			secondary, ok = botAPIFileInput(values["live_photo"], files, "live_photo", values)
+			secondary, ok = botAPIFileInput(botID, values["live_photo"], files, "live_photo", values)
 		}
 	} else {
-		file, ok = botAPIFileInput(values[kind], files, kind, values)
+		file, ok = botAPIFileInput(botID, values[kind], files, kind, values)
 	}
 	if !ok {
 		writeAPIError(w, http.StatusBadRequest, "FILE_ID_INVALID")
@@ -734,7 +1284,7 @@ func (h *handler) sendMedia(w http.ResponseWriter, r *http.Request, botID int64,
 	if self, err := h.gateway.BotAPISelf(r.Context(), botID); err == nil && self.ID != 0 {
 		users = append(users, self)
 	}
-	writeAPIOK(w, apiMessage(msg, users))
+	writeAPIOK(w, apiMessage(botID, msg, users))
 }
 
 func (h *handler) editMessageText(w http.ResponseWriter, r *http.Request, botID int64) {
@@ -831,7 +1381,7 @@ func (h *handler) editMessageText(w http.ResponseWriter, r *http.Request, botID 
 	if self, err := h.gateway.BotAPISelf(r.Context(), botID); err == nil && self.ID != 0 {
 		users = append(users, self)
 	}
-	writeAPIOK(w, apiMessage(msg, users))
+	writeAPIOK(w, apiMessage(botID, msg, users))
 }
 
 func (h *handler) deleteMessage(w http.ResponseWriter, r *http.Request, botID int64) {
@@ -896,7 +1446,7 @@ func (h *handler) getFile(w http.ResponseWriter, r *http.Request, botID int64) {
 		return
 	}
 	fileID := strings.TrimSpace(values["file_id"])
-	locationKey, ok := decodeBotAPIFileID(fileID)
+	locationKey, ok := decodeBotAPIFileID(fileID, botID)
 	if !ok {
 		writeAPIError(w, http.StatusBadRequest, "FILE_ID_INVALID")
 		return
@@ -912,7 +1462,7 @@ func (h *handler) getFile(w http.ResponseWriter, r *http.Request, botID int64) {
 	}
 	writeAPIOK(w, map[string]any{
 		"file_id":        fileID,
-		"file_unique_id": fileID,
+		"file_unique_id": botAPIFileUniqueID(locationKey),
 		"file_size":      chunk.Total,
 		"file_path":      fileID,
 	})
@@ -933,7 +1483,15 @@ func (h *handler) downloadFile(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusUnauthorized, "ACCESS_TOKEN_INVALID")
 		return
 	}
-	locationKey, ok := decodeBotAPIFileID(fileID)
+	if banned, err := h.botBanned(r.Context(), botID, "getfile"); err != nil {
+		h.logger.Error("bot api freeze lookup failed", zap.Int64("bot_id", botID), zap.Error(err))
+		writeAPIError(w, http.StatusInternalServerError, "INTERNAL_SERVER_ERROR")
+		return
+	} else if banned {
+		writeAPIError(w, http.StatusUnauthorized, "BOT_BANNED")
+		return
+	}
+	locationKey, ok := decodeBotAPIFileID(fileID, botID)
 	if !ok {
 		writeAPIError(w, http.StatusBadRequest, "FILE_ID_INVALID")
 		return
@@ -953,6 +1511,11 @@ func (h *handler) downloadFile(w http.ResponseWriter, r *http.Request) {
 			if chunk.MimeType != "" {
 				w.Header().Set("Content-Type", chunk.MimeType)
 			}
+			// Downloads are user-uploaded bytes served from the Bot API origin;
+			// never let an uploaded HTML/SVG document render inline as an active
+			// document on this host (another service port shares the cookie scope).
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Content-Disposition", "attachment")
 			if chunk.Total > 0 {
 				w.Header().Set("Content-Length", strconv.FormatInt(chunk.Total, 10))
 			}
@@ -1051,7 +1614,7 @@ func (h *handler) setWebhook(w http.ResponseWriter, r *http.Request, botID int64
 		writeAPIError(w, http.StatusInternalServerError, "INTERNAL_SERVER_ERROR")
 		return
 	} else if found {
-		acquired, err := control.AcquireBotAPIWebhookLease(r.Context(), botID, webhookOwner, 30*time.Second)
+		acquired, err := acquireWebhookLeaseWaiting(r.Context(), control, botID, webhookOwner)
 		if err != nil {
 			writeAPIError(w, http.StatusInternalServerError, "INTERNAL_SERVER_ERROR")
 			return
@@ -1118,7 +1681,12 @@ func (h *handler) authenticate(ctx context.Context, token string) (int64, bool) 
 		return 0, false
 	}
 	profile, found, err := h.bots.BotInfo(ctx, botID)
-	if err != nil || !found || profile.TokenSecret != secret {
+	if err != nil || !found || profile.TokenSecret == "" {
+		return 0, false
+	}
+	expected := sha256.Sum256([]byte(profile.TokenSecret))
+	presented := sha256.Sum256([]byte(secret))
+	if subtle.ConstantTimeCompare(expected[:], presented[:]) != 1 {
 		return 0, false
 	}
 	return botID, true
@@ -1139,7 +1707,21 @@ func (h *handler) setChatMenuButton(w http.ResponseWriter, r *http.Request, botI
 		writeAPIError(w, http.StatusBadRequest, "BUTTON_INVALID")
 		return
 	}
-	if _, err := h.bots.SetBotMenuButton(r.Context(), botID, button); err != nil {
+	chatID, hasChatID, err := botAPICommandMenuChatID(values)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if hasChatID {
+		_, err = h.bots.SetBotMenuButtonForUser(r.Context(), botID, chatID, button)
+	} else {
+		_, err = h.bots.SetBotMenuButton(r.Context(), botID, button)
+	}
+	if err != nil {
+		if errors.Is(err, domain.ErrBotMenuButtonUserInvalid) {
+			writeAPIError(w, http.StatusBadRequest, "CHAT_ID_INVALID")
+			return
+		}
 		writeAPIError(w, http.StatusBadRequest, "BUTTON_INVALID")
 		return
 	}
@@ -1151,9 +1733,31 @@ func (h *handler) getChatMenuButton(w http.ResponseWriter, r *http.Request, botI
 		writeAPIError(w, http.StatusInternalServerError, "INTERNAL_SERVER_ERROR")
 		return
 	}
-	button, err := h.bots.GetBotMenuButton(r.Context(), botID)
+	values, err := requestValues(r)
 	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "INTERNAL_SERVER_ERROR")
+		writeAPIError(w, http.StatusBadRequest, "BAD_REQUEST")
+		return
+	}
+	chatID, hasChatID, err := botAPICommandMenuChatID(values)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var button domain.BotMenuButton
+	if hasChatID {
+		button, err = h.bots.GetBotMenuButtonForUser(r.Context(), botID, chatID)
+	} else {
+		button, err = h.bots.GetBotMenuButton(r.Context(), botID)
+	}
+	if err != nil {
+		switch {
+		case errors.Is(err, domain.ErrBotMenuButtonUserInvalid):
+			writeAPIError(w, http.StatusBadRequest, "CHAT_ID_INVALID")
+		case errors.Is(err, domain.ErrBotNotFound):
+			writeAPIError(w, http.StatusBadRequest, "BOT_INVALID")
+		default:
+			writeAPIError(w, http.StatusInternalServerError, "INTERNAL_SERVER_ERROR")
+		}
 		return
 	}
 	writeAPIOK(w, apiMenuButton(button))
@@ -1302,11 +1906,20 @@ func requestValuesWithFiles(r *http.Request) (map[string]string, map[string]uplo
 		return out, nil, nil
 	}
 	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+		select {
+		case botAPIMultipartSem <- struct{}{}:
+			defer func() { <-botAPIMultipartSem }()
+		case <-r.Context().Done():
+			return nil, nil, r.Context().Err()
+		}
 		if err := r.ParseMultipartForm(maxBotAPIUploadBytes); err != nil {
 			if strings.Contains(strings.ToLower(err.Error()), "request body too large") {
 				return nil, nil, errors.New("FILE_TOO_BIG")
 			}
 			return nil, nil, errors.New("FILE_ID_INVALID")
+		}
+		if r.MultipartForm != nil {
+			defer r.MultipartForm.RemoveAll()
 		}
 		for k, v := range r.MultipartForm.Value {
 			if len(v) > 0 {
@@ -1353,7 +1966,7 @@ func requestValuesWithFiles(r *http.Request) (map[string]string, map[string]uplo
 	return out, nil, nil
 }
 
-func mediaInput(raw string, files map[string]uploadedFile, defaultField string) (locationKey, remoteURL, fileName, mimeType string, fileBytes []byte, ok bool) {
+func mediaInput(botID int64, raw string, files map[string]uploadedFile, defaultField string) (locationKey, remoteURL, fileName, mimeType string, fileBytes []byte, ok bool) {
 	raw = strings.TrimSpace(raw)
 	if strings.HasPrefix(raw, "attach://") {
 		field := strings.TrimPrefix(raw, "attach://")
@@ -1368,7 +1981,7 @@ func mediaInput(raw string, files map[string]uploadedFile, defaultField string) 
 	if strings.HasPrefix(strings.ToLower(raw), "http://") || strings.HasPrefix(strings.ToLower(raw), "https://") {
 		return "", raw, "", "", nil, true
 	}
-	if key, decoded := decodeBotAPIFileID(raw); decoded {
+	if key, decoded := decodeBotAPIFileID(raw, botID); decoded {
 		return key, "", "", "", nil, true
 	}
 	return "", "", "", "", nil, false
@@ -1394,7 +2007,17 @@ func menuButtonFromAPI(raw string) (domain.BotMenuButton, error) {
 	case "commands":
 		return domain.BotMenuButton{Type: domain.BotMenuButtonCommands}, nil
 	case "web_app":
-		return domain.BotMenuButton{Type: domain.BotMenuButtonWebView, Text: payload.Text, URL: payload.WebApp.URL}, nil
+		text := strings.TrimSpace(payload.Text)
+		rawURL := strings.TrimSpace(payload.WebApp.URL)
+		if text == "" || utf8.RuneCountInString(text) > domain.MaxBotMenuButtonTextLen ||
+			rawURL == "" || len(rawURL) > domain.MaxBotMenuButtonURLLen {
+			return domain.BotMenuButton{}, fmt.Errorf("invalid web app menu button")
+		}
+		u, err := neturl.Parse(rawURL)
+		if err != nil || u.Scheme != "https" || u.Host == "" {
+			return domain.BotMenuButton{}, fmt.Errorf("invalid web app menu button url")
+		}
+		return domain.BotMenuButton{Type: domain.BotMenuButtonWebView, Text: text, URL: rawURL}, nil
 	default:
 		return domain.BotMenuButton{}, fmt.Errorf("unknown menu button type")
 	}
@@ -1444,6 +2067,7 @@ func apiErrorDescription(err error) string {
 		"RESULT_TYPE_INVALID",
 		"MESSAGE_EMPTY",
 		"MESSAGE_TOO_LONG",
+		"MESSAGE_CONTENT_BLOCKED",
 		"RICH_MESSAGE_INVALID",
 		"RICH_MESSAGE_TOO_LONG",
 		"RICH_MESSAGE_DATE_INVALID",
@@ -1452,11 +2076,13 @@ func apiErrorDescription(err error) string {
 		"RICH_MESSAGE_OPTION_UNSUPPORTED",
 		"WEBPAGE_MEDIA_EMPTY",
 		"EFFECT_ID_INVALID",
+		"VALUE_INVALID",
 		"BUTTON_INVALID",
 		"BUTTON_DATA_INVALID",
 		"BUTTON_URL_INVALID",
 		"BOT_INVALID",
 		"CHAT_ID_INVALID",
+		"CHAT_FORBIDDEN",
 		"ENTITY_INVALID",
 		"ENTITIES_TOO_LONG",
 		"ENTITY_BOUNDS_INVALID",
@@ -1466,6 +2092,13 @@ func apiErrorDescription(err error) string {
 		"MEDIA_INVALID",
 		"USER_BOT_REQUIRED",
 		"QUERY_ID_INVALID",
+		"MESSAGE_THREAD_ID_INVALID",
+		"MESSAGE_HAS_NO_CAPTION",
+		"MESSAGE_AUTHOR_REQUIRED",
+		"REACTIONS_TOO_MANY",
+		"REACTION_INVALID",
+		"PREMIUM_ACCOUNT_REQUIRED",
+		"ACTION_INVALID",
 		"MESSAGE_ID_INVALID",
 		"MESSAGE_NOT_MODIFIED",
 		"BOT_COMMAND_INVALID",
@@ -1473,8 +2106,47 @@ func apiErrorDescription(err error) string {
 		"EPHEMERAL_ACTION_EXPIRED",
 		"CHAT_WRITE_FORBIDDEN",
 		"CHAT_ADMIN_REQUIRED",
+		"CHAT_RESTRICTED",
+		"USER_BANNED_IN_CHANNEL",
+		"CHAT_TITLE_INVALID",
+		"CHAT_DESCRIPTION_INVALID",
+		"RIGHTS_INVALID",
+		"CHAT_FORWARDS_RESTRICTED",
+		"POLL_INVALID",
+		"POLL_CLOSED",
+		"POLL_NOT_PUBLIC",
+		"OPTION_INVALID",
+		"REVOTE_NOT_ALLOWED",
+		"CHAT_PUBLIC_REQUIRED",
+		"CHAT_DISCUSSION_UNALLOWED",
+		"RIGHT_FORBIDDEN",
+		"PERMISSIONS_INVALID",
+		"USER_NOT_PARTICIPANT",
+		"CHAT_NOT_MODIFIED",
 		"REPLY_MESSAGE_ID_INVALID",
 		"WEBHOOK_NOT_IMPLEMENTED",
+		"MONTH_COUNT_INVALID",
+		"STAR_COUNT_INVALID",
+		"GIFT_NOT_AVAILABLE",
+		"GIFT_UPGRADE_UNAVAILABLE",
+		"STAR_GIFT_UNAVAILABLE",
+		"IDEMPOTENCY_KEY_INVALID",
+		"BALANCE_TOO_LOW",
+		"PREMIUM_GIFT_SELF_INVALID",
+		"PREMIUM_GIFT_CODE_INVALID",
+		"PAYMENT_FORM_INVALID",
+		"INVOICE_INVALID",
+		"INVOICE_ALREADY_EXISTS",
+		"INVOICE_ALREADY_PAID",
+		"INVOICE_REFUNDED",
+		"INVOICE_AMOUNT_INVALID",
+		"CURRENCY_INVALID",
+		"AMOUNT_INVALID",
+		"TITLE_INVALID",
+		"DESCRIPTION_INVALID",
+		"PAYLOAD_INVALID",
+		"CHARGE_ID_INVALID",
+		"CHARGE_ID_NOT_FOUND",
 	} {
 		if strings.Contains(text, marker) {
 			return marker

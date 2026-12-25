@@ -24,11 +24,10 @@ import (
 // "audit stored" would be exactly the undetectable hole the trail exists to
 // close.
 //
-// The runner also makes command_id strictly idempotent, which the earlier
-// write-then-audit path was not: the same command_id always produces the same
-// outcome, a replayed command returns the stored result with already_executed
-// set, and a command_id reused for a DIFFERENT request is refused outright
-// instead of silently re-running the mutation.
+// The runner also makes command_id strictly idempotent: the same command_id
+// always produces the same outcome, a replayed command returns the stored
+// result with already_executed set, and a command_id reused for a DIFFERENT
+// request is refused outright instead of silently re-running the mutation.
 //
 // A credential-free fingerprint binds the password into the stored request
 // envelope: the password is part of what the fingerprint covers, so a reused
@@ -150,7 +149,7 @@ func (s *server) runOperatorCommand(ctx context.Context, meta admin.CommandMeta,
 
 	// Pre-claim. ON CONFLICT DO NOTHING keeps the first run's row: a returning
 	// conflict row would overwrite an executed outcome on replay.
-	cmd, err := scanStoredOperatorCommand(tx.QueryRow(ctx, `
+	_, err = scanStoredOperatorCommand(tx.QueryRow(ctx, `
 INSERT INTO admin_commands (command_id, actor, action, dry_run, reason, request, result, status, error, created_at)
 VALUES ($1, $2, $3, $4, $5, $6::jsonb, '{}'::jsonb, 'running', '', now())
 ON CONFLICT (command_id) DO NOTHING
@@ -178,7 +177,6 @@ WHERE command_id = $1`, meta.CommandID))
 	if err != nil {
 		return admin.CommandResult{}, fmt.Errorf("claim operator command: %w", err)
 	}
-	_ = cmd
 
 	result, opErr := fn(ctx, tx)
 	result.CommandID = meta.CommandID
@@ -400,14 +398,7 @@ WHERE enabled
 // guardManagerRemovalOn refuses an edit that would leave nobody able to manage
 // operators. stillManages short-circuits the count for edits that keep the
 // capability.
-//
-// A named acting session that still manages operators is included in others
-// whenever it edits a different row. Therefore, if no other manager is visible
-// after the advisory lock, a named actor is either editing itself or was
-// demoted while its request waited for the lock. Only UserID 0, the built-in
-// break-glass login with no database row, may deliberately leave zero named
-// managers.
-func guardManagerRemovalOn(ctx context.Context, q pgxRunner, id int64, permissions []string, enabled bool, actingID int64) error {
+func guardManagerRemovalOn(ctx context.Context, q pgxRunner, id int64, permissions []string, enabled bool) error {
 	stillManages := enabled && newPanelPermissions(permissions).Has(permissionAdminsManage)
 	if stillManages {
 		return nil
@@ -416,21 +407,18 @@ func guardManagerRemovalOn(ctx context.Context, q pgxRunner, id int64, permissio
 	if err != nil {
 		return err
 	}
-	if others > 0 {
-		return nil
+	if others == 0 {
+		return errLastManagerStanding
 	}
-	if actingID == 0 {
-		return nil
-	}
-	return errLastManagerStanding
+	return nil
 }
 
 // guardManagerRemovalTx runs the guard inside the runner's transaction after
 // serialising on the advisory lock, so the count and the mutation that follows
 // cannot interleave with a concurrent demotion of the same last manager.
-func guardManagerRemovalTx(ctx context.Context, tx pgx.Tx, id int64, permissions []string, enabled bool, actingID int64) error {
+func guardManagerRemovalTx(ctx context.Context, tx pgx.Tx, id int64, permissions []string, enabled bool) error {
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, managerGuardAdvisoryKey); err != nil {
 		return fmt.Errorf("serialise last-manager guard: %w", err)
 	}
-	return guardManagerRemovalOn(ctx, tx, id, permissions, enabled, actingID)
+	return guardManagerRemovalOn(ctx, tx, id, permissions, enabled)
 }

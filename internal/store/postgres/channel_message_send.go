@@ -227,6 +227,7 @@ func (s *ChannelStore) sendChannelMessageOnce(ctx context.Context, req domain.Se
 		From:              domain.Peer{Type: domain.PeerTypeUser, ID: req.UserID},
 		Date:              req.Date,
 		Post:              channel.Broadcast,
+		ShowMessageSender: channel.Broadcast && channel.SignatureProfiles && sendAs != nil && !(sendAs.Type == domain.PeerTypeChannel && sendAs.ID == channel.ID),
 		PostAuthor:        channelPostAuthor(channel, req.PostAuthor),
 		Silent:            req.Silent,
 		NoForwards:        req.NoForwards || channel.NoForwards,
@@ -291,8 +292,8 @@ func (s *ChannelStore) sendChannelMessageOnce(ctx context.Context, req domain.Se
 		return domain.SendChannelMessageResult{}, err
 	}
 	mentionTargets := req.MentionUserIDs
-	// 回复某人 = 隐式 mention 该消息作者（官方语义：被回复者收到 @ 角标
-	// 且通知穿透群静音）。
+	// Replying to someone = implicitly mentioning that message's author (official semantics: the replied-to user gets an @ badge
+	// and the notification pierces the group mute).
 	if replyTo != nil && replyTo.MessageID > 0 {
 		if target, err := s.getChannelMessage(ctx, tx, req.ChannelID, replyTo.MessageID); err == nil &&
 			target.SenderUserID != 0 && target.SenderUserID != req.UserID {
@@ -300,8 +301,8 @@ func (s *ChannelStore) sendChannelMessageOnce(ctx context.Context, req domain.Se
 		}
 	}
 	if channel.Broadcast && !channel.Megagroup {
-		// broadcast 没有 @ 角标/readMentions UI，写入只会造成永远清不掉的
-		// 提及角标；讨论组联动消息走 megagroup 路径。
+		// A broadcast has no @ badge/readMentions UI, so writing one would only create an unclearable
+		// mention badge; linked discussion group messages go through the megagroup path.
 		mentionTargets = nil
 	}
 	if err := insertChannelUnreadMentionsTx(ctx, tx, req.ChannelID, msg, req.UserID, mentionTargets); err != nil {
@@ -324,8 +325,8 @@ SET slowmode_last_send_date = $3,
 WHERE channel_id = $1 AND user_id = $2`, req.ChannelID, req.UserID, req.Date, msgID); err != nil {
 		return domain.SendChannelMessageResult{}, fmt.Errorf("update channel member slowmode send date: %w", err)
 	}
-	// channel_dialogs.unread_mark 非 NULL 时会在读取路径遮蔽 members 的值
-	// （COALESCE(d.unread_mark, m.unread_mark)），发送清除必须双表同步。
+	// A non-NULL channel_dialogs.unread_mark masks the members value on the read path
+	// (COALESCE(d.unread_mark, m.unread_mark)), so clearing on send must be synced across both tables.
 	if _, err := tx.Exec(ctx, `
 UPDATE channel_dialogs
 SET unread_mark = false, updated_at = now()
@@ -580,6 +581,11 @@ func insertChannelMessageWithFingerprintTx(ctx context.Context, tx pgx.Tx, msg d
 	if err != nil {
 		return err
 	}
+	// A shared widget definition is created only here, in the committed send
+	// transaction, not while the input was parsed.
+	if err := ensureSharedWidgetDefinitionTx(ctx, tx, msg.Media); err != nil {
+		return err
+	}
 	media, err := encodeMessageMedia(msg.Media)
 	if err != nil {
 		return err
@@ -631,24 +637,24 @@ INSERT INTO channel_messages (
     channel_id, id, random_id, sender_user_id, from_peer_type, from_peer_id,
     send_as_peer_type, send_as_peer_id, message_date, edit_date, post, silent, noforwards,
     body, entities, reply_to, reply_to_msg_id, reply_to_peer_type, reply_to_peer_id, reply_to_top_id,
-	    fwd_from, discussion_channel_id, discussion_message_id, action, pts, deleted, media, reply_markup, rich_message, ttl_period, expires_at, post_author, via_bot_id, from_boosts_applied, grouped_id, saved_peer_type, saved_peer_id, paid_message_stars, suggested_post, send_snapshot, request_fingerprint
-	  ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39::jsonb,$40::jsonb,$41::bytea)`,
+	    fwd_from, discussion_channel_id, discussion_message_id, action, pts, deleted, media, reply_markup, rich_message, ttl_period, expires_at, post_author, via_bot_id, from_boosts_applied, grouped_id, saved_peer_type, saved_peer_id, paid_message_stars, suggested_post, send_snapshot, request_fingerprint, show_message_sender
+	  ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39::jsonb,$40::jsonb,$41::bytea,$42)`,
 		msg.ChannelID, msg.ID, msg.RandomID, msg.SenderUserID, string(msg.From.Type), msg.From.ID,
 		sendAsType, sendAsID, msg.Date, msg.EditDate, msg.Post, msg.Silent, msg.NoForwards,
 		msg.Body, entities, reply, replyMsgID, replyPeerType, replyPeerID, replyTopID,
-		forward, discussionChannelID, discussionMessageID, action, msg.Pts, msg.Deleted, media, replyMarkup, richMessage, msg.TTLPeriod, msg.ExpiresAt, msg.PostAuthor, msg.ViaBotID, msg.FromBoostsApplied, msg.GroupedID, string(msg.SavedPeer.Type), msg.SavedPeer.ID, msg.PaidMessageStars, suggestedPost, sendSnapshot, requestFingerprint); err != nil {
+		forward, discussionChannelID, discussionMessageID, action, msg.Pts, msg.Deleted, media, replyMarkup, richMessage, msg.TTLPeriod, msg.ExpiresAt, msg.PostAuthor, msg.ViaBotID, msg.FromBoostsApplied, msg.GroupedID, string(msg.SavedPeer.Type), msg.SavedPeer.ID, msg.PaidMessageStars, suggestedPost, sendSnapshot, requestFingerprint, msg.ShowMessageSender); err != nil {
 		return fmt.Errorf("insert channel message: %w", err)
 	}
-	// 共享媒体索引(迁移 0118):创建即按媒体类别建索引行,供 messages.search 媒体标签页。
+	// Shared media index (migration 0118): build index rows by media kind on creation, for the messages.search media tabs.
 	if err := insertChannelMediaIndexTx(ctx, tx, msg.ChannelID, msg.ID, msg.Date, msg.Media, msg.Entities); err != nil {
 		return err
 	}
 	return nil
 }
 
-// channelPostAuthor 仅在 signatures 开启的 broadcast post 上保留作者签名。
+// channelPostAuthor keeps the author signature only on a broadcast post with signatures enabled.
 func channelPostAuthor(channel domain.Channel, author string) string {
-	if !channel.Broadcast || !channel.Signatures {
+	if !channel.Broadcast || !channel.Signatures || channel.SignatureProfiles {
 		return ""
 	}
 	return author

@@ -11,23 +11,37 @@ import (
 
 const (
 	videoThumbnailTimeout       = 5 * time.Second
-	videoThumbnailMaxInputBytes = 200 << 20 // 200MB；更大文件本阶段跳过 fallback，避免阻塞发送。
+	videoThumbnailMaxInputBytes = 200 << 20 // 200MB; at this stage larger files skip the fallback to avoid blocking sends.
 	videoThumbnailMaxConcurrent = 2
 )
 
-// VideoThumbnailer 从视频字节中抽取静态缩略图。实现必须可失败降级，不影响原发送流程。
+// acquireThumbReadSlot bounds how many 200 MiB video blobs can be materialized
+// in memory concurrently before the ffmpeg slot is acquired.
+func (s *Service) acquireThumbReadSlot(ctx context.Context) (func(), error) {
+	if s == nil || s.thumbsReadSlots == nil {
+		return func() {}, nil
+	}
+	select {
+	case s.thumbsReadSlots <- struct{}{}:
+		return func() { <-s.thumbsReadSlots }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// VideoThumbnailer extracts a static thumbnail from video bytes. An implementation must be able to fail gracefully without affecting the original send flow.
 type VideoThumbnailer interface {
 	Extract(ctx context.Context, data []byte, mimeType string) ([]byte, error)
 }
 
-// FFmpegVideoThumbnailer 使用本机 ffmpeg 抽取第一帧 JPEG。
+// FFmpegVideoThumbnailer uses the local ffmpeg to extract the first frame as JPEG.
 type FFmpegVideoThumbnailer struct {
 	path    string
 	timeout time.Duration
 	slots   chan struct{}
 }
 
-// NewFFmpegVideoThumbnailer 返回基于 PATH 中 ffmpeg 的抽帧器。
+// NewFFmpegVideoThumbnailer returns a frame extractor based on the ffmpeg in PATH.
 func NewFFmpegVideoThumbnailer() (*FFmpegVideoThumbnailer, error) {
 	path, err := exec.LookPath("ffmpeg")
 	if err != nil {
@@ -40,7 +54,7 @@ func NewFFmpegVideoThumbnailer() (*FFmpegVideoThumbnailer, error) {
 	}, nil
 }
 
-// Extract 抽取第一帧并输出 JPEG bytes。
+// Extract extracts the first frame and outputs JPEG bytes.
 func (t *FFmpegVideoThumbnailer) Extract(ctx context.Context, data []byte, mimeType string) ([]byte, error) {
 	if t == nil || t.path == "" {
 		return nil, fmt.Errorf("ffmpeg thumbnailer unavailable")
@@ -56,6 +70,15 @@ func (t *FFmpegVideoThumbnailer) Extract(ctx context.Context, data []byte, mimeT
 		defer func() { <-t.slots }()
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	}
+
+	mimeType = strings.ToLower(strings.TrimSpace(mimeType))
+	if i := strings.IndexByte(mimeType, ';'); i >= 0 {
+		mimeType = strings.TrimSpace(mimeType[:i])
+	}
+	inputFormat := videoInputFormat(mimeType)
+	if inputFormat == "" {
+		return nil, fmt.Errorf("unsupported video type for thumbnail: %q", mimeType)
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, t.timeout)
@@ -83,20 +106,7 @@ func (t *FFmpegVideoThumbnailer) Extract(ctx context.Context, data []byte, mimeT
 	output.Close()
 	defer os.Remove(outputPath)
 
-	cmd := exec.CommandContext(
-		runCtx,
-		t.path,
-		"-hide_banner",
-		"-loglevel", "error",
-		"-y",
-		"-i", inputPath,
-		"-map", "0:v:0",
-		"-frames:v", "1",
-		"-an",
-		"-vf", "scale=320:320:force_original_aspect_ratio=decrease",
-		"-q:v", "3",
-		outputPath,
-	)
+	cmd := exec.CommandContext(runCtx, t.path, videoThumbnailArgs(inputPath, outputPath, inputFormat)...)
 	stderr, err := cmd.CombinedOutput()
 	if runCtx.Err() != nil {
 		return nil, runCtx.Err()
@@ -116,6 +126,53 @@ func (t *FFmpegVideoThumbnailer) Extract(ctx context.Context, data []byte, mimeT
 		return nil, fmt.Errorf("ffmpeg produced empty thumbnail")
 	}
 	return thumb, nil
+}
+
+// videoThumbnailArgs builds the fixed, protocol-restricted ffmpeg argument
+// vector. The input format comes from the MIME allowlist and the only allowed
+// protocols are the local temp file (and crypto for encrypted containers);
+// network and pipe protocols are never reachable from uploaded bytes.
+func videoThumbnailArgs(inputPath, outputPath, inputFormat string) []string {
+	return []string{
+		"-hide_banner",
+		"-loglevel", "error",
+		"-nostdin",
+		"-y",
+		"-protocol_whitelist", "file,crypto",
+		"-f", inputFormat,
+		"-i", inputPath,
+		"-map", "0:v:0",
+		"-frames:v", "1",
+		"-an",
+		"-vf", "scale=320:320:force_original_aspect_ratio=decrease",
+		"-q:v", "3",
+		outputPath,
+	}
+}
+
+func videoInputFormat(mimeType string) string {
+	switch mimeType {
+	case "video/mp4":
+		return "mp4"
+	case "video/quicktime":
+		return "mov"
+	case "video/webm":
+		return "webm"
+	case "video/x-matroska", "video/matroska":
+		return "matroska"
+	case "video/x-msvideo", "video/avi":
+		return "avi"
+	case "video/mpeg":
+		return "mpeg"
+	case "video/3gpp":
+		return "3gp"
+	case "video/ogg":
+		return "ogg"
+	case "video/x-flv":
+		return "flv"
+	default:
+		return ""
+	}
 }
 
 func videoTempExt(mimeType string) string {

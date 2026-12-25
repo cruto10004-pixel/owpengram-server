@@ -1,8 +1,7 @@
-import { ShieldOff } from "lucide-react";
+import { EyeOff, ShieldOff } from "./components/icons";
 import { createContext, useContext, useMemo, type ReactNode } from "react";
-import { Alert, PageFrame } from "./components/ui";
-import { useI18n } from "./i18n";
-
+import { StatusScreen } from "./components/StatusScreen";
+import type { Navigate } from "./routing";
 // Permission names exactly as the backend spells them
 // (cmd/telesrv-admin/security.go). "*" is the wildcard an operator configures for
 // a full-access session.
@@ -23,38 +22,26 @@ export const permissionVerificationRevoke = "verification.revoke";
 // verifier roster, the icon catalogue and taking a granted mark away.
 export const permissionBotVerificationReview = "botverification.review";
 export const permissionBotVerificationManage = "botverification.manage";
+// Server Settings: identity, .env, restart/update. One right, not
+// review/manage -- see the constant's doc comment in security.go.
+export const permissionServerManage = "server.manage";
 // Operator accounts. The one right that can hand out every other right, so it
-// is never implied by anything else.
+// is never implied by anything else -- see the constant's doc comment in
+// security.go.
 export const permissionAdminsManage = "admins.manage";
-// The global action log. Supervisory, so it gets its own right rather than
-// riding on the sections it covers.
 export const permissionAuditRead = "audit.read";
 // Section rights, in read/manage pairs following the sidebar -- see the const
 // block in security.go, which these must match exactly.
 export const permissionAccountsRead = "accounts.read";
-export const permissionAccountsManage = "accounts.manage";
 export const permissionChannelsRead = "channels.read";
-export const permissionChannelsManage = "channels.manage";
 export const permissionBotsRead = "bots.read";
-export const permissionBotsManage = "bots.manage";
 export const permissionMessagesRead = "messages.read";
 export const permissionMessagesManage = "messages.manage";
 export const permissionModerationReview = "moderation.review";
 export const permissionBroadcastsRead = "broadcasts.read";
-export const permissionBroadcastsSend = "broadcasts.send";
 export const permissionStorageRead = "storage.read";
-export const permissionStorageManage = "storage.manage";
 export const permissionContentRead = "content.read";
-export const permissionContentManage = "content.manage";
 export const permissionUsernamesRead = "usernames.read";
-export const permissionUsernamesManage = "usernames.manage";
-export const permissionPhonesRead = "phones.read";
-export const permissionPhonesManage = "phones.manage";
-export const permissionGiftsRead = "gifts.read";
-export const permissionGiftsManage = "gifts.manage";
-export const permissionRatingsRead = "ratings.read";
-export const permissionRatingsManage = "ratings.manage";
-export const permissionStarsRead = "stars.read";
 export const permissionDashboardRead = "dashboard.read";
 // The Server Settings console section (identity, login-notification templates,
 // .env editing, service status). One right for the whole surface rather than
@@ -76,20 +63,46 @@ export const permissionServerSecretsWrite = "server.secrets.write";
 // section the session may not use is hidden instead of rendered into a 403. This
 // is a convenience for the operator, not a security boundary: every route is
 // checked again server-side.
-const PermissionsContext = createContext<readonly string[]>([]);
+type SessionFlags = {
+  permissions: readonly string[];
+  // Mirrors AdminSession.hide_third_party_verification. Deliberately NOT folded
+  // into the permission list: it applies regardless of what the session was
+  // granted (even "*"), because the feature is not fully finished rather than
+  // merely restricted.
+  hideThirdPartyVerification: boolean;
+  // Mirrors AdminSession.donations_enabled. Same reasoning as
+  // hideThirdPartyVerification: this is a server-wide feature switch
+  // (TELESRV_DONATIONS_ENABLED), not a right that can be granted, so it is
+  // never overridden by "*" either.
+  donationsEnabled: boolean;
+};
+
+const PermissionsContext = createContext<SessionFlags>({
+  permissions: [],
+  hideThirdPartyVerification: true,
+  donationsEnabled: true
+});
 
 export function PermissionsProvider({
   permissions,
+  hideThirdPartyVerification = true,
+  donationsEnabled = true,
   children
 }: {
   permissions: readonly string[];
+  hideThirdPartyVerification?: boolean;
+  donationsEnabled?: boolean;
   children: ReactNode;
 }) {
-  return <PermissionsContext.Provider value={permissions}>{children}</PermissionsContext.Provider>;
+  const value = useMemo(
+    () => ({ permissions, hideThirdPartyVerification, donationsEnabled }),
+    [permissions, hideThirdPartyVerification, donationsEnabled]
+  );
+  return <PermissionsContext.Provider value={value}>{children}</PermissionsContext.Provider>;
 }
 
 export function usePermissions(): { permissions: readonly string[]; can: (permission: string) => boolean } {
-  const permissions = useContext(PermissionsContext);
+  const { permissions } = useContext(PermissionsContext);
   return useMemo(
     () => ({
       permissions,
@@ -103,35 +116,107 @@ export function useCan(permission: string): boolean {
   return usePermissions().can(permission);
 }
 
+// useThirdPartyVerificationHidden reports the server's
+// TELESRV_HIDE_THIRD_PARTY_VERIFICATION setting (default true). Unlike
+// useCan, this is never overridden by a "*" session -- see SessionFlags.
+export function useThirdPartyVerificationHidden(): boolean {
+  return useContext(PermissionsContext).hideThirdPartyVerification;
+}
+
+// useDonationsEnabled reports the server's TELESRV_DONATIONS_ENABLED setting
+// (default true). Unlike useCan, this is never overridden by a "*" session --
+// see SessionFlags.
+export function useDonationsEnabled(): boolean {
+  return useContext(PermissionsContext).donationsEnabled;
+}
+
 // PermissionGate is what a direct URL hits: without the right the operator gets
-// an explanation naming the missing permission, not an empty table that looks
+// a proper refusal naming the missing permission, not an empty table that looks
 // like "no data".
-export function PermissionGate({ permission, children }: { permission: string; children: ReactNode }) {
+export function PermissionGate({
+  permission,
+  navigate,
+  children
+}: {
+  permission: string;
+  navigate?: Navigate;
+  children: ReactNode;
+}) {
   const { can } = usePermissions();
   if (can(permission)) {
     return <>{children}</>;
   }
-  return <PermissionDenied permission={permission} />;
+  return <PermissionDenied permission={permission} navigate={navigate} />;
 }
 
-export function PermissionDenied({ permission }: { permission: string }) {
-  const { t } = useI18n();
+export function PermissionDenied({ permission, navigate }: { permission: string; navigate?: Navigate }) {
   return (
-    <PageFrame title={t("permission.deniedTitle")} eyebrow={t("permission.deniedEyebrow")}>
-      <Alert>{t("permission.deniedBody", { permission })}</Alert>
-      <section className="section-block">
-        <div className="entity-head">
-          <div>
-            <div className="entity-title"><ShieldOff size={16} /> {t("permission.deniedHeading")}</div>
-            <div className="entity-subtitle">
-              {permissionTitle(permission) !== permission
-                ? t("permission.deniedHintNamed", { title: permissionTitle(permission), raw: permission })
-                : t("permission.deniedHint")}
-            </div>
-          </div>
-        </div>
-      </section>
-    </PageFrame>
+    <StatusScreen
+      code="403"
+      icon={ShieldOff}
+      title={"You do not have access to this section"}
+      detail={permission}
+      navigate={navigate}
+    >
+      {/* Named in the same words the operator editor uses, so "Reveal bot
+          tokens" is what gets asked for rather than "bots.token.read". The raw
+          string is still shown below, because that is what has to be ticked. */}
+      {`It needs the "${permissionTitle(permission)}" permission. Ask an operator who can manage operators to add it, then sign in again.`}
+    </StatusScreen>
+  );
+}
+
+// ThirdPartyVerificationHiddenGate is what a direct URL to a third-party
+// verification page hits while the feature is hidden -- distinct from
+// PermissionGate because no permission grant (not even "*") changes this.
+export function ThirdPartyVerificationHiddenGate({
+  navigate,
+  children
+}: {
+  navigate?: Navigate;
+  children: ReactNode;
+}) {
+  const hidden = useThirdPartyVerificationHidden();
+  if (!hidden) {
+    return <>{children}</>;
+  }
+  return (
+    <StatusScreen
+      code="404"
+      icon={EyeOff}
+      title={"This section is switched off"}
+      detail="TELESRV_HIDE_THIRD_PARTY_VERIFICATION=false"
+      navigate={navigate}
+    >
+      {"Third-party bot verification is not finished and is hidden on this server. It is a server setting, not a permission -- no account can see it while it is off."}
+    </StatusScreen>
+  );
+}
+
+// DonationsHiddenGate is what a direct URL to the donations page hits while
+// TELESRV_DONATIONS_ENABLED=false -- distinct from PermissionGate because no
+// permission grant (not even "*") changes this.
+export function DonationsHiddenGate({
+  navigate,
+  children
+}: {
+  navigate?: Navigate;
+  children: ReactNode;
+}) {
+  const enabled = useDonationsEnabled();
+  if (enabled) {
+    return <>{children}</>;
+  }
+  return (
+    <StatusScreen
+      code="404"
+      icon={EyeOff}
+      title={"This section is switched off"}
+      detail="TELESRV_DONATIONS_ENABLED=false"
+      navigate={navigate}
+    >
+      {"Crypto donations are turned off on this server. It is a server setting, not a permission -- no account can see it while it is off."}
+    </StatusScreen>
   );
 }
 
@@ -159,13 +244,6 @@ const permissionLabels: Record<string, { title: string; hint: string }> = {
   "content.manage": { title: "Edit stickers, emoji and GIFs", hint: "Create, rename and remove packs and catalogue entries" },
   "usernames.read": { title: "View NFT usernames", hint: "Browse collectible usernames" },
   "usernames.manage": { title: "Manage NFT usernames", hint: "Mint, transfer and revoke collectible usernames" },
-  "phones.read": { title: "View anonymous numbers", hint: "Browse the +888 number registry" },
-  "phones.manage": { title: "Manage anonymous numbers", hint: "Issue, transfer and burn +888 numbers" },
-  "gifts.read": { title: "View the gift catalogue", hint: "Browse star gifts, auctions and official gifts" },
-  "gifts.manage": { title: "Edit the gift catalogue", hint: "Import gifts, publish collectibles and give gifts" },
-  "ratings.read": { title: "View account ratings", hint: "Browse the account-rating leaderboard" },
-  "ratings.manage": { title: "Adjust account ratings", hint: "Recompute ratings and apply manual corrections" },
-  "stars.read": { title: "View the Stars ledger", hint: "Browse Stars balances and signed per-account history" },
   "storage.read": { title: "View storage", hint: "See media usage per account" },
   "storage.manage": { title: "Purge storage", hint: "Manually delete stored media" },
   "dashboard.read": { title: "View the dashboard", hint: "See the overview counters and server health" },
@@ -177,6 +255,7 @@ const permissionLabels: Record<string, { title: string; hint: string }> = {
   "verification.revoke": { title: "Remove verification", hint: "Take a granted badge away (needs the right above too)" },
   "botverification.review": { title: "Handle third-party marks", hint: "Work the third-party verification queue" },
   "botverification.manage": { title: "Appoint verifiers", hint: "Grant verifier status and curate mark icons" },
+  "server.manage": { title: "Server settings", hint: "Identity, .env editing, restart and update" },
   "admins.manage": { title: "Manage operators", hint: "Create operators and decide what everyone can do" },
   "audit.read": { title: "View the audit log", hint: "See who did what across the console" },
   "server.manage": { title: "Manage server settings", hint: "Edit the server identity and login-notification templates, and view service status (the .env editor also needs Read/write .env and secrets)" },
@@ -194,7 +273,7 @@ export function permissionHint(permission: string): string {
 }
 
 // Rights grouped by the part of the console they govern, so the editor reads as
-// a few short decisions instead of one wall of checkboxes.
+// a few short decisions instead of one wall of twenty-six checkboxes.
 //
 // The order is roughly "everyday work first, keys to the building last": an
 // operator scanning down the list meets the routine rights before the ones that
@@ -212,8 +291,8 @@ export const permissionGroups: { title: string; hint: string; permissions: strin
   },
   {
     title: "Content",
-    hint: "Sticker packs, emoji, GIFs and collectibles",
-    permissions: ["content.read", "content.manage", "usernames.read", "usernames.manage", "phones.read", "phones.manage"]
+    hint: "Sticker packs, emoji and GIFs",
+    permissions: ["content.read", "content.manage"]
   },
   {
     title: "Bots",
@@ -224,11 +303,6 @@ export const permissionGroups: { title: string; hint: string; permissions: strin
     title: "Broadcasting",
     hint: "Messages sent to many users at once",
     permissions: ["broadcasts.read", "broadcasts.send"]
-  },
-  {
-    title: "Gifts and ratings",
-    hint: "Catalogues, give-gifts and the rating leaderboard",
-    permissions: ["gifts.read", "gifts.manage", "ratings.read", "ratings.manage"]
   },
   {
     title: "Storage and overview",

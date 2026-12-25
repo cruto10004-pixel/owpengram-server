@@ -115,6 +115,17 @@ func (r *Router) editPrivateInlineBotMessage(ctx context.Context, botID int64, t
 	if err != nil {
 		return false, err
 	}
+	return r.editPrivateInlineBotMessageResolved(ctx, botID, target, req, newMedia)
+}
+
+// editPrivateInlineBotMessageResolved applies an inline edit whose media has
+// already been resolved by the caller (Bot API gateway uploads and inline
+// live-location updates do not go through InputMedia TL resolution).
+func (r *Router) editPrivateInlineBotMessageResolved(ctx context.Context, botID int64, target domain.Message, req *tg.MessagesEditInlineBotMessageRequest, newMedia *domain.MessageMedia) (bool, error) {
+	if r.deps.Messages == nil {
+		return false, messageIDInvalidErr()
+	}
+	var err error
 	message := target.Body
 	entities := append([]domain.MessageEntity(nil), target.Entities...)
 	richMessage := target.RichMessage
@@ -195,6 +206,14 @@ func (r *Router) editChannelInlineBotMessage(ctx context.Context, botID int64, t
 	if err != nil {
 		return false, err
 	}
+	return r.editChannelInlineBotMessageResolved(ctx, botID, target, req, newMedia)
+}
+
+func (r *Router) editChannelInlineBotMessageResolved(ctx context.Context, botID int64, target domain.ChannelMessage, req *tg.MessagesEditInlineBotMessageRequest, newMedia *domain.MessageMedia) (bool, error) {
+	if r.deps.Channels == nil {
+		return false, messageIDInvalidErr()
+	}
+	var err error
 	message := target.Body
 	entities := append([]domain.MessageEntity(nil), target.Entities...)
 	var mentionUserIDs []int64
@@ -365,9 +384,29 @@ func (r *Router) onMessagesSetBotShippingResults(ctx context.Context, req *tg.Me
 	return false, queryIDInvalidErr()
 }
 
+// onMessagesSetBotPrecheckoutResults is the bot's reply to pre-checkout and the
+// only way to unlock the payment gate: the payer is parked in
+// sendStarsForm/sendPaymentForm waiting for this answer.
+//
+// resolve only accepts the owning bot of that inquiry, so another bot cannot
+// answer on its behalf even if it obtains the query_id.
 func (r *Router) onMessagesSetBotPrecheckoutResults(ctx context.Context, req *tg.MessagesSetBotPrecheckoutResultsRequest) (bool, error) {
 	if _, err := r.callerBotID(ctx); err != nil {
 		return false, err
 	}
-	return false, queryIDInvalidErr()
+	if req == nil {
+		return false, inputRequestInvalidErr()
+	}
+	success := req.GetSuccess()
+	errorMessage, _ := req.GetError()
+	if !success && utf8.RuneCountInString(errorMessage) > preCheckoutErrorMaxLen {
+		return false, tgerr.New(400, "MESSAGE_TOO_LONG")
+	}
+	if !r.preCheckouts.resolve(botID, req.QueryID, domain.BotPreCheckoutAnswer{OK: success, Error: errorMessage}) {
+		// The inquiry does not exist, has timed out, or belongs to a different
+		// bot: Bot API returns QUERY_ID_INVALID rather than silently dropping it,
+		// otherwise the bot would think it approved the payment.
+		return false, queryIDInvalidErr()
+	}
+	return true, nil
 }

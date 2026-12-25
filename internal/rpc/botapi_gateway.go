@@ -14,6 +14,104 @@ import (
 	"telesrv/internal/store"
 )
 
+// BotAPIGiftPremiumSubscription implements the HTTP Bot API method through the
+// same catalog, payment intent, Stars ledger and entitlement transaction used by
+// the MTProto Premium flow.
+func (r *Router) BotAPIGiftPremiumSubscription(
+	ctx context.Context,
+	botID, userID int64,
+	monthCount int,
+	starCount int64,
+	message domain.PremiumGiftMessage,
+	requestID string,
+) (bool, error) {
+	if r == nil || r.deps.Premium == nil || r.deps.Users == nil {
+		return false, errors.New("PAYMENT_FORM_INVALID")
+	}
+	bot, found, err := r.deps.Users.ByID(ctx, botID, botID)
+	if err != nil {
+		return false, err
+	}
+	if !found || !bot.Bot {
+		return false, errors.New("BOT_INVALID")
+	}
+	recipient, found, err := r.deps.Users.ByID(ctx, botID, userID)
+	if err != nil {
+		return false, err
+	}
+	if !found || recipient.ID <= 0 || recipient.ID == botID || recipient.Bot ||
+		recipient.Deleted || domain.IsSystemUserID(recipient.ID) {
+		return false, errors.New("USER_ID_INVALID")
+	}
+	if restricted, err := r.premiumGiftsRestricted(ctx, recipient.ID); err != nil {
+		return false, err
+	} else if restricted {
+		return false, errors.New("USER_PRIVACY_RESTRICTED")
+	}
+	if blocked, err := r.peerBlocksUser(ctx, botID, recipient.ID); err != nil {
+		return false, err
+	} else if blocked {
+		return false, errors.New("CHAT_FORBIDDEN")
+	}
+	if !message.Valid() {
+		return false, errors.New("ENTITY_BOUNDS_INVALID")
+	}
+	plan, err := r.deps.Premium.Plan(ctx, monthCount)
+	if err != nil {
+		return false, errors.New("MONTH_COUNT_INVALID")
+	}
+	if plan.AmountStars != starCount {
+		return false, errors.New("STAR_COUNT_INVALID")
+	}
+	now := int(r.clock.Now().Unix())
+	idempotencyKey := fmt.Sprintf("botapi-premium:%d:%s", botID, requestID)
+	form, err := r.deps.Premium.IssuePaymentForm(ctx, domain.PremiumPaymentForm{
+		IdempotencyKey:  idempotencyKey,
+		BuyerUserID:     botID,
+		Kind:            domain.PremiumPurchaseGift,
+		RecipientUserID: recipient.ID,
+		Months:          plan.Months,
+		DurationDays:    plan.DurationDays,
+		AmountStars:     plan.AmountStars,
+		PlanVersion:     plan.Version,
+		Message:         message,
+		IssuedAt:        now,
+		ExpiresAt:       now + domain.PremiumPaymentFormTTLSeconds,
+	})
+	if err != nil {
+		return false, errors.New("PAYMENT_FORM_INVALID")
+	}
+	result, err := r.deps.Premium.Purchase(ctx, domain.PremiumPurchaseRequest{
+		BuyerUserID:     botID,
+		FormID:          form.ID,
+		Kind:            form.Kind,
+		RecipientUserID: form.RecipientUserID,
+		Months:          form.Months,
+		PlanVersion:     form.PlanVersion,
+		Message:         form.Message,
+		Date:            now,
+		CommandKey:      idempotencyKey,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, domain.ErrStarsInsufficient):
+			return false, errors.New("BALANCE_TOO_LOW")
+		case errors.Is(err, domain.ErrPremiumFormAmountChanged):
+			return false, errors.New("STAR_COUNT_INVALID")
+		case errors.Is(err, domain.ErrPremiumRecipientInvalid):
+			return false, errors.New("USER_ID_INVALID")
+		case errors.Is(err, domain.ErrPremiumRecipientRestricted):
+			return false, errors.New("USER_PRIVACY_RESTRICTED")
+		default:
+			return false, errors.New("PAYMENT_FORM_INVALID")
+		}
+	}
+	r.invalidatePremiumUserCaches(ctx, result.User.ID)
+	r.invalidateRPCProjectionForUser(result.User.ID)
+	r.pushPremiumStatusUpdate(ctx, result.User)
+	return true, nil
+}
+
 var botAPIAuthKeyID = [8]byte{'B', 'O', 'T', 'A', 'P', 'I', 0, 1}
 
 const botAPIChannelChatIDBase int64 = 1000000000000
@@ -189,12 +287,20 @@ func (r *Router) BotAPISendMessage(ctx context.Context, botID, chatID int64, tex
 	if err := r.validateReplyMarkupForPeer(ctx, botID, peer, replyMarkup); err != nil {
 		return domain.Message{}, err
 	}
+	if err := r.botAPIPrecheckSendPeer(ctx, botID, peer); err != nil {
+		return domain.Message{}, err
+	}
 	if text == "" {
 		return domain.Message{}, errors.New("MESSAGE_EMPTY")
 	}
 	if utf8.RuneCountInString(text) > domain.MaxMessageTextLength {
 		return domain.Message{}, errors.New("MESSAGE_TOO_LONG")
 	}
+	if err := r.rejectBotAPIText(ctx, botID, text); err != nil {
+		return domain.Message{}, err
+	}
+	// Server-side automatic entity augmentation must come before the private-chat/channel split, so both write paths land on the same result.
+	entities = r.augmentBotAPIAutoEntities(text, entities)
 	var reply *domain.MessageReply
 	if replyToMessageID > 0 {
 		reply = &domain.MessageReply{Peer: peer, MessageID: replyToMessageID}
@@ -204,13 +310,6 @@ func (r *Router) BotAPISendMessage(ctx context.Context, botID, chatID int64, tex
 	}
 	if r.deps.Messages == nil {
 		return domain.Message{}, errors.New("BOT_INVALID")
-	}
-	if r.deps.Users != nil && peer.ID != botID {
-		if _, found, err := r.deps.Users.ByID(ctx, botID, peer.ID); err != nil {
-			return domain.Message{}, err
-		} else if !found {
-			return domain.Message{}, errors.New("CHAT_ID_INVALID")
-		}
 	}
 	res, err := r.deps.Messages.SendPrivateText(ctx, botID, domain.SendPrivateTextRequest{
 		SenderUserID:    botID,
@@ -247,6 +346,9 @@ func (r *Router) BotAPISendRichMessage(ctx context.Context, botID, chatID int64,
 	if err := r.validateReplyMarkupForPeer(ctx, botID, peer, replyMarkup); err != nil {
 		return domain.Message{}, err
 	}
+	if err := r.botAPIPrecheckSendPeer(ctx, botID, peer); err != nil {
+		return domain.Message{}, err
+	}
 	if effectID != 0 && (peer.Type != domain.PeerTypeUser || r.messageEffectInvalid(ctx, effectID)) {
 		return domain.Message{}, effectIDInvalidErr()
 	}
@@ -270,13 +372,6 @@ func (r *Router) BotAPISendRichMessage(ctx context.Context, botID, chatID int64,
 	}
 	if r.deps.Messages == nil {
 		return domain.Message{}, errors.New("BOT_INVALID")
-	}
-	if r.deps.Users != nil && peer.ID != botID {
-		if _, found, err := r.deps.Users.ByID(ctx, botID, peer.ID); err != nil {
-			return domain.Message{}, err
-		} else if !found {
-			return domain.Message{}, errors.New("CHAT_ID_INVALID")
-		}
 	}
 	res, err := r.deps.Messages.SendPrivateText(ctx, botID, domain.SendPrivateTextRequest{
 		SenderUserID: botID, RecipientUserID: peer.ID, RandomID: randomNonZeroInt64(),
@@ -308,7 +403,17 @@ func (r *Router) BotAPISendMedia(ctx context.Context, botID, chatID int64, kind,
 	if utf8.RuneCountInString(caption) > domain.MaxMessageTextLength {
 		return domain.Message{}, errors.New("MESSAGE_TOO_LONG")
 	}
-	media, err := r.botAPIMedia(ctx, botID, kind, locationKey, remoteURL, fileName, mimeType, fileBytes)
+	if err := r.rejectBotAPIText(ctx, botID, caption); err != nil {
+		return domain.Message{}, err
+	}
+	// The caption is treated the same way as the body text: commands like /buy, @mentions and bare domains all need a server-side entity to render in blue.
+	entities = r.augmentBotAPIAutoEntities(caption, entities)
+	if err := r.botAPIPrecheckSendPeer(ctx, botID, peer); err != nil {
+		return domain.Message{}, err
+	}
+	media, err := r.botAPIFileMedia(ctx, botID, kind, domain.BotAPIFileInput{
+		LocationKey: locationKey, RemoteURL: remoteURL, FileName: fileName, MimeType: mimeType, Bytes: fileBytes,
+	})
 	if err != nil {
 		return domain.Message{}, err
 	}
@@ -321,13 +426,6 @@ func (r *Router) BotAPISendMedia(ctx context.Context, botID, chatID int64, kind,
 	}
 	if r.deps.Messages == nil {
 		return domain.Message{}, errors.New("BOT_INVALID")
-	}
-	if r.deps.Users != nil && peer.ID != botID {
-		if _, found, err := r.deps.Users.ByID(ctx, botID, peer.ID); err != nil {
-			return domain.Message{}, err
-		} else if !found {
-			return domain.Message{}, errors.New("CHAT_ID_INVALID")
-		}
 	}
 	res, err := r.deps.Messages.SendPrivateText(ctx, botID, domain.SendPrivateTextRequest{
 		SenderUserID:    botID,
@@ -478,6 +576,16 @@ func ephemeralBotAPIError(err error) error {
 	default:
 		return err
 	}
+}
+
+// botAPIFileMedia routes a Bot API media input to the photo or document
+// builders. botAPIMedia only handles photo/document; video/animation/audio (and
+// the other document-backed kinds) go through botAPIDocumentMedia.
+func (r *Router) botAPIFileMedia(ctx context.Context, botID int64, kind string, file domain.BotAPIFileInput) (*domain.MessageMedia, error) {
+	if kind == "photo" {
+		return r.botAPIMedia(ctx, botID, kind, file.LocationKey, file.RemoteURL, file.FileName, file.MimeType, file.Bytes)
+	}
+	return r.botAPIDocumentMedia(ctx, botID, kind, file)
 }
 
 func (r *Router) botAPIEphemeralMedia(ctx context.Context, botID int64, kind string, file, secondary domain.BotAPIFileInput) (*domain.MessageMedia, error) {
@@ -835,6 +943,9 @@ func (r *Router) BotAPIEditMessageText(ctx context.Context, botID, chatID int64,
 	if text == "" {
 		return domain.Message{}, errors.New("MESSAGE_EMPTY")
 	}
+	if err := r.rejectBotAPIText(ctx, botID, text); err != nil {
+		return domain.Message{}, err
+	}
 	if utf8.RuneCountInString(text) > domain.MaxMessageTextLength {
 		return domain.Message{}, errors.New("MESSAGE_TOO_LONG")
 	}
@@ -957,7 +1068,8 @@ func (r *Router) BotAPIEditInlineMessageText(ctx context.Context, botID int64, i
 		NoWebpage: disableWebPagePreview,
 	}
 	req.SetMessage(text)
-	if len(entities) > 0 {
+	// Inline messages likewise get automatic entities augmented server-side, otherwise /buy would not render in blue in inline results.
+	if entities = r.augmentBotAPIAutoEntities(text, entities); len(entities) > 0 {
 		req.SetEntities(tgMessageEntities(entities))
 	}
 	if setReplyMarkup {

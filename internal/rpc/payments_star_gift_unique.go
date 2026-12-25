@@ -38,7 +38,7 @@ func (r *Router) sendStarGiftUpgradeForm(ctx context.Context, userID, formID int
 	chargeStars := int64(0)
 	if replay {
 		if receipt.SourceSavedGiftID != saved.ID || receipt.FormID != formID || receipt.RequirePrepaid ||
-			receipt.KeepOriginalDetails != inv.KeepOriginalDetails || receipt.ChargeStars <= 0 {
+			receipt.KeepOriginalDetails != inv.KeepOriginalDetails || receipt.ChargeStars < 0 {
 			return nil, starGiftInvalidErr()
 		}
 		chargeStars = receipt.ChargeStars
@@ -85,22 +85,28 @@ func (r *Router) onPaymentsUpgradeStarGift(ctx context.Context, req *tg.Payments
 	if err != nil {
 		return nil, internalErr()
 	}
+	requirePrepaid := true
 	if replay {
-		if receipt.SourceSavedGiftID != saved.ID || receipt.FormID != 0 || !receipt.RequirePrepaid ||
+		if receipt.SourceSavedGiftID != saved.ID || receipt.FormID != 0 ||
 			receipt.KeepOriginalDetails != req.KeepOriginalDetails || receipt.ChargeStars != 0 {
 			return nil, starGiftInvalidErr()
 		}
+		requirePrepaid = receipt.RequirePrepaid
 	} else {
-		if _, err := r.starGiftUpgradePreviewForSaved(ctx, saved); err != nil {
+		preview, err := r.starGiftUpgradePreviewForSaved(ctx, saved)
+		if err != nil {
 			return nil, err
 		}
 		if saved.PrepaidUpgradeStars <= 0 {
-			return nil, starGiftInvalidErr()
+			if preview.UpgradeStars != 0 {
+				return nil, starGiftInvalidErr()
+			}
+			requirePrepaid = false
 		}
 	}
 	result, err := r.deps.Gifts.Upgrade(ctx, domain.StarGiftUpgradeRequest{
 		UserID: userID, Ref: starGiftUpgradeSavedRef(saved),
-		KeepOriginalDetails: req.KeepOriginalDetails, RequirePrepaid: true,
+		KeepOriginalDetails: req.KeepOriginalDetails, RequirePrepaid: requirePrepaid,
 		CommandKey: commandKey,
 		Date:       int(r.clock.Now().Unix()), OriginAuthKeyID: rawAuthKeyIDForOrigin(ctx),
 		OriginSessionID: sessionIDOrZero(ctx),
@@ -139,7 +145,10 @@ func (r *Router) starGiftUpgradeSavedTarget(ctx context.Context, userID int64, i
 	if err != nil {
 		return domain.SavedStarGift{}, internalErr()
 	}
-	if !found {
+	// A deleted gift was never upgraded (payments.deleteStarGift refuses
+	// collectibles), so no upgrade receipt can be replayed for it: refuse it
+	// before a payment form is issued.
+	if !found || saved.LifecycleStatus == domain.StarGiftLifecycleDeleted {
 		return domain.SavedStarGift{}, starGiftInvalidErr()
 	}
 	return saved, nil
@@ -153,7 +162,7 @@ func (r *Router) starGiftUpgradePreviewForSaved(ctx context.Context, saved domai
 	if err != nil {
 		return domain.StarGiftUpgradePreview{}, internalErr()
 	}
-	if !found || preview.UpgradeStars <= 0 || preview.Issued >= preview.SupplyTotal {
+	if !found || preview.UpgradeStars < 0 || preview.Issued >= preview.SupplyTotal {
 		return domain.StarGiftUpgradePreview{}, starGiftInvalidErr()
 	}
 	return preview, nil
@@ -286,10 +295,12 @@ func (r *Router) onPaymentsGetUniqueStarGift(ctx context.Context, slug string) (
 		return nil, starGiftInvalidErr()
 	}
 	out := &tg.PaymentsUniqueStarGift{
-		Gift:  tgUniqueStarGift(unique),
 		Chats: []tg.ChatClass{},
 		Users: []tg.UserClass{},
 	}
+	giftUnique := tgUniqueStarGift(unique)
+	r.applyOnchainGiftSale(ctx, viewerUserID, unique, giftUnique)
+	out.Gift = giftUnique
 	switch unique.Owner.Type {
 	case domain.PeerTypeUser:
 		ids := []int64{unique.Owner.ID}
@@ -301,6 +312,36 @@ func (r *Router) onPaymentsGetUniqueStarGift(ctx context.Context, slug string) (
 		out.Chats = r.tgChatsForChannelIDs(ctx, viewerUserID, []int64{unique.Owner.ID})
 	}
 	return out, nil
+}
+
+// applyOnchainGiftSale projects the live marketplace listing into
+// starGiftUnique's Layer 234 on-chain fields. It is a no-op when no marketplace
+// is configured, so a deployment without one keeps the historical response.
+func (r *Router) applyOnchainGiftSale(ctx context.Context, viewerUserID int64, unique domain.UniqueStarGift, out *tg.StarGiftUnique) {
+	if out == nil || r.deps.GiftMarket == nil || unique.GiftAddress == "" {
+		return
+	}
+	sale, found, err := r.deps.GiftMarket.GiftSale(ctx, unique.GiftAddress)
+	if err != nil || !found {
+		return
+	}
+	if sale.Listed {
+		out.SetOnchainSale(true)
+		if sale.Fixed {
+			out.SetFixedSale(true)
+		}
+		if sale.Owner != "" && r.deps.Wallet != nil {
+			if links, err := r.deps.Wallet.Links(ctx, []int64{viewerUserID}); err == nil && len(links) > 0 && links[0].Address == sale.Owner {
+				out.SetMySale(true)
+			}
+		}
+	}
+	if sale.FeeBps > 0 {
+		out.SetFeeBps(sale.FeeBps)
+	}
+	if sale.OfferMinAmount > 0 {
+		out.SetOfferMinAmount(sale.OfferMinAmount)
+	}
 }
 
 func tgStarGiftPreviewAttributes(preview domain.StarGiftUpgradePreview) []tg.StarGiftAttributeClass {
@@ -338,7 +379,11 @@ func tgStarGiftAttribute(attribute domain.StarGiftCollectibleAttribute) tg.StarG
 		if attribute.Document != nil {
 			document = tgDocument(*attribute.Document)
 		}
-		return &tg.StarGiftAttributeModel{Name: attribute.Name, Document: document, Rarity: rarity, Crafted: attribute.Crafted}
+		name := attribute.Name
+		if attribute.Crafted {
+			name = craftedAttributeDisplayName(name)
+		}
+		return &tg.StarGiftAttributeModel{Name: name, Document: document, Rarity: rarity, Crafted: attribute.Crafted}
 	case domain.StarGiftCollectiblePattern:
 		document := tg.DocumentClass(&tg.DocumentEmpty{})
 		if attribute.Document != nil {
@@ -347,13 +392,38 @@ func tgStarGiftAttribute(attribute domain.StarGiftCollectibleAttribute) tg.StarG
 		return &tg.StarGiftAttributePattern{Name: attribute.Name, Document: document, Rarity: rarity}
 	case domain.StarGiftCollectibleBackdrop:
 		return &tg.StarGiftAttributeBackdrop{
-			Name: attribute.Name, BackdropID: attribute.BackdropID,
+			Name: craftedAttributeDisplayName(attribute.Name), BackdropID: attribute.BackdropID,
 			CenterColor: attribute.CenterColor, EdgeColor: attribute.EdgeColor,
 			PatternColor: attribute.PatternColor, TextColor: attribute.TextColor, Rarity: rarity,
 		}
 	default:
 		return &tg.StarGiftAttributeBackdrop{Name: attribute.Name, Rarity: rarity}
 	}
+}
+
+func craftedAttributeDisplayName(name string) string {
+	if suffix, ok := strings.CutPrefix(name, "Crafted Gradient "); ok && suffix != "" {
+		allDigits := true
+		for _, char := range suffix {
+			if char < '0' || char > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			return "Crafted Gradient"
+		}
+	}
+	index := strings.LastIndex(name, " #")
+	if index < 0 || index+2 == len(name) {
+		return name
+	}
+	for _, char := range name[index+2:] {
+		if char < '0' || char > '9' {
+			return name
+		}
+	}
+	return name[:index]
 }
 
 func tgStarGiftAttributeRarity(attribute domain.StarGiftCollectibleAttribute) tg.StarGiftAttributeRarityClass {
@@ -398,6 +468,15 @@ func tgUniqueStarGift(unique domain.UniqueStarGift) *tg.StarGiftUnique {
 	}
 	if unique.OwnerAddress != "" {
 		out.SetOwnerAddress(unique.OwnerAddress)
+		// Telegram's TL flags are independent: keep the Gramsrv profile in
+		// owner_id and add the wallet display name for admin-exported items
+		// (hosted by @relayer) so the client shows the wallet name too.
+		if host := tgPeer(unique.Host); host != nil {
+			out.SetOwnerID(host)
+		}
+		if unique.OwnerName != "" && unique.Host.Type == domain.PeerTypeUser && unique.Host.ID == domain.GiftRelayerUserID {
+			out.SetOwnerName(unique.OwnerName)
+		}
 	} else if owner := tgPeer(unique.Owner); owner != nil {
 		out.SetOwnerID(owner)
 	} else if unique.OwnerName != "" {

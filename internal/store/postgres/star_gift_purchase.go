@@ -119,6 +119,63 @@ func validateStarGiftPurchaseRecipient(ctx context.Context, tx pgx.Tx, to domain
 	return nil
 }
 
+// SettledStarGiftPurchase reports the purchase already committed for req.CommandKey.
+// It is the read half of the payment-command table that makes a bot-initiated
+// sendGift idempotent: PurchaseStarGift's own replay check demands the same form_id,
+// and a Bot API retry always mints a fresh form, so the retry would be reported as a
+// failure instead of the success it already achieved.
+//
+// found=false means the key is unused, so the caller must go through the normal
+// issue-and-purchase path. A committed command that disagrees with the request on
+// gift, recipient, upgrade or text returns ErrStarGiftIdempotencyConflict rather
+// than the other request's result: answering true would tell the caller its own,
+// different send succeeded.
+func (s *StarGiftLifecycleStore) SettledStarGiftPurchase(ctx context.Context, req domain.StarGiftPurchaseRequest) (domain.StarGiftPurchaseResult, bool, error) {
+	if s == nil || s.db == nil || req.BuyerUserID <= 0 || !validLifecyclePeer(req.To) ||
+		req.GiftID <= 0 || strings.TrimSpace(req.CommandKey) == "" {
+		return domain.StarGiftPurchaseResult{}, false, domain.ErrStarGiftInvalid
+	}
+	var giftID, savedID, balance, revisionID int64
+	var recipientType, message, entitiesJSON string
+	var recipientID int64
+	var hideName, includeUpgrade bool
+	err := s.db.QueryRow(ctx, `SELECT c.gift_id,c.recipient_peer_type,c.recipient_peer_id,c.saved_gift_id,c.balance_after,
+f.revision_id,f.hide_name,f.include_upgrade,f.message,f.message_entities::text
+FROM star_gift_purchase_commands c JOIN star_gift_purchase_forms f ON f.buyer_user_id=c.buyer_user_id AND f.form_id=c.form_id
+WHERE c.buyer_user_id=$1 AND c.command_key=$2`, req.BuyerUserID, req.CommandKey).
+		Scan(&giftID, &recipientType, &recipientID, &savedID, &balance, &revisionID, &hideName, &includeUpgrade, &message, &entitiesJSON)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.StarGiftPurchaseResult{}, false, nil
+	}
+	if err != nil {
+		return domain.StarGiftPurchaseResult{}, false, err
+	}
+	entities, err := decodeMessageEntities(entitiesJSON)
+	if err != nil {
+		return domain.StarGiftPurchaseResult{}, false, err
+	}
+	if giftID != req.GiftID || recipientType != string(req.To.Type) || recipientID != req.To.ID ||
+		hideName != req.HideName || includeUpgrade != req.IncludeUpgrade || message != req.Message || !slices.Equal(entities, req.MessageEntities) {
+		return domain.StarGiftPurchaseResult{}, false, domain.ErrStarGiftIdempotencyConflict
+	}
+	saved, found, err := savedStarGiftByID(ctx, s.db, savedID)
+	if err != nil {
+		return domain.StarGiftPurchaseResult{}, false, err
+	}
+	if !found {
+		return domain.StarGiftPurchaseResult{}, false, domain.ErrStarGiftInvalid
+	}
+	gift, found, err := NewStarGiftStore(s.db).CatalogRevision(ctx, revisionID)
+	if err != nil {
+		return domain.StarGiftPurchaseResult{}, false, err
+	}
+	if !found {
+		return domain.StarGiftPurchaseResult{}, false, domain.ErrStarGiftInvalid
+	}
+	return domain.StarGiftPurchaseResult{Gift: gift, Saved: saved,
+		Balance: domain.StarsBalance{UserID: req.BuyerUserID, Balance: balance}, Duplicate: true}, true, nil
+}
+
 func (s *StarGiftLifecycleStore) PurchaseStarGift(ctx context.Context, req domain.StarGiftPurchaseRequest) (domain.StarGiftPurchaseResult, error) {
 	req.CommandKey = strings.TrimSpace(req.CommandKey)
 	if s == nil || s.db == nil || req.BuyerUserID <= 0 || !validLifecyclePeer(req.To) || req.GiftID <= 0 ||
@@ -164,7 +221,7 @@ func (s *StarGiftLifecycleStore) PurchaseStarGift(ctx context.Context, req domai
 					Stars: gift.Stars, ConvertStars: saved.ConvertStars, Title: gift.Title, Sticker: &sticker,
 					Message: req.Message, MessageEntities: append([]domain.MessageEntity(nil), req.MessageEntities...),
 					FromUserID: req.BuyerUserID, PeerUserID: req.To.ID, To: req.To, NameHidden: req.HideName, Saved: true,
-					CanUpgrade: gift.UpgradeStars > 0, PrepaidUpgrade: saved.PrepaidUpgradeStars > 0,
+					CanUpgrade: gift.UpgradeStars >= 0 && gift.UpgradeIssued < gift.UpgradeTotal, PrepaidUpgrade: saved.PrepaidUpgradeStars > 0,
 					PrepaidUpgradeHash: saved.PrepaidUpgradeHash, UpgradePriceStars: gift.UpgradeStars,
 					UpgradeStars: saved.PrepaidUpgradeStars}}}
 			result.Gift, result.Saved, result.Balance = gift, saved, balance
@@ -222,7 +279,7 @@ func (s *StarGiftLifecycleStore) purchaseStarGiftToChannel(ctx context.Context, 
 			GiftID: gift.ID, Stars: gift.Stars, ConvertStars: saved.ConvertStars, Title: gift.Title,
 			Sticker: &sticker, Message: saved.Message, MessageEntities: append([]domain.MessageEntity(nil), saved.MessageEntities...),
 			FromUserID: req.BuyerUserID, PeerChannelID: req.To.ID,
-			SavedID: id, NameHidden: saved.NameHidden, Saved: true, CanUpgrade: gift.UpgradeStars > 0,
+			SavedID: id, NameHidden: saved.NameHidden, Saved: true, CanUpgrade: gift.UpgradeStars >= 0 && gift.UpgradeIssued < gift.UpgradeTotal,
 			PrepaidUpgrade: saved.PrepaidUpgradeStars > 0, PrepaidUpgradeHash: saved.PrepaidUpgradeHash,
 			UpgradePriceStars: gift.UpgradeStars, UpgradeStars: saved.PrepaidUpgradeStars,
 		}}
@@ -290,7 +347,7 @@ func (s *StarGiftLifecycleStore) prepareStarGiftPurchase(ctx context.Context, tx
 			prepayHash = base64.RawURLEncoding.EncodeToString(token[:])
 		}
 	}
-	if req.IncludeUpgrade && upgradePrice <= 0 {
+	if req.IncludeUpgrade && upgradePrice < 0 {
 		return domain.StarGift{}, domain.SavedStarGift{}, domain.StarsBalance{}, domain.ErrStarGiftCollectibleUnavailable
 	}
 	if gift.Stars+upgradePrice != req.ChargeStars {
@@ -329,6 +386,16 @@ last_sale_date=$2,updated_at=now() WHERE gift_id=$1`, gift.ID, req.Date); err !=
 	if err != nil {
 		return domain.StarGift{}, domain.SavedStarGift{}, domain.StarsBalance{}, err
 	}
+	// Gifts sent by a bot do not take part in "convert back to Stars": the catalog's ConvertStars is a
+	// refund allowance for ordinary user buyers, whereas the bot's funds are the wallet balance it
+	// earned from invoicing. Copying it would let the receiving peer redeem the Stars the bot spent
+	// straight back to their own balance, effectively opening a withdrawal path into the wallet.
+	// Here it is zeroed by payer identity: peer_star_gifts.convert_stars is 0, so the client does not
+	// show the convert button and ConvertStarGift only takes the amount==0 pure-archive branch, producing no Credit.
+	convertStars := gift.ConvertStars
+	if req.BuyerIsBot {
+		convertStars = 0
+	}
 	saved := domain.SavedStarGift{Owner: req.To, FromUserID: req.BuyerUserID, GiftID: gift.ID, RevisionID: gift.RevisionID,
 		Date: req.Date, NameHidden: req.HideName, ConvertStars: gift.ConvertStars, PrepaidUpgradeStars: upgradePrice,
 		PrepaidUpgradeHash: prepayHash, Message: req.Message,
@@ -350,17 +417,18 @@ WHERE c.gift_id=$1 AND c.active_revision_id=r.id AND r.limited AND NOT r.sold_ou
 
 func (s *StarGiftLifecycleStore) insertStarGiftPurchaseCommand(ctx context.Context, tx pgx.Tx, req domain.StarGiftPurchaseRequest, savedID, charge, balance int64) error {
 	_, err := tx.Exec(ctx, `INSERT INTO star_gift_purchase_commands(buyer_user_id,command_key,gift_id,recipient_peer_type,
-recipient_peer_id,saved_gift_id,form_id,charge_stars,balance_after,created_at)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, req.BuyerUserID, req.CommandKey, req.GiftID, string(req.To.Type), req.To.ID,
-		savedID, req.FormID, charge, balance, req.Date)
+recipient_peer_id,saved_gift_id,form_id,charge_stars,balance_after,created_at,include_upgrade)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, req.BuyerUserID, req.CommandKey, req.GiftID, string(req.To.Type), req.To.ID,
+		savedID, req.FormID, charge, balance, req.Date, req.IncludeUpgrade)
 	return err
 }
 func (s *StarGiftLifecycleStore) loadStarGiftPurchaseReplay(ctx context.Context, req domain.StarGiftPurchaseRequest, sent domain.SendPrivateTextResult) (domain.StarGiftPurchaseResult, bool, error) {
 	var giftID, recipientID, savedID, formID, charge, balance int64
 	var recipientType string
-	err := s.db.QueryRow(ctx, `SELECT gift_id,recipient_peer_type,recipient_peer_id,saved_gift_id,form_id,charge_stars,balance_after
+	var includeUpgrade bool
+	err := s.db.QueryRow(ctx, `SELECT gift_id,recipient_peer_type,recipient_peer_id,saved_gift_id,form_id,charge_stars,balance_after,include_upgrade
 FROM star_gift_purchase_commands WHERE buyer_user_id=$1 AND command_key=$2`, req.BuyerUserID, req.CommandKey).
-		Scan(&giftID, &recipientType, &recipientID, &savedID, &formID, &charge, &balance)
+		Scan(&giftID, &recipientType, &recipientID, &savedID, &formID, &charge, &balance, &includeUpgrade)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.StarGiftPurchaseResult{}, false, nil
 	}
@@ -376,7 +444,7 @@ FROM star_gift_purchase_commands WHERE buyer_user_id=$1 AND command_key=$2`, req
 	}
 	if saved.Owner != req.To || saved.GiftID != req.GiftID || saved.NameHidden != req.HideName || saved.Message != req.Message ||
 		!slices.Equal(saved.MessageEntities, req.MessageEntities) ||
-		(saved.PrepaidUpgradeStars > 0) != req.IncludeUpgrade {
+		includeUpgrade != req.IncludeUpgrade {
 		return domain.StarGiftPurchaseResult{}, false, domain.ErrStarGiftInvalid
 	}
 	gift, found, err := NewStarGiftStore(s.db).CatalogRevision(ctx, saved.RevisionID)
@@ -408,4 +476,56 @@ func starGiftPurchaseFingerprint(req domain.StarGiftPurchaseRequest) [32]byte {
 	entitiesJSON, _ := encodeMessageEntities(req.MessageEntities)
 	return sha256.Sum256([]byte(fmt.Sprintf("telesrv:star-gift-purchase:v2:%d:%s:%d:%d:%t:%t:%s:%s",
 		req.BuyerUserID, req.To.Type, req.To.ID, req.GiftID, req.IncludeUpgrade, req.HideName, req.Message, entitiesJSON)))
+}
+
+func (s *StarGiftLifecycleStore) debitStarGiftPurchase(ctx context.Context, tx pgx.Tx, req domain.StarGiftPurchaseRequest, charge int64) (domain.StarsBalance, error) {
+	if req.BuyerIsBot {
+		balance, err := debitBotStarsWallet(ctx, tx, req.BuyerUserID, charge, domain.StarsReasonBotSpend, req.To, req.Date)
+		if err != nil {
+			return domain.StarsBalance{}, err
+		}
+		// Granted is a personal-ledger concept (the starting-grant top-up); a bot
+		// wallet has no such grant, so it stays false rather than inventing one.
+		return domain.StarsBalance{UserID: req.BuyerUserID, Balance: balance}, nil
+	}
+	return s.debitLifecycleAmount(ctx, tx, req.BuyerUserID,
+		domain.StarGiftAmount{Currency: domain.StarGiftCurrencyStars, Amount: charge}, domain.StarsReasonGift,
+		req.To, req.Date, "Star gift")
+}
+
+func debitBotStarsWallet(ctx context.Context, tx pgx.Tx, botUserID, amount int64,
+	reason domain.StarsTransactionReason, peer domain.Peer, date int) (int64, error) {
+	var balance int64
+	if err := tx.QueryRow(ctx, `SELECT balance FROM bot_stars_balances WHERE bot_user_id=$1 FOR UPDATE`,
+		botUserID).Scan(&balance); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			// A wallet that was never credited is an empty wallet, not a broken one.
+			return 0, domain.ErrStarsInsufficient
+		}
+		return 0, err
+	}
+	if balance < amount {
+		return 0, domain.ErrStarsInsufficient
+	}
+	balance -= amount
+	if _, err := tx.Exec(ctx, `UPDATE bot_stars_balances SET balance=$2,updated_at=now() WHERE bot_user_id=$1`,
+		botUserID, balance); err != nil {
+		return 0, err
+	}
+	// actor_user_id is the bot itself: there is no separate spending principal, and
+	// the wallet CHECK requires a positive actor. peer is the gift recipient.
+	//
+	// Unlike stars_transactions, the wallet columns are NOT NULL, so an absent peer
+	// is written as the empty pair rather than NULL.
+	peerType, peerID := "", int64(0)
+	if validLifecyclePeer(peer) {
+		peerType, peerID = string(peer.Type), peer.ID
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO bot_stars_transactions
+(bot_user_id,actor_user_id,amount,reason,peer_type,peer_id,invoice_key,date)
+VALUES($1,$2,$3,$4,$5,$6,NULL,$7)`,
+		botUserID, botUserID, -amount, string(reason), peerType, peerID, date); err != nil {
+		return 0, err
+	}
+	return balance, nil
 }

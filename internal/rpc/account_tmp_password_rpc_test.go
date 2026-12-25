@@ -6,15 +6,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/owpengram/owpengram-td/tg"
-	"github.com/owpengram/owpengram-td/tgerr"
-	"github.com/owpengram/owpengram-td/tlprofile"
+	"github.com/iamxvbaba/td/tg"
+	"github.com/iamxvbaba/td/tgerr"
+	"github.com/iamxvbaba/td/tlprofile"
 	"go.uber.org/zap/zaptest"
 
-	appusers "telesrv/internal/app/users"
 	"telesrv/internal/domain"
 	"telesrv/internal/store"
-	"telesrv/internal/store/memory"
 )
 
 type tmpPasswordRPCAccount struct {
@@ -88,8 +86,8 @@ func TestAccountGetTmpPasswordErrors(t *testing.T) {
 	}
 
 	account := &tmpPasswordRPCAccount{}
-	r := New(Config{}, Deps{Account: account, Users: appusers.NewService(memory.NewUserStore())}, zaptest.NewLogger(t), fixedClock{now: now})
-	user := domain.User{ID: 4242}
+	r, user, _, _ := starGiftTestRouter(t)
+	r.deps.Account = account
 	request := &tg.AccountGetTmpPasswordRequest{Password: &tg.InputCheckPasswordEmpty{}, Period: 600}
 	if _, err := r.onAccountGetTmpPassword(WithUserID(context.Background(), user.ID), request); !tgerr.Is(err, "AUTH_KEY_UNREGISTERED") {
 		t.Fatalf("no auth key err = %v, want AUTH_KEY_UNREGISTERED", err)
@@ -108,7 +106,7 @@ func TestAccountGetTmpPasswordErrors(t *testing.T) {
 func TestAccountGetTmpPasswordExactLayerAdmission(t *testing.T) {
 	r := New(Config{}, Deps{}, zaptest.NewLogger(t), fixedClock{now: time.Unix(1_800_000_000, 0)})
 	request := &tg.AccountGetTmpPasswordRequest{Password: &tg.InputCheckPasswordEmpty{}, Period: 600}
-	for profile := tlprofile.Profile225; profile <= tlprofile.Profile232; profile++ {
+	for profile := tlprofile.Profile225; profile <= tlprofile.ProfileCanonical; profile++ {
 		wire := encodeExactLayerRPC(t, profile, request)
 		admitted, err := r.AdmitLayer(profile, &wire, tlprofile.Limits{})
 		if err != nil {

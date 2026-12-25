@@ -76,6 +76,28 @@ func (q *Queries) CanBotSendMessage(ctx context.Context, arg CanBotSendMessagePa
 	return exists, err
 }
 
+const countBotCommandScopes = `-- name: CountBotCommandScopes :one
+SELECT count(*)::int FROM bot_command_scopes WHERE bot_user_id = $1
+`
+
+func (q *Queries) CountBotCommandScopes(ctx context.Context, botUserID int64) (int32, error) {
+	row := q.db.QueryRow(ctx, countBotCommandScopes, botUserID)
+	var column_1 int32
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const countBotMenuButtonOverrides = `-- name: CountBotMenuButtonOverrides :one
+SELECT count(*)::int FROM bot_menu_button_overrides WHERE bot_user_id = $1
+`
+
+func (q *Queries) CountBotMenuButtonOverrides(ctx context.Context, botUserID int64) (int32, error) {
+	row := q.db.QueryRow(ctx, countBotMenuButtonOverrides, botUserID)
+	var column_1 int32
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const countBotsByOwner = `-- name: CountBotsByOwner :one
 SELECT COUNT(*) FROM bots WHERE owner_user_id = $1 AND bot_user_id <> owner_user_id
 `
@@ -101,8 +123,42 @@ func (q *Queries) DeleteBotChatState(ctx context.Context, arg DeleteBotChatState
 	return err
 }
 
+const deleteBotCommandScopeRow = `-- name: DeleteBotCommandScopeRow :execrows
+DELETE FROM bot_command_scopes
+WHERE bot_user_id = $1
+  AND scope_type = $2
+  AND peer_type = $3
+  AND peer_id = $4
+  AND viewer_user_id = $5
+  AND lang_code = $6
+`
+
+type DeleteBotCommandScopeRowParams struct {
+	BotUserID    int64
+	ScopeType    string
+	PeerType     string
+	PeerID       int64
+	ViewerUserID int64
+	LangCode     string
+}
+
+func (q *Queries) DeleteBotCommandScopeRow(ctx context.Context, arg DeleteBotCommandScopeRowParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteBotCommandScopeRow,
+		arg.BotUserID,
+		arg.ScopeType,
+		arg.PeerType,
+		arg.PeerID,
+		arg.ViewerUserID,
+		arg.LangCode,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const getBot = `-- name: GetBot :one
-SELECT bot_user_id, owner_user_id, token_secret, description, commands, bot_chat_history, bot_nochats, inline_placeholder, created_at, updated_at, menu_button_type, menu_button_text, menu_button_url, bot_inline_geo FROM bots WHERE bot_user_id = $1
+SELECT bot_user_id, owner_user_id, token_secret, description, commands, bot_chat_history, bot_nochats, inline_placeholder, created_at, updated_at, menu_button_type, menu_button_text, menu_button_url, bot_inline_geo, inline_mode, inline_feedback, bot_business, bot_can_manage_bots, bot_guestchat, bot_guard, bot_forum_view, bot_forum_can_manage_topics, bot_forum_sidebar, bot_to_bot_communication_mode, callback_mode FROM bots WHERE bot_user_id = $1
 `
 
 func (q *Queries) GetBot(ctx context.Context, botUserID int64) (Bot, error) {
@@ -123,6 +179,17 @@ func (q *Queries) GetBot(ctx context.Context, botUserID int64) (Bot, error) {
 		&i.MenuButtonText,
 		&i.MenuButtonUrl,
 		&i.BotInlineGeo,
+		&i.InlineMode,
+		&i.InlineFeedback,
+		&i.BotBusiness,
+		&i.BotCanManageBots,
+		&i.BotGuestchat,
+		&i.BotGuard,
+		&i.BotForumView,
+		&i.BotForumCanManageTopics,
+		&i.BotForumSidebar,
+		&i.BotToBotCommunicationMode,
+		&i.CallbackMode,
 	)
 	return i, err
 }
@@ -148,6 +215,64 @@ func (q *Queries) GetBotChatState(ctx context.Context, arg GetBotChatStateParams
 	return i, err
 }
 
+const getBotCommandScopeRow = `-- name: GetBotCommandScopeRow :one
+SELECT commands
+FROM bot_command_scopes
+WHERE bot_user_id = $1
+  AND scope_type = $2
+  AND peer_type = $3
+  AND peer_id = $4
+  AND viewer_user_id = $5
+  AND lang_code = $6
+`
+
+type GetBotCommandScopeRowParams struct {
+	BotUserID    int64
+	ScopeType    string
+	PeerType     string
+	PeerID       int64
+	ViewerUserID int64
+	LangCode     string
+}
+
+func (q *Queries) GetBotCommandScopeRow(ctx context.Context, arg GetBotCommandScopeRowParams) ([]byte, error) {
+	row := q.db.QueryRow(ctx, getBotCommandScopeRow,
+		arg.BotUserID,
+		arg.ScopeType,
+		arg.PeerType,
+		arg.PeerID,
+		arg.ViewerUserID,
+		arg.LangCode,
+	)
+	var commands []byte
+	err := row.Scan(&commands)
+	return commands, err
+}
+
+const getBotMenuButtonOverrideRow = `-- name: GetBotMenuButtonOverrideRow :one
+SELECT menu_button_type, menu_button_text, menu_button_url
+FROM bot_menu_button_overrides
+WHERE bot_user_id = $1 AND user_id = $2
+`
+
+type GetBotMenuButtonOverrideRowParams struct {
+	BotUserID int64
+	UserID    int64
+}
+
+type GetBotMenuButtonOverrideRowRow struct {
+	MenuButtonType int16
+	MenuButtonText string
+	MenuButtonUrl  string
+}
+
+func (q *Queries) GetBotMenuButtonOverrideRow(ctx context.Context, arg GetBotMenuButtonOverrideRowParams) (GetBotMenuButtonOverrideRowRow, error) {
+	row := q.db.QueryRow(ctx, getBotMenuButtonOverrideRow, arg.BotUserID, arg.UserID)
+	var i GetBotMenuButtonOverrideRowRow
+	err := row.Scan(&i.MenuButtonType, &i.MenuButtonText, &i.MenuButtonUrl)
+	return i, err
+}
+
 const insertBot = `-- name: InsertBot :exec
 INSERT INTO bots (bot_user_id, owner_user_id, token_secret)
 VALUES ($1, $2, $3)
@@ -167,7 +292,7 @@ func (q *Queries) InsertBot(ctx context.Context, arg InsertBotParams) error {
 const insertBotUser = `-- name: InsertBotUser :one
 INSERT INTO users (access_hash, phone, first_name, last_name, username, country_code, is_bot, bot_info_version)
 VALUES ($1, '', $2, '', $3, '', TRUE, 1)
-RETURNING id, access_hash, phone, first_name, last_name, username, country_code, created_at, updated_at, verified, support, about, last_seen_at, default_history_ttl_period, is_bot, bot_info_version, premium_expires_at, emoji_status_document_id, emoji_status_until, color_set, color, color_background_emoji_id, profile_color_set, profile_color, profile_color_background_emoji_id, birthday_day, birthday_month, birthday_year, personal_channel_id, signup_email, deleted_at, deletion_source, deletion_reason, account_delete_at, emoji_status_collectible_id, emoji_status_collectible, linked_community_id, scam, fake
+RETURNING id, access_hash, phone, first_name, last_name, username, country_code, created_at, updated_at, verified, support, about, last_seen_at, default_history_ttl_period, is_bot, bot_info_version, premium_expires_at, emoji_status_document_id, emoji_status_until, color_set, color, color_background_emoji_id, profile_color_set, profile_color, profile_color_background_emoji_id, birthday_day, birthday_month, birthday_year, personal_channel_id, deleted_at, deletion_source, deletion_reason, account_delete_at, emoji_status_collectible_id, emoji_status_collectible, linked_community_id, scam, fake, premium_updated_at, color_collectible, language_code
 `
 
 type InsertBotUserParams struct {
@@ -219,16 +344,20 @@ func (q *Queries) InsertBotUser(ctx context.Context, arg InsertBotUserParams) (U
 		&i.LinkedCommunityID,
 		&i.Scam,
 		&i.Fake,
+		&i.PremiumUpdatedAt,
+		&i.ColorCollectible,
+		&i.LanguageCode,
 	)
 	return i, err
 }
 
 const listBotsByOwner = `-- name: ListBotsByOwner :many
-SELECT bot_user_id, owner_user_id, token_secret, description, commands, bot_chat_history, bot_nochats, inline_placeholder, created_at, updated_at, menu_button_type, menu_button_text, menu_button_url, bot_inline_geo FROM bots WHERE owner_user_id = $1 AND bot_user_id <> owner_user_id ORDER BY bot_user_id
+SELECT bot_user_id, owner_user_id, token_secret, description, commands, bot_chat_history, bot_nochats, inline_placeholder, created_at, updated_at, menu_button_type, menu_button_text, menu_button_url, bot_inline_geo, inline_mode, inline_feedback, bot_business, bot_can_manage_bots, bot_guestchat, bot_guard, bot_forum_view, bot_forum_can_manage_topics, bot_forum_sidebar, bot_to_bot_communication_mode, callback_mode FROM bots WHERE owner_user_id = $1 AND bot_user_id <> owner_user_id ORDER BY bot_user_id
 `
 
-// 排除 self-owner 种子行（内置 BotFather 自有），与 memory 实现一致：/mybots 与
-// 创建上限只统计用户经 /newbot 创建的 bot。
+// Exclude the self-owner seed row (owned by the built-in BotFather), consistent
+// with the memory implementation: /mybots and the creation cap count only bots
+// users created via /newbot.
 func (q *Queries) ListBotsByOwner(ctx context.Context, ownerUserID int64) ([]Bot, error) {
 	rows, err := q.db.Query(ctx, listBotsByOwner, ownerUserID)
 	if err != nil {
@@ -253,6 +382,17 @@ func (q *Queries) ListBotsByOwner(ctx context.Context, ownerUserID int64) ([]Bot
 			&i.MenuButtonText,
 			&i.MenuButtonUrl,
 			&i.BotInlineGeo,
+			&i.InlineMode,
+			&i.InlineFeedback,
+			&i.BotBusiness,
+			&i.BotCanManageBots,
+			&i.BotGuestchat,
+			&i.BotGuard,
+			&i.BotForumView,
+			&i.BotForumCanManageTopics,
+			&i.BotForumSidebar,
+			&i.BotToBotCommunicationMode,
+			&i.CallbackMode,
 		); err != nil {
 			return nil, err
 		}
@@ -407,12 +547,78 @@ type UpdateBotProfileFieldsParams struct {
 	About     *string
 }
 
-// 部分更新 bot 的 users 行（setBotInfo 的 name/about）；NULL 参数表示不动该字段。
+// Partially update a bot's users row (setBotInfo's name/about); a NULL parameter means leave that field unchanged.
 func (q *Queries) UpdateBotProfileFields(ctx context.Context, arg UpdateBotProfileFieldsParams) (int32, error) {
 	row := q.db.QueryRow(ctx, updateBotProfileFields, arg.ID, arg.FirstName, arg.About)
 	var bot_info_version int32
 	err := row.Scan(&bot_info_version)
 	return bot_info_version, err
+}
+
+const updateBotSettingsRow = `-- name: UpdateBotSettingsRow :execrows
+UPDATE bots
+SET inline_mode = COALESCE($2, inline_mode),
+    inline_placeholder = COALESCE($3, inline_placeholder),
+    bot_inline_geo = COALESCE($4, bot_inline_geo),
+    inline_feedback = COALESCE($5, inline_feedback),
+    bot_nochats = COALESCE($6, bot_nochats),
+    bot_chat_history = COALESCE($7, bot_chat_history),
+    bot_business = COALESCE($8, bot_business),
+    bot_can_manage_bots = COALESCE($9, bot_can_manage_bots),
+    bot_guestchat = COALESCE($10, bot_guestchat),
+    bot_guard = COALESCE($11, bot_guard),
+    bot_forum_view = COALESCE($12, bot_forum_view),
+    bot_forum_can_manage_topics = COALESCE($13, bot_forum_can_manage_topics),
+    bot_forum_sidebar = COALESCE($14, bot_forum_sidebar),
+    bot_to_bot_communication_mode = COALESCE($15, bot_to_bot_communication_mode),
+    callback_mode = COALESCE($16, callback_mode),
+    updated_at = now()
+WHERE bot_user_id = $1
+`
+
+type UpdateBotSettingsRowParams struct {
+	BotUserID                 int64
+	InlineMode                *bool
+	InlinePlaceholder         *string
+	BotInlineGeo              *bool
+	InlineFeedback            *int32
+	BotNochats                *bool
+	BotChatHistory            *bool
+	BotBusiness               *bool
+	BotCanManageBots          *bool
+	BotGuestchat              *bool
+	BotGuard                  *bool
+	BotForumView              *bool
+	BotForumCanManageTopics   *bool
+	BotForumSidebar           *bool
+	BotToBotCommunicationMode *bool
+	CallbackMode              *string
+}
+
+// Partial bots.setBotSettings update: a NULL narg leaves that setting untouched.
+func (q *Queries) UpdateBotSettingsRow(ctx context.Context, arg UpdateBotSettingsRowParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateBotSettingsRow,
+		arg.BotUserID,
+		arg.InlineMode,
+		arg.InlinePlaceholder,
+		arg.BotInlineGeo,
+		arg.InlineFeedback,
+		arg.BotNochats,
+		arg.BotChatHistory,
+		arg.BotBusiness,
+		arg.BotCanManageBots,
+		arg.BotGuestchat,
+		arg.BotGuard,
+		arg.BotForumView,
+		arg.BotForumCanManageTopics,
+		arg.BotForumSidebar,
+		arg.BotToBotCommunicationMode,
+		arg.CallbackMode,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const updateBotTokenSecret = `-- name: UpdateBotTokenSecret :execrows
@@ -447,4 +653,73 @@ type UpsertBotChatStateParams struct {
 func (q *Queries) UpsertBotChatState(ctx context.Context, arg UpsertBotChatStateParams) error {
 	_, err := q.db.Exec(ctx, upsertBotChatState, arg.BotUserID, arg.UserID, arg.State)
 	return err
+}
+
+const upsertBotCommandScopeRow = `-- name: UpsertBotCommandScopeRow :execrows
+INSERT INTO bot_command_scopes (
+    bot_user_id, scope_type, peer_type, peer_id, viewer_user_id, lang_code, commands, updated_at
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+ON CONFLICT (bot_user_id, scope_type, peer_type, peer_id, viewer_user_id, lang_code)
+DO UPDATE SET commands = EXCLUDED.commands, updated_at = now()
+`
+
+type UpsertBotCommandScopeRowParams struct {
+	BotUserID    int64
+	ScopeType    string
+	PeerType     string
+	PeerID       int64
+	ViewerUserID int64
+	LangCode     string
+	Commands     []byte
+}
+
+func (q *Queries) UpsertBotCommandScopeRow(ctx context.Context, arg UpsertBotCommandScopeRowParams) (int64, error) {
+	result, err := q.db.Exec(ctx, upsertBotCommandScopeRow,
+		arg.BotUserID,
+		arg.ScopeType,
+		arg.PeerType,
+		arg.PeerID,
+		arg.ViewerUserID,
+		arg.LangCode,
+		arg.Commands,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const upsertBotMenuButtonOverrideRow = `-- name: UpsertBotMenuButtonOverrideRow :execrows
+INSERT INTO bot_menu_button_overrides (
+    bot_user_id, user_id, menu_button_type, menu_button_text, menu_button_url, updated_at
+)
+VALUES ($1, $2, $3, $4, $5, now())
+ON CONFLICT (bot_user_id, user_id) DO UPDATE SET
+    menu_button_type = EXCLUDED.menu_button_type,
+    menu_button_text = EXCLUDED.menu_button_text,
+    menu_button_url = EXCLUDED.menu_button_url,
+    updated_at = now()
+`
+
+type UpsertBotMenuButtonOverrideRowParams struct {
+	BotUserID      int64
+	UserID         int64
+	MenuButtonType int16
+	MenuButtonText string
+	MenuButtonUrl  string
+}
+
+func (q *Queries) UpsertBotMenuButtonOverrideRow(ctx context.Context, arg UpsertBotMenuButtonOverrideRowParams) (int64, error) {
+	result, err := q.db.Exec(ctx, upsertBotMenuButtonOverrideRow,
+		arg.BotUserID,
+		arg.UserID,
+		arg.MenuButtonType,
+		arg.MenuButtonText,
+		arg.MenuButtonUrl,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

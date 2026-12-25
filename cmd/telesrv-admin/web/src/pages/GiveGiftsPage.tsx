@@ -1,18 +1,18 @@
-import { Gift, RefreshCw, Search } from "lucide-react";
+import { ArrowsRotateRight, Gift, Magnifier } from "@gravity-ui/icons";
 import { useEffect, useMemo, useState } from "react";
 import { api, errorMessage } from "../api";
 import { StaticLottie } from "../components/StaticLottie";
-import { Alert, Badge, PageFrame } from "../components/ui";
-import { useI18n } from "../i18n";
-import type { Navigate } from "../routing";
-import type { StarGiftRow } from "../types";
+import { Alert, PageFrame } from "../components/ui";
+import type { StarGiftCatalogRow } from "../types";
 import { GiveGiftForm } from "./GiveGiftForm";
 
-export function GiveGiftsPage({ navigate }: { navigate: Navigate }) {
-  const { t } = useI18n();
-  const [gifts, setGifts] = useState<StarGiftRow[]>([]);
+// Give Gifts: pick a catalog gift from the grid on the left, send it on the
+// right. Delivery is free and comes from the system account (777000).
+export function GiveGiftsPage() {
+  const [gifts, setGifts] = useState<StarGiftCatalogRow[]>([]);
   const [query, setQuery] = useState("");
-  const [selected, setSelected] = useState<StarGiftRow | null>(null);
+  const [showDisabled, setShowDisabled] = useState(false);
+  const [selected, setSelected] = useState<StarGiftCatalogRow | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -30,53 +30,71 @@ export function GiveGiftsPage({ navigate }: { navigate: Navigate }) {
     }
   }
 
-  useEffect(() => { void load(); }, []);
+  useEffect(() => {
+    void load();
+  }, []);
 
+  const disabledCount = gifts.filter((g) => !g.Enabled).length;
   const visible = useMemo(() => {
-    const normalized = query.trim().toLowerCase();
-    if (!normalized) return gifts;
-    return gifts.filter((gift) =>
-      String(gift.GiftID).includes(normalized) || gift.Title.toLowerCase().includes(normalized)
+    const needle = query.trim().toLowerCase();
+    return gifts.filter(
+      (gift) =>
+        (showDisabled || gift.Enabled) &&
+        (!needle || String(gift.GiftID).includes(needle) || gift.Title.toLowerCase().includes(needle))
     );
-  }, [gifts, query]);
+  }, [gifts, query, showDisabled]);
 
   return (
     <PageFrame title={t("giveGifts.pageTitle")} eyebrow={t("giveGifts.eyebrow")} actions={
       <button className="btn" type="button" onClick={() => load()} disabled={busy}><RefreshCw size={15} /> {t("common.refresh")}</button>
     }>
       {error && <Alert>{error}</Alert>}
-      <p className="give-gift-upgrade-note">{t("giveGifts.hint")}</p>
-      <div className="give-gift-layout">
-        <section className="give-gift-picker">
-          <div className="give-gift-picker-head">
-            <label className="searchbox"><Search size={15} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("giveGifts.searchPlaceholder")} /></label>
-            <span className="gift-list-summary">{t("gifts.listSummary", { shown: visible.length, total: gifts.length })}</span>
+      <div className="give-layout">
+        <section className="give-shelf">
+          <div className="give-shelf-head">
+            <label className="searchbox">
+              <Magnifier />
+              <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder={"Search gifts"} aria-label={"Search gifts"} />
+            </label>
+            {disabledCount > 0 && (
+              <label className="give-shelf-toggle">
+                <input type="checkbox" checked={showDisabled} onChange={(event) => setShowDisabled(event.target.checked)} />
+                {`Show disabled (${disabledCount})`}
+              </label>
+            )}
           </div>
-          <div className="give-gift-picker-list" role="listbox" aria-label={t("giveGifts.pickGift")}>
+          <div className="give-shelf-grid" role="listbox" aria-label={"Select a gift"}>
             {visible.map((gift) => {
               const active = selected?.GiftID === gift.GiftID;
               return (
-                <button key={gift.GiftID} type="button" role="option" aria-selected={active}
-                  className={`give-gift-option ${active ? "selected" : ""} ${gift.Enabled ? "" : "gift-row-disabled"}`}
-                  onClick={() => setSelected(gift)}>
-                  <StaticLottie className="give-gift-thumb" cacheKey={`${gift.GiftID}:${gift.Revision}`} loader={() => api.giftAnimation(gift.GiftID)} />
-                  <span className="give-gift-option-info">
-                    <strong>{gift.Title || `Gift #${gift.GiftID}`}</strong>
-                    <span className="mono">#{gift.GiftID}</span>
-                  </span>
-                  <span className="give-gift-option-price">
-                    {gift.Enabled ? <Badge>⭐ {gift.Stars}</Badge> : <Badge tone="neutral">{t("common.disabled")}</Badge>}
-                  </span>
+                <button
+                  key={gift.GiftID}
+                  type="button"
+                  role="option"
+                  aria-selected={active}
+                  className={`give-tile ${active ? "active" : ""} ${gift.Enabled ? "" : "disabled"}`}
+                  onClick={() => setSelected(gift)}
+                  title={gift.Title}
+                >
+                  <StaticLottie className="give-tile-art" cacheKey={`${gift.GiftID}:${gift.Revision}`} loader={() => api.giftAnimation(gift.GiftID)} />
+                  <span className="give-tile-title">{gift.Title || `Gift #${gift.GiftID}`}</span>
+                  <span className="give-tile-price">{gift.Enabled ? `★ ${Number(gift.Stars).toLocaleString()}` : "Disabled"}</span>
                 </button>
               );
             })}
-            {visible.length === 0 && !busy && <div className="official-gift-empty">{t("common.noResults")}</div>}
+            {visible.length === 0 && !busy && <div className="give-shelf-empty">{"No gifts match."}</div>}
           </div>
+          <div className="give-shelf-foot">{`${visible.length} of ${gifts.length} gifts`}</div>
         </section>
-        <section className="give-gift-panel">
-          {selected
-            ? <GiveGiftForm key={selected.GiftID} gift={selected} onDone={() => void load()} />
-            : <div className="give-gift-empty-panel"><Gift size={26} /><p>{t("giveGifts.selectPrompt")}</p></div>}
+        <section className="give-panel">
+          {selected ? (
+            <GiveGiftForm key={selected.GiftID} gift={selected} onDone={() => void load()} />
+          ) : (
+            <div className="give-panel-empty">
+              <Gift width={28} height={28} />
+              <p>{"Pick a gift on the left to send it."}</p>
+            </div>
+          )}
         </section>
       </div>
     </PageFrame>
