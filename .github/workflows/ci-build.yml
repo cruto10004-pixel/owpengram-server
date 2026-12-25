@@ -1,0 +1,27 @@
+# GitHub Actions workflow (YAML)
+name: ci-build
+on:
+  push:
+    branches: [gramsrv-base]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GOFLAGS: -mod=mod
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: build admin
+        run: go build -gcflags=-e ./cmd/telesrv-admin
+      - name: build all
+        if: ${{ !cancelled() }}
+        run: go build -gcflags=-e ./...
+      - name: test admin
+        if: ${{ !cancelled() }}
+        run: go test ./cmd/telesrv-admin/... ./internal/admin/... ./internal/adminapi/...
