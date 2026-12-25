@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/tg"
 
 	"telesrv/internal/domain"
 )
@@ -302,7 +302,7 @@ func TestSendMessageHighlightsConfiguredAppLink(t *testing.T) {
 	ctx := context.Background()
 	r, owner, friend := newMediaTestRouter(t)
 	r.deps.Files.(*fakeFiles).webPagePreviewOn = true
-	message := "👍 owpg://resolve?domain=Alice"
+	message := "👍 telesrv://resolve?domain=Alice"
 
 	updates, err := r.onMessagesSendMessage(WithUserID(ctx, owner.ID), &tg.MessagesSendMessageRequest{
 		Peer:     &tg.InputPeerUser{UserID: friend.ID, AccessHash: friend.AccessHash},
@@ -317,7 +317,7 @@ func TestSendMessageHighlightsConfiguredAppLink(t *testing.T) {
 		t.Fatalf("custom app-link media = %T, want nil", msg.Media)
 	}
 	for _, entity := range msg.Entities {
-		if url, ok := entity.(*tg.MessageEntityURL); ok && url.Offset == 3 && url.Length == utf16CodeUnitLen("owpg://resolve?domain=Alice") {
+		if url, ok := entity.(*tg.MessageEntityURL); ok && url.Offset == 3 && url.Length == utf16CodeUnitLen("telesrv://resolve?domain=Alice") {
 			return
 		}
 	}
@@ -329,7 +329,7 @@ func TestSendMessageHighlightsConfiguredAppLink(t *testing.T) {
 func TestSendMessageFillsCustomLinkBesideClientHTTPEntity(t *testing.T) {
 	ctx := context.Background()
 	r, owner, friend := newMediaTestRouter(t)
-	message := "https://x owpg://resolve?domain=Alice"
+	message := "https://x telesrv://resolve?domain=Alice"
 
 	updates, err := r.onMessagesSendMessage(WithUserID(ctx, owner.ID), &tg.MessagesSendMessageRequest{
 		Peer:     &tg.InputPeerUser{UserID: friend.ID, AccessHash: friend.AccessHash},
@@ -345,7 +345,7 @@ func TestSendMessageFillsCustomLinkBesideClientHTTPEntity(t *testing.T) {
 		t.Fatalf("message entities = %+v, want client HTTP plus server app-link", msg.Entities)
 	}
 	custom, ok := msg.Entities[1].(*tg.MessageEntityURL)
-	if !ok || custom.Offset != utf16CodeUnitLen("https://x ") || custom.Length != utf16CodeUnitLen("owpg://resolve?domain=Alice") {
+	if !ok || custom.Offset != utf16CodeUnitLen("https://x ") || custom.Length != utf16CodeUnitLen("telesrv://resolve?domain=Alice") {
 		t.Fatalf("custom entity = %#v", msg.Entities[1])
 	}
 }
@@ -356,7 +356,7 @@ func TestAutoEntityDerivationDoesNotMutateSendRequests(t *testing.T) {
 		r, owner, friend := newMediaTestRouter(t)
 		req := &tg.MessagesSendMessageRequest{
 			Peer:     &tg.InputPeerUser{UserID: friend.ID, AccessHash: friend.AccessHash},
-			Message:  "owpg://resolve?domain=Alice",
+			Message:  "telesrv://resolve?domain=Alice",
 			RandomID: 5304,
 		}
 		first, err := r.onMessagesSendMessage(WithUserID(ctx, owner.ID), req)
@@ -380,7 +380,7 @@ func TestAutoEntityDerivationDoesNotMutateSendRequests(t *testing.T) {
 		req := &tg.MessagesSendMediaRequest{
 			Peer:     &tg.InputPeerUser{UserID: friend.ID, AccessHash: friend.AccessHash},
 			Media:    &tg.InputMediaContact{PhoneNumber: "+15550005305", FirstName: "Alice"},
-			Message:  "owpg://resolve?domain=Alice",
+			Message:  "telesrv://resolve?domain=Alice",
 			RandomID: 5305,
 		}
 		first, err := r.onMessagesSendMedia(WithUserID(ctx, owner.ID), req)

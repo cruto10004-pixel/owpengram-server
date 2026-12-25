@@ -36,11 +36,6 @@ const (
 	UpdateEventPinnedDialogs    UpdateEventType = "pinned_dialogs"
 	UpdateEventDialogUnreadMark UpdateEventType = "dialog_unread_mark"
 	UpdateEventPeerSettings     UpdateEventType = "peer_settings"
-	// UpdateEventNotifySettings 映射 updateNotifySettings（静音/预览等设置变化）。历史上
-	// account.updateNotifySettings 只走 best-effort 推送，对方另一台离线设备错过就永远
-	// 追不上，继续用旧设置弹通知直到重启。这里改走 durable dispatch，可经 getDifference
-	// 恢复。仅覆盖 NotifyScopePeer（静音某个具体会话，最常见场景）。
-	UpdateEventNotifySettings   UpdateEventType = "notify_settings"
 	UpdateEventPeerStoryBlocked UpdateEventType = "peer_story_blocked"
 	// UpdateEventUserPhone is used only to read updateUserPhone events persisted by historical versions.
 	// The TL constructor carries no pts, and the current write path must no longer produce this event.
@@ -149,7 +144,6 @@ func (e UpdateEvent) LacksWirePts() bool {
 		UpdateEventPinnedSavedDialogs,
 		UpdateEventDialogUnreadMark,
 		UpdateEventPeerSettings,
-		UpdateEventNotifySettings,
 		UpdateEventPeerStoryBlocked,
 		UpdateEventUserPhone,
 		UpdateEventUserEmojiStatus,

@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/owpengram/owpengram-td/clock"
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/clock"
+	"github.com/iamxvbaba/td/tg"
 	"go.uber.org/zap/zaptest"
 
 	appaccount "telesrv/internal/app/account"
@@ -91,7 +91,7 @@ func TestAuthRecoverPasswordCompletesPendingSignIn(t *testing.T) {
 		t.Fatalf("auth.requestPasswordRecovery: %v", err)
 	}
 	if sender.to != "alice@example.com" || sender.code == "" {
-		t.Fatalf("sender = %+v, want delivered recovery code to alice@example.com", sender)
+		t.Fatalf("recovery delivery=%+v", sender)
 	}
 	if _, err := router.onAuthRecoverPassword(ctx, &tg.AuthRecoverPasswordRequest{Code: sender.code}); err != nil {
 		t.Fatalf("auth.recoverPassword: %v", err)

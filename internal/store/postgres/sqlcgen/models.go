@@ -1655,9 +1655,6 @@ type Document struct {
 	Attributes    []byte
 	Thumbs        []byte
 	CreatedAt     pgtype.Timestamptz
-	OwnerUserID   int64
-	OrphanedAt    pgtype.Timestamptz
-	Category      int16
 }
 
 type DonationAddress struct {
@@ -2006,14 +2003,6 @@ type LoginCodeMessageDelivery struct {
 	ExpiresAt        pgtype.Timestamptz
 	// Rendered first-delivery template with {{code}} placeholder, never the secret code; empty means legacy built-in template
 	Template string
-}
-
-type MediaReference struct {
-	MediaKind string
-	MediaID   int64
-	RefKind   string
-	RefKey    string
-	CreatedAt pgtype.Timestamptz
 }
 
 type MessageBox struct {
@@ -2383,8 +2372,6 @@ type Photo struct {
 	HasStickers   bool
 	Sizes         []byte
 	CreatedAt     pgtype.Timestamptz
-	OwnerUserID   int64
-	OrphanedAt    pgtype.Timestamptz
 }
 
 type Poll struct {
@@ -2990,22 +2977,6 @@ type StarGiftClaimHistory struct {
 	GiftAddress           string
 	ClaimedAt             int32
 	ChallengePayload      string
-}
-
-// Purchase-time snapshot of per-admin channel gift notification intents; delivery uses deterministic private-message replay.
-type StarGiftChannelNotificationJob struct {
-	SavedGiftID   int64
-	TargetUserID  int64
-	GiftDate      int32
-	Action        []byte
-	Attempts      int32
-	NextAttemptAt int32
-	LeaseUntil    int32
-	DeliveredAt   int32
-	MessageID     int32
-	LastError     string
-	CreatedAt     pgtype.Timestamptz
-	UpdatedAt     pgtype.Timestamptz
 }
 
 type StarGiftCollectibleBackdrop struct {
@@ -3624,94 +3595,6 @@ type TelegramLoginRequest struct {
 	DeclinedAt          pgtype.Timestamptz
 }
 
-type SuggestedPostApproval struct {
-	MonoforumID              int64
-	SuggestionMessageID      int32
-	ParentChannelID          int64
-	ActorUserID              int64
-	PayerUserID              int64
-	State                    string
-	PriceKind                string
-	PriceAmount              int64
-	PriceNanos               int32
-	ScheduleDate             int32
-	ApprovalServiceMessageID int32
-	PublishedMessageID       int32
-	SettlementDue            int32
-	FinalServiceMessageID    int32
-	CreatedAt                int32
-	UpdatedAt                int32
-	LifecycleAttempts        int32
-	NextAttemptAt            int32
-	LastLifecycleError       string
-}
-
-type SuggestedPostLifecycleWakeup struct {
-	MonoforumID         int64
-	SuggestionMessageID int32
-	CreatedAt           int32
-}
-
-type TelegramLoginCode struct {
-	ID         int64
-	RequestID  int64
-	CodeHash   []byte
-	SealedCode []byte
-	SealNonce  []byte
-	SealKeyID  string
-	IssuedAt   pgtype.Timestamptz
-	ExpiresAt  pgtype.Timestamptz
-	ConsumedAt pgtype.Timestamptz
-}
-
-type TelegramLoginRequest struct {
-	ID                  int64
-	RequestTokenHash    []byte
-	BrowserTokenHash    []byte
-	BotUserID           int64
-	ClientID            string
-	SigningAlgorithm    string
-	Source              string
-	ResponseType        string
-	RedirectUri         string
-	Origin              string
-	Domain              string
-	RequestedScopes     []string
-	OauthState          string
-	Nonce               string
-	CodeChallenge       string
-	CodeChallengeMethod string
-	Browser             string
-	Platform            string
-	Ip                  string
-	Region              string
-	InAppOrigin         string
-	IsApp               bool
-	VerifiedAppName     string
-	MatchCodes          []string
-	MatchCode           string
-	MatchCodesFirst     bool
-	UserIDHint          int64
-	PeerType            string
-	PeerID              int64
-	MessageID           int32
-	ButtonID            int32
-	Status              string
-	AuthorizedUserID    *int64
-	ProfileName         string
-	GivenName           string
-	FamilyName          string
-	PreferredUsername   string
-	Picture             string
-	PhoneNumber         string
-	WriteAllowed        bool
-	PhoneShared         bool
-	CreatedAt           pgtype.Timestamptz
-	ExpiresAt           pgtype.Timestamptz
-	ApprovedAt          pgtype.Timestamptz
-	DeclinedAt          pgtype.Timestamptz
-}
-
 type TelesrvCollectiblePatternCorrectionEvent struct {
 	UserID int64
 	Pts    int32
@@ -3925,7 +3808,6 @@ type User struct {
 	BirthdayMonth                 int32
 	BirthdayYear                  int32
 	PersonalChannelID             int64
-	SignupEmail                   string
 	DeletedAt                     pgtype.Timestamptz
 	DeletionSource                string
 	DeletionReason                string

@@ -69,7 +69,7 @@ func (s *Service) CreatePhotoFromUpload(ctx context.Context, file domain.Uploade
 	if len(data) == 0 {
 		return domain.Photo{}, domain.ErrPhotoInvalid
 	}
-	photo, err := s.createPhoto(ctx, data, photoSizeSpecsForMessage(data), file.OwnerUserID)
+	photo, err := s.createPhoto(ctx, data, photoSizeSpecsForMessage(data))
 	if err != nil {
 		return domain.Photo{}, err
 	}
@@ -92,13 +92,11 @@ func (s *Service) CreatePhotoFromUpload(ctx context.Context, file domain.Uploade
 }
 
 // CreatePhotoFromBytes stores already-fetched image bytes as a message Photo.
-// There is no uploader (e.g. a server-fetched webpage preview image), so the
-// photo is attributed to the system (owner_user_id 0) for storage accounting.
 func (s *Service) CreatePhotoFromBytes(ctx context.Context, data []byte) (domain.Photo, error) {
 	if len(data) == 0 {
 		return domain.Photo{}, domain.ErrPhotoInvalid
 	}
-	return s.createPhoto(ctx, data, photoSizeSpecsForMessage(data), 0)
+	return s.createPhoto(ctx, data, photoSizeSpecsForMessage(data))
 }
 
 // GetPhoto returns the stored photo by id.
@@ -372,22 +370,34 @@ func (s *Service) GetDocument(ctx context.Context, id int64) (domain.Document, b
 	return s.media.GetDocument(ctx, id)
 }
 
-// ValidateAvatarUpload is a pure check (decodes only the image header) so a
-// dry-run preview can validate bytes before SetAccountAvatar/CreateAvatarFromBytes
-// actually renders and stores the avatar's s/a/c size set.
+// ValidateAvatarUpload performs a bounded, write-free image header check for
+// admin dry-runs. Full decoding and rendition validation still happens in
+// CreateAvatarFromBytes before anything is exposed as a current avatar.
 func (s *Service) ValidateAvatarUpload(data []byte) bool {
 	return avatarSourceDecodable(data)
 }
 
-// CreateAvatarFromBytes stores already-in-hand image bytes as an avatar Photo
-// ('s'/'a'/'c' sizes), for callers that skip the chunked upload.saveFilePart
-// transfer regular clients use (e.g. the admin console, which already has the
-// full file from a browser upload).
-func (s *Service) CreateAvatarFromBytes(ctx context.Context, data []byte, ownerUserID int64) (domain.Photo, error) {
+// CreateAvatarFromBytes stores browser-uploaded image bytes through the same
+// explicit blob backend and s/a/c rendition pipeline used by Telegram uploads.
+func (s *Service) CreateAvatarFromBytes(ctx context.Context, data []byte) (domain.Photo, error) {
 	if len(data) == 0 {
 		return domain.Photo{}, domain.ErrPhotoInvalid
 	}
-	return s.createAvatarPhoto(ctx, data, ownerUserID)
+	return s.createAvatarPhoto(ctx, data)
+}
+
+// CreateAvatarVideoFromBytes stores raw animated-profile-video bytes through the
+// same upload + s/a/c rendition pipeline used by Telegram video-avatar uploads.
+func (s *Service) CreateAvatarVideoFromBytes(ctx context.Context, data []byte, videoStartTs float64) (domain.Photo, error) {
+	if len(data) == 0 {
+		return domain.Photo{}, domain.ErrPhotoInvalid
+	}
+	fileID := randomID()
+	if _, err := s.SaveFilePart(ctx, 0, fileID, 0, data); err != nil {
+		return domain.Photo{}, err
+	}
+	ref := domain.UploadedFileRef{OwnerUserID: 0, FileID: fileID, Parts: 1, Big: true}
+	return s.createAvatarVideoFromUpload(ctx, ref, videoStartTs, nil)
 }
 
 // CreateAvatarFromUpload assembles the uploaded file into an avatar Photo ('s'/'a'/'c' sizes, with
@@ -404,7 +414,7 @@ func (s *Service) CreateAvatarFromUpload(ctx context.Context, file domain.Upload
 	if len(data) == 0 {
 		return domain.Photo{}, domain.ErrPhotoInvalid
 	}
-	return s.createAvatarPhoto(ctx, data, file.OwnerUserID)
+	return s.createAvatarPhoto(ctx, data)
 }
 
 // CreateAvatarVideoFromUpload stores an animated profile video as photo.video_sizes.
@@ -420,26 +430,6 @@ func (s *Service) CreateAvatarVideoMarkupFromUpload(ctx context.Context, file do
 	return s.createAvatarVideoFromUpload(ctx, file, videoStartTs, []domain.PhotoSize{markup})
 }
 
-// CreateAvatarVideoFromBytes stores already-in-hand animated-video bytes as an
-// avatar Photo, for callers that skip the chunked upload.saveFilePart
-// transfer regular clients use (e.g. the admin console, which already has the
-// full file from a browser upload) -- the video counterpart of
-// CreateAvatarFromBytes.
-func (s *Service) CreateAvatarVideoFromBytes(ctx context.Context, data []byte, ownerUserID int64, videoStartTs float64) (domain.Photo, error) {
-	if len(data) == 0 {
-		return domain.Photo{}, domain.ErrPhotoInvalid
-	}
-	objectKey, size, sha256sum, err := s.blobs.PutReader(ctx, bytes.NewReader(data))
-	if err != nil {
-		return domain.Photo{}, err
-	}
-	if size == 0 {
-		return domain.Photo{}, domain.ErrPhotoInvalid
-	}
-	body := assembledUploadBlob{ObjectKey: objectKey, Size: size, SHA256: sha256sum}
-	return s.createAvatarVideoFromBlob(ctx, body, ownerUserID, videoStartTs, nil)
-}
-
 func (s *Service) createAvatarVideoFromUpload(ctx context.Context, file domain.UploadedFileRef, videoStartTs float64, extraSizes []domain.PhotoSize) (domain.Photo, error) {
 	if err := s.enforceUploadPartsPolicy(ctx, file.OwnerUserID, file.FileID, file.Parts, "video/mp4"); err != nil {
 		return domain.Photo{}, err
@@ -448,26 +438,6 @@ func (s *Service) createAvatarVideoFromUpload(ctx context.Context, file domain.U
 	if err != nil {
 		return domain.Photo{}, err
 	}
-	photo, err := s.createAvatarVideoFromBlob(ctx, body, file.OwnerUserID, videoStartTs, extraSizes)
-	if err != nil {
-		return domain.Photo{}, err
-	}
-	if err := s.cleanupUploadParts(ctx, file.OwnerUserID, file.FileID); err != nil {
-		s.log.Warn("cleanup assembled avatar video upload parts failed",
-			zap.Int64("owner_user_id", file.OwnerUserID),
-			zap.Int64("file_id", file.FileID),
-			zap.Int64("photo_id", photo.ID),
-			zap.Error(err))
-	}
-	return photo, nil
-}
-
-// createAvatarVideoFromBlob turns an already-durable video blob (from either
-// the chunked-upload assembly path or a direct in-hand byte slice) into an
-// avatar Photo. Shared by createAvatarVideoFromUpload and
-// CreateAvatarVideoFromBytes so the still-frame extraction and photo/blob
-// record construction stay in exactly one place.
-func (s *Service) createAvatarVideoFromBlob(ctx context.Context, body assembledUploadBlob, ownerUserID int64, videoStartTs float64, extraSizes []domain.PhotoSize) (domain.Photo, error) {
 	if body.Size == 0 {
 		return domain.Photo{}, domain.ErrPhotoInvalid
 	}
@@ -505,10 +475,16 @@ func (s *Service) createAvatarVideoFromBlob(ctx context.Context, body assembledU
 		Date:          int(time.Now().Unix()),
 		DCID:          s.dc,
 		Sizes:         sizes,
-		OwnerUserID:   ownerUserID,
 	}
 	if err := s.media.PutPhoto(ctx, photo); err != nil {
 		return domain.Photo{}, err
+	}
+	if err := s.cleanupUploadParts(ctx, file.OwnerUserID, file.FileID); err != nil {
+		s.log.Warn("cleanup assembled avatar video upload parts failed",
+			zap.Int64("owner_user_id", file.OwnerUserID),
+			zap.Int64("file_id", file.FileID),
+			zap.Int64("photo_id", photoID),
+			zap.Error(err))
 	}
 	return photo, nil
 }
@@ -614,7 +590,6 @@ func (s *Service) CreateDocumentFromUploadFresh(ctx context.Context, file domain
 		Size:          body.Size,
 		DCID:          s.dc,
 		Attributes:    spec.Attributes,
-		OwnerUserID:   file.OwnerUserID,
 	}
 	thumbMaterialized := false
 	if spec.Thumb != nil {
@@ -1062,7 +1037,6 @@ func (s *Service) createPhoto(ctx context.Context, data []byte, specs []photoSiz
 		Date:          int(time.Now().Unix()),
 		DCID:          s.dc,
 		Sizes:         sizes,
-		OwnerUserID:   ownerUserID,
 	}
 	if err := s.media.PutPhoto(ctx, photo); err != nil {
 		return domain.Photo{}, err
@@ -1086,7 +1060,6 @@ func (s *Service) createAvatarPhoto(ctx context.Context, data []byte) (domain.Ph
 		Date:          int(time.Now().Unix()),
 		DCID:          s.dc,
 		Sizes:         sizes,
-		OwnerUserID:   ownerUserID,
 	}
 	if err := s.media.PutPhoto(ctx, photo); err != nil {
 		return domain.Photo{}, err
@@ -1635,12 +1608,7 @@ func (s *Service) readSmallBlob(ctx context.Context, locationKey string, expecte
 	if !found || blob.Size <= 0 || blob.Size > avatarMarkupMaxSourceBytes {
 		return nil, false
 	}
-	backend, err := s.backendFor(blob.Backend)
-	if err != nil {
-		s.log.Warn("resolve avatar markup blob backend failed", zap.String("location_key", locationKey), zap.Error(err))
-		return nil, false
-	}
-	data, total, err := backend.GetRange(ctx, blob.ObjectKey, 0, blob.Size)
+	data, total, err := s.blobs.GetRange(ctx, blob.ObjectKey, 0, blob.Size)
 	if err != nil {
 		s.log.Warn("read avatar markup blob failed",
 			zap.String("location_key", locationKey),

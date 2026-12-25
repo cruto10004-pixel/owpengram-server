@@ -98,13 +98,31 @@ type LoginCodeDeliveryResult struct {
 // because the template can be edited by an admin (see ValidateLoginCodeMessageTemplate). When the template is empty or
 // fails validation it falls back to DefaultLoginCodeMessageTemplate and never delivers a message with no code.
 func OfficialLoginCodeMessage(userID int64, template, code string, date int) (Message, error) {
-	if userID <= 0 || IsSystemUserID(userID) || strings.TrimSpace(code) == "" || len(code) > 64 || date < 0 || date > math.MaxInt32 {
-		return Message{}, fmt.Errorf("%w: user=%d code_length=%d date=%d", ErrLoginCodeDeliveryInvalid, userID, len(code), date)
-	}
+	return OfficialLoginCodeMessageWithTemplate(userID, template, code, date)
+}
+
+// SnapshotLoginCodeMessageTemplate resolves the brand and fallback at the first
+// delivery. The returned template still contains {{code}}, so a compact
+// receipt can reproduce the original body without storing the secret code.
+func SnapshotLoginCodeMessageTemplate(template string) string {
 	if strings.TrimSpace(template) == "" || ValidateLoginCodeMessageTemplate(template) != nil {
 		template = DefaultLoginCodeMessageTemplate
 	}
 	rendered := RenderWelcomeMessageTemplate(template)
+	if ValidateLoginCodeMessageTemplate(rendered) != nil {
+		rendered = RenderWelcomeMessageTemplate(DefaultLoginCodeMessageTemplate)
+		if ValidateLoginCodeMessageTemplate(rendered) != nil {
+			return strings.ReplaceAll(DefaultLoginCodeMessageTemplate, "{{server_name}}", "Telesrv")
+		}
+	}
+	return rendered
+}
+
+func OfficialLoginCodeMessageWithTemplate(userID int64, template, code string, date int) (Message, error) {
+	if userID <= 0 || IsSystemUserID(userID) || strings.TrimSpace(code) == "" || len(code) > 64 || date < 0 || date > math.MaxInt32 {
+		return Message{}, fmt.Errorf("%w: user=%d code_length=%d date=%d", ErrLoginCodeDeliveryInvalid, userID, len(code), date)
+	}
+	rendered := SnapshotLoginCodeMessageTemplate(template)
 	idx := strings.Index(rendered, loginCodeTemplateCodePlaceholder)
 	if idx < 0 {
 		// Actually unreachable: the template was just validated (or is the built-in default) guaranteeing the placeholder exactly once,

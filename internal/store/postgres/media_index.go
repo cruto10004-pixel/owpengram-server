@@ -24,27 +24,6 @@ ON CONFLICT (channel_id, id, category) DO NOTHING`, channelID, id, int16(c), dat
 			return fmt.Errorf("insert channel media index: %w", err)
 		}
 	}
-	if err := setDocumentCategoryTx(ctx, tx, media); err != nil {
-		return err
-	}
-	return addMediaReferencesTx(ctx, tx, media, domain.MediaRefKindChannelMessage, channelMessageRefKey(channelID, id))
-}
-
-// setDocumentCategoryTx persists media.Document's retention-sweep category
-// (see domain.DocumentMediaCategory) onto its documents row, alongside the
-// message_box_media/channel_message_media index write these callers already
-// do -- zero new classification logic, just also stamping the already
-// computed value directly onto documents.category so the per-category
-// storage retention sweep (internal/app/files/retention.go) can filter on it
-// without a join. No-op for non-document media.
-func setDocumentCategoryTx(ctx context.Context, tx pgx.Tx, media *domain.MessageMedia) error {
-	if media == nil || media.Kind != domain.MessageMediaKindDocument || media.Document == nil || media.Document.ID == 0 {
-		return nil
-	}
-	category := domain.DocumentMediaCategory(media)
-	if _, err := tx.Exec(ctx, `UPDATE documents SET category = $2 WHERE id = $1`, media.Document.ID, int16(category)); err != nil {
-		return fmt.Errorf("set document category: %w", err)
-	}
 	return nil
 }
 
@@ -53,7 +32,7 @@ func deleteChannelMediaIndexTx(ctx context.Context, tx pgx.Tx, channelID int64, 
 	if _, err := tx.Exec(ctx, `DELETE FROM channel_message_media WHERE channel_id = $1 AND id = $2`, channelID, id); err != nil {
 		return fmt.Errorf("delete channel media index: %w", err)
 	}
-	return removeMediaReferencesByKeyTx(ctx, tx, domain.MediaRefKindChannelMessage, channelMessageRefKey(channelID, id))
+	return nil
 }
 
 // replaceChannelMediaIndexTx rebuilds the index rows after an edit replaces the media (the categories may change).
@@ -74,10 +53,7 @@ ON CONFLICT (owner_user_id, box_id, category) DO NOTHING`, ownerUserID, boxID, p
 			return fmt.Errorf("insert message box media index: %w", err)
 		}
 	}
-	if err := setDocumentCategoryTx(ctx, tx, media); err != nil {
-		return err
-	}
-	return addMediaReferencesTx(ctx, tx, media, domain.MediaRefKindMessageBox, messageBoxRefKey(ownerUserID, boxID))
+	return nil
 }
 
 // deleteMessageBoxMediaIndexTx clears all index rows of a private owner box.
@@ -85,7 +61,7 @@ func deleteMessageBoxMediaIndexTx(ctx context.Context, tx pgx.Tx, ownerUserID in
 	if _, err := tx.Exec(ctx, `DELETE FROM message_box_media WHERE owner_user_id = $1 AND box_id = $2`, ownerUserID, boxID); err != nil {
 		return fmt.Errorf("delete message box media index: %w", err)
 	}
-	return removeMediaReferencesByKeyTx(ctx, tx, domain.MediaRefKindMessageBox, messageBoxRefKey(ownerUserID, boxID))
+	return nil
 }
 
 // replaceMessageBoxMediaIndexTx rebuilds the index rows after an edit replaces the media.

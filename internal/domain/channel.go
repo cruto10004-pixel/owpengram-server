@@ -647,16 +647,6 @@ const (
 	ChannelActionSuggestedPostApproval ChannelMessageActionType = "suggested_post_approval"
 	ChannelActionSuggestedPostSuccess  ChannelMessageActionType = "suggested_post_success"
 	ChannelActionSuggestedPostRefund   ChannelMessageActionType = "suggested_post_refund"
-	// ChannelActionCustomText 映射 messageActionCustomAction（stock TL 类型）：
-	// 当前唯一用途是把 storage retention 硬回收/主动淘汰清理掉的频道消息就地
-	// 转成这条通知（见 EditChannelMessageRequest.RetentionPurge）。
-	ChannelActionCustomText ChannelMessageActionType = "custom_text"
-	// ChannelActionStarGift maps messageActionStarGift's admin-log snapshot
-	// for a gift sent to a channel.
-	ChannelActionStarGift ChannelMessageActionType = "star_gift"
-	// ChannelActionStarGiftUnique maps messageActionStarGiftUnique's
-	// admin-log snapshot for a channel-owned collectible gift.
-	ChannelActionStarGiftUnique ChannelMessageActionType = "star_gift_unique"
 )
 
 // ChannelMessageAction describes a service action without depending on tg.*.
@@ -704,11 +694,6 @@ type ChannelMessageAction struct {
 	SuggestedPostScheduleDate   int
 	SuggestedPostPrice          *SuggestedPostPrice
 	SuggestedPostPayerInitiated bool
-	// StarGift/StarGiftUnique 仅 star_gift(_unique) 服务消息使用：频道收到礼物的 admin-log 快照。
-	StarGift       *MessageStarGiftAction
-	StarGiftUnique *MessageStarGiftUniqueAction
-	// Text 仅 custom_text 服务消息使用（messageActionCustomAction.message）。
-	Text string
 }
 
 // ChannelMessage is a single stored message in a channel/supergroup.
@@ -762,6 +747,19 @@ type ChannelMessage struct {
 	PostAuthor string
 	Pts        int
 	Deleted    bool
+}
+
+// LinkedDiscussionRootMatches verifies the exact source-post/root pair for a
+// top-only comment reply. A normal forwarded message is not a thread root.
+func LinkedDiscussionRootMatches(group, source Channel, root, post ChannelMessage) bool {
+	return group.Megagroup && !group.Deleted && group.LinkedChatID == source.ID &&
+		source.Broadcast && !source.Deleted && source.LinkedChatID == group.ID &&
+		root.ChannelID == group.ID && root.ID > 0 && !root.Deleted && root.ReplyTo == nil &&
+		root.From == (Peer{Type: PeerTypeChannel, ID: source.ID}) &&
+		root.Forward != nil && root.Forward.From == root.From &&
+		root.Forward.ChannelPost == post.ID && post.ID > 0 && post.Post && !post.Deleted &&
+		post.ChannelID == source.ID && post.Discussion != nil &&
+		post.Discussion.ChannelID == group.ID && post.Discussion.MessageID == root.ID
 }
 
 // ProjectChannelHistoryClearMessage returns the owner-local service-message
@@ -1744,17 +1742,19 @@ func EffectiveSuggestedPostPublishDate(scheduleDate, now int) (int, error) {
 // monoforum; ServiceEvent is the approval/success/refund service message; an
 // optional Published result is the broadcast post.
 type ToggleSuggestedPostApprovalResult struct {
-	Monoforum       Channel
-	Parent          Channel
-	SavedPeer       Peer
-	State           SuggestedPostLifecycleState
-	OriginalMessage ChannelMessage
-	OriginalEvent   ChannelUpdateEvent
-	ServiceMessage  ChannelMessage
-	ServiceEvent    ChannelUpdateEvent
-	Published       *SendChannelMessageResult
-	Recipients      []int64
-	Duplicate       bool
+	Monoforum         Channel
+	Parent            Channel
+	SavedPeer         Peer
+	State             SuggestedPostLifecycleState
+	OriginalMessage   ChannelMessage
+	OriginalEvent     ChannelUpdateEvent
+	ServiceMessage    ChannelMessage
+	ServiceEvent      ChannelUpdateEvent
+	Published         *SendChannelMessageResult
+	Recipients        []int64
+	PayerStarsBalance *StarsBalance
+	PayerTONBalance   *int64
+	Duplicate         bool
 }
 
 // SuggestedPostLifecycleRequest bounds one worker pass; stores must use an

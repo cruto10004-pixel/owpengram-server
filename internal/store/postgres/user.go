@@ -88,24 +88,6 @@ func (s *UserStore) ByPhone(ctx context.Context, phone string) (domain.User, boo
 	return userFromModel(row), true, nil
 }
 
-// ByEmail looks up an email-signup account by its signup_email (see
-// domain.NewEmailSignupDisplayPhone). Ordinary phone accounts never match
-// since signup_email is '' for them and the index excludes empty values.
-func (s *UserStore) ByEmail(ctx context.Context, email string) (domain.User, bool, error) {
-	email = strings.TrimSpace(email)
-	if email == "" {
-		return domain.User{}, false, nil
-	}
-	row, err := s.q.GetUserBySignupEmail(ctx, email)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return domain.User{}, false, nil
-		}
-		return domain.User{}, false, fmt.Errorf("get user by signup email: %w", err)
-	}
-	return userFromModel(row), true, nil
-}
-
 func (s *UserStore) ByPhones(ctx context.Context, phones []string) ([]domain.User, error) {
 	filtered := make([]string, 0, len(phones))
 	for _, phone := range phones {
@@ -237,26 +219,6 @@ func (s *UserStore) UpdateProfile(ctx context.Context, userID int64, firstName, 
 			return domain.User{}, domain.ErrFirstNameInvalid
 		}
 		return domain.User{}, fmt.Errorf("update user profile: %w", err)
-	}
-	return userFromModel(row), nil
-}
-
-// UpdatePhone force-sets a user's phone number. Used only by the admin
-// panel -- the user-facing change-phone flow (internal/app/account) requires
-// a verified code and lives in internal/store/postgres/phone_change.go.
-func (s *UserStore) UpdatePhone(ctx context.Context, userID int64, phone string) (domain.User, error) {
-	row, err := s.q.UpdateUserPhone(ctx, sqlcgen.UpdateUserPhoneParams{
-		ID:    userID,
-		Phone: phone,
-	})
-	if err != nil {
-		if isUniqueConstraint(err, "users_phone_unique_idx") {
-			return domain.User{}, domain.ErrPhoneNumberOccupied
-		}
-		if errors.Is(err, pgx.ErrNoRows) {
-			return domain.User{}, domain.ErrUserNotFound
-		}
-		return domain.User{}, fmt.Errorf("update user phone: %w", err)
 	}
 	return userFromModel(row), nil
 }
@@ -505,6 +467,23 @@ LIMIT 1`, usernameLower).Scan(&userID)
 	return userID, true, nil
 }
 
+// UpdatePhone is the non-PTS admin profile write. updateUserPhone has no
+// pts/pts_count, so this path relies on the users phone unique index without
+// manufacturing a durable difference event.
+func (s *UserStore) UpdatePhone(ctx context.Context, userID int64, phone string) (domain.User, error) {
+	row, err := s.q.UpdateUserPhone(ctx, sqlcgen.UpdateUserPhoneParams{ID: userID, Phone: phone})
+	if err != nil {
+		if isUniqueConstraint(err, "users_phone_unique_idx") {
+			return domain.User{}, domain.ErrPhoneNumberOccupied
+		}
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.User{}, domain.ErrUserNotFound
+		}
+		return domain.User{}, fmt.Errorf("update user phone: %w", err)
+	}
+	return userFromModel(row), nil
+}
+
 func (s *UserStore) UpdateLastSeen(ctx context.Context, userID int64, lastSeenAt int) error {
 	if lastSeenAt <= 0 {
 		return nil
@@ -588,7 +567,6 @@ func (s *UserStore) Create(ctx context.Context, u domain.User) (domain.User, err
 	row, err := qtx.CreateUser(ctx, sqlcgen.CreateUserParams{
 		AccessHash:       u.AccessHash,
 		Phone:            u.Phone,
-		SignupEmail:      u.SignupEmail,
 		FirstName:        u.FirstName,
 		LastName:         u.LastName,
 		Username:         u.Username,
@@ -842,7 +820,7 @@ func (s *UserStore) UpdateEmojiStatus(ctx context.Context, userID int64, status 
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.User{}, domain.ErrUserNotFound
 		}
-		if errors.Is(err, domain.ErrEmojiStatusCollectibleInvalid) {
+		if errors.Is(err, domain.ErrStarGiftCollectibleInvalid) {
 			return domain.User{}, err
 		}
 		return domain.User{}, fmt.Errorf("update user emoji status: %w", err)
@@ -861,7 +839,7 @@ func (s *UserStore) UpdateEmojiStatusWithEvent(ctx context.Context, userID int64
 	}
 	if event.Type != domain.UpdateEventUserEmojiStatus || event.EmojiStatus != status ||
 		event.Peer != (domain.Peer{Type: domain.PeerTypeUser, ID: userID}) {
-		return domain.User{}, domain.UpdateEvent{}, domain.ErrEmojiStatusCollectibleInvalid
+		return domain.User{}, domain.UpdateEvent{}, domain.ErrStarGiftCollectibleInvalid
 	}
 	params := sqlcgen.UpdateUserEmojiStatusParams{
 		ID:                       userID,
@@ -885,7 +863,7 @@ func (s *UserStore) UpdateEmojiStatusWithEvent(ctx context.Context, userID int64
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.User{}, domain.UpdateEvent{}, domain.ErrUserNotFound
 		}
-		if errors.Is(err, domain.ErrEmojiStatusCollectibleInvalid) {
+		if errors.Is(err, domain.ErrStarGiftCollectibleInvalid) {
 			return domain.User{}, domain.UpdateEvent{}, err
 		}
 		return domain.User{}, domain.UpdateEvent{}, fmt.Errorf("update user emoji status with event: %w", err)
@@ -1141,7 +1119,6 @@ func userFromModel(r sqlcgen.User) domain.User {
 		ID:                     r.ID,
 		AccessHash:             r.AccessHash,
 		Phone:                  r.Phone,
-		SignupEmail:            r.SignupEmail,
 		FirstName:              r.FirstName,
 		LastName:               r.LastName,
 		About:                  r.About,
@@ -1179,7 +1156,7 @@ func userFromModel(r sqlcgen.User) domain.User {
 
 func encodeEmojiStatusCollectible(status domain.UserEmojiStatus) ([]byte, *int64, error) {
 	if !status.Valid() {
-		return nil, nil, domain.ErrEmojiStatusCollectibleInvalid
+		return nil, nil, domain.ErrStarGiftCollectibleInvalid
 	}
 	if status.Collectible.Empty() {
 		return []byte(`{}`), nil, nil

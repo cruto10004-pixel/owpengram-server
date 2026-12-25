@@ -14,8 +14,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/gotd/ige"
-	"github.com/owpengram/owpengram-td/bin"
-	mtcrypto "github.com/owpengram/owpengram-td/crypto"
+	"github.com/iamxvbaba/td/bin"
+	mtcrypto "github.com/iamxvbaba/td/crypto"
 
 	"telesrv/internal/domain"
 	"telesrv/internal/identity"
@@ -92,6 +92,7 @@ type Service struct {
 	messages               store.MessageStore
 	dialogs                store.DialogStore
 	loginCodeDelivery      store.LoginCodeDeliveryStore
+	loginCodeTemplate      func() (string, error)
 	bots                   store.BotStore
 	fixedCode              string
 	codeTTL                time.Duration
@@ -254,6 +255,12 @@ func WithLoginCodeDelivery(delivery store.LoginCodeDeliveryStore) Option {
 	}
 }
 
+// WithLoginCodeMessageTemplateResolver reads the effective template for each
+// delivery, allowing Admin identity changes to take effect without a restart.
+func WithLoginCodeMessageTemplateResolver(resolve func() (string, error)) Option {
+	return func(s *Service) { s.loginCodeTemplate = resolve }
+}
+
 // WithPasswords lets sign-in stop at SESSION_PASSWORD_NEEDED for 2FA accounts.
 func WithPasswords(passwords store.PasswordStore) Option {
 	return func(s *Service) {
@@ -273,39 +280,6 @@ func WithBotLogin(bots store.BotStore) Option {
 func WithPremiumGrant(months int) Option {
 	return func(s *Service) {
 		s.premiumGrantMonths = months
-	}
-}
-
-// starsGrantGuard lets SignUp withhold the Stars starting grant when the
-// new account's device+IP fingerprint was already used by another account
-// (app/stars.Service.GuardStartingGrant satisfies it as-is). A narrow port,
-// primitives only, for the same reason every other cross-app dependency in
-// this file is: it must not import app/stars just to call one method.
-// Optional -- nil (the default) leaves the grant fully lazy, exactly as
-// before this guard existed.
-type starsGrantGuard interface {
-	GuardStartingGrant(ctx context.Context, userID int64, deviceModel, systemVersion, platform, ip string) (bool, error)
-}
-
-// WithStarsGrantGuard enables the device+IP duplicate check on the starting
-// grant. See starsGrantGuard's doc comment.
-func WithStarsGrantGuard(g starsGrantGuard) Option {
-	return func(s *Service) {
-		s.starsGuard = g
-	}
-}
-
-// userStickerSetInstaller 是 WithDefaultStickerSet 所需的最小写入面。
-type userStickerSetInstaller interface {
-	InstallUserStickerSet(ctx context.Context, userID int64, setID int64, kind domain.StickerSetKind, archived bool, installedDate int) error
-}
-
-// WithDefaultStickerSet 让新注册账号自动安装一个默认贴纸集（setID<=0 关闭）。
-// 存量账号的同等安装由迁移 20260721202007 一次性 backfill。
-func WithDefaultStickerSet(installer userStickerSetInstaller, setID int64) Option {
-	return func(s *Service) {
-		s.stickerSets = installer
-		s.defaultStickerSetID = setID
 	}
 }
 
@@ -335,23 +309,6 @@ func WithLoginEmail(opts LoginEmailOptions) Option {
 		}
 		s.loginEmails = opts.Store
 		s.loginEmailSender = opts.Sender
-	}
-}
-
-// WithEmailSignup 打开「邮箱即身份」登录方式：见 emailSignupEnabled 字段注释。
-// 邮件投递复用 WithLoginEmail 注入的 loginEmailSender，调用方需保证两条配置
-// 共用同一组 SMTP 设置时任一开关打开都会构造好 sender（见 internal/config 校验）。
-func WithEmailSignup(enabled bool) Option {
-	return func(s *Service) {
-		s.emailSignupEnabled = enabled
-	}
-}
-
-// WithEmailSignupPhonePrefixes 设置 SignUp 展示号码随机挑选的号段前缀列表
-// （见 emailSignupPhonePrefixes 字段注释）。
-func WithEmailSignupPhonePrefixes(prefixes []string) Option {
-	return func(s *Service) {
-		s.emailSignupPhonePrefixes = prefixes
 	}
 }
 
@@ -592,18 +549,7 @@ func (s *Service) SendCode(ctx context.Context, phone string) (string, error) {
 	if found {
 		issuedUserID = existing.ID
 	}
-	if s.emailSignupEnabled {
-		if email, ok := domain.DecodeEmailPhone(phone); ok {
-			return s.createEmailLoginCode(ctx, phone, email, issuedUserID)
-		}
-	}
-	// A real (non-encoded) phone number reaching here on an email-signup
-	// server is someone using the client's explicit "log in by phone number"
-	// fallback (see EmailSignupWidget) — a real phone is otherwise
-	// unreachable from the intro flow. This server never sends real SMS, so
-	// that account must get a login email bound immediately: force the setup
-	// gate on regardless of the raw TELESRV_LOGIN_EMAIL_REQUIRE_SETUP config.
-	if (s.loginEmailEnabled || s.emailSignupEnabled) && s.loginEmails != nil {
+	if s.loginEmailEnabled && s.loginEmails != nil {
 		email, found, err := s.loginEmails.LoginEmailByPhone(ctx, phone)
 		if err != nil {
 			return "", err
@@ -622,33 +568,9 @@ func (s *Service) SendCode(ctx context.Context, phone string) (string, error) {
 	return s.createPhoneCode(ctx, phone, issuedUserID)
 }
 
-// requireLoginEmailSetup reports whether a phone-number account without a
-// bound login email must set one up before it can finish signing in/up. This
-// is forced on for every real phone number once email-signup is enabled —
-// see SendCode — independent of the raw TELESRV_LOGIN_EMAIL_REQUIRE_SETUP
-// config value, since this server has no real SMS delivery to fall back to.
-func (s *Service) requireLoginEmailSetup() bool {
-	return s.loginEmailRequireSetup || s.emailSignupEnabled
-}
-
-// currentPhoneOwner resolves the account currently identified by a wire
-// phone value. For email-signup phones (see domain.EncodeEmailPhone) the
-// account's real users.phone is a short, unrelated "888" display number
-// (domain.NewEmailSignupDisplayPhone) assigned at SignUp — the wire value
-// itself is never stored — so lookup goes through the decoded email and
-// User.SignupEmail instead of ByPhone. Every owner-drift/idempotency
-// invariant elsewhere in this file (issuedOwnerMatches, verifyLoginCode,
-// SignUp's occupied checks, ...) is expressed purely in terms of "the
-// account currentPhoneOwner resolves to", so fixing this one lookup keeps
-// all of them correct for email-signup phones with no further changes.
 func (s *Service) currentPhoneOwner(ctx context.Context, phone string) (domain.User, bool, error) {
 	if s == nil || s.users == nil {
 		return domain.User{}, false, fmt.Errorf("user store is not configured")
-	}
-	if s.emailSignupEnabled {
-		if email, ok := domain.DecodeEmailPhone(phone); ok {
-			return s.users.ByEmail(ctx, email)
-		}
 	}
 	return s.users.ByPhone(ctx, phone)
 }
@@ -757,12 +679,22 @@ func (s *Service) deliverLoginCode(ctx context.Context, userID int64, phoneCodeH
 	if s.loginCodeDelivery == nil {
 		return ErrLoginCodeDeliveryUnavailable
 	}
+	var template string
+	if s.loginCodeTemplate != nil {
+		resolved, err := s.loginCodeTemplate()
+		if err != nil {
+			return errors.Join(ErrLoginCodeDeliveryFailed, fmt.Errorf("resolve login code message template: %w", err))
+		}
+		template = resolved
+	} else {
+		template = s.resolveLoginCodeMessageTemplate()
+	}
 	now := time.Now()
 	if _, err := s.loginCodeDelivery.DeliverLoginCodeMessage(ctx, domain.LoginCodeDeliveryRequest{
 		UserID:        userID,
 		PhoneCodeHash: phoneCodeHash,
 		Code:          code,
-		Template:      s.resolveLoginCodeMessageTemplate(),
+		Template:      template,
 		Date:          int(now.Unix()),
 		ExpiresAt:     now.Add(s.codeTTL).Unix(),
 	}); err != nil {
@@ -1063,21 +995,11 @@ func (s *Service) CancelCodeForAuthKey(ctx context.Context, authKeyID [8]byte, p
 	return s.cancelCode(ctx, authKeyID, phone, phoneCodeHash)
 }
 
-// LoginEmailResetAvailable reports whether auth.resetLoginEmail's SMS
-// fallback could actually succeed on this deployment -- the exact same
-// condition ConsumeLoginEmailReset enforces. The RPC layer uses this to
-// decide whether to advertise reset_available_period at all, so the client
-// never offers a "Can't access this email?" escape hatch that can only ever
-// fail (or, before this was locked down, silently succeed with the
-// well-known fixed dev code).
-//
-// emailSignupEnabled accounts fail this even with a real phoneCodeSender:
-// their "phone" is a synthetic 888-prefixed display number
-// (domain.NewEmailSignupDisplayPhone), never a real number anyone can
-// receive SMS on -- email is the actual identity there, regardless of what
-// SMS infra exists for other (real-phone) accounts on this server.
+// LoginEmailResetAvailable reports whether this deployment can complete the
+// SMS fallback promised by auth.resetLoginEmail. Fixed development codes are
+// deliberately not a recovery channel.
 func (s *Service) LoginEmailResetAvailable() bool {
-	return s != nil && s.phoneCodeSender != nil && s.codes != nil && s.users != nil && !s.emailSignupEnabled
+	return s != nil && s.phoneCodeSender != nil && s.codes != nil && s.users != nil
 }
 
 // ConsumeLoginEmailReset authorizes auth.resetLoginEmail with the exact
@@ -1411,14 +1333,7 @@ func (s *Service) SignUp(ctx context.Context, auth domain.Authorization, phone, 
 	if !store.LoginCodeChannelVerifiable(rec.Channel) {
 		return domain.User{}, domain.Message{}, ErrCodeInvalid
 	}
-	// Email-signup accounts (888-encoded phone) already proved ownership of
-	// their email through the code they just entered — their whole identity
-	// is that email. The separate loginEmailRequireSetup gate exists to force
-	// a *phone*-based account to additionally configure a recovery/login
-	// email via the legacy VerifiedEmail/PendingEmail flow; it does not apply
-	// here and would otherwise permanently block SignUp for every
-	// email-signup account.
-	if s.requireLoginEmailSetup() && !rec.VerifiedEmail && strings.TrimSpace(rec.PendingEmail) == "" && !domain.IsEmailSignupPhone(phone) {
+	if s.loginEmailRequireSetup && !rec.VerifiedEmail && strings.TrimSpace(rec.PendingEmail) == "" {
 		return domain.User{}, domain.Message{}, ErrCodeInvalid
 	}
 	if current, currentFound, err := s.currentPhoneOwner(ctx, phone); err != nil {
@@ -1468,16 +1383,6 @@ func (s *Service) SignUp(ctx context.Context, auth domain.Authorization, phone, 
 		if err := s.loginEmails.SetLoginEmail(ctx, u.ID, rec.PendingEmail); err != nil {
 			return domain.User{}, domain.Message{}, err
 		}
-	} else if u.SignupEmail != "" && s.loginEmails != nil {
-		// Email-signup accounts have no phone number of their own to fall back
-		// on — the email they just verified *is* their account identity — so
-		// the "login email" shown in Settings (account_passwords.login_email,
-		// the older recovery-email feature reused for delivery) must be
-		// populated too, or a freshly created account looks like it has none
-		// configured even though it plainly does.
-		if err := s.loginEmails.SetLoginEmail(ctx, u.ID, u.SignupEmail); err != nil {
-			return domain.User{}, domain.Message{}, err
-		}
 	}
 	// Record the signup client IP so the lazy starting grants can be locked to
 	// one account per address, blocking account-recreation farming. Best-effort:
@@ -1493,24 +1398,10 @@ func (s *Service) SignUp(ctx context.Context, auth domain.Authorization, phone, 
 	if err := s.bind(ctx, auth, u.ID); err != nil {
 		return domain.User{}, domain.Message{}, err
 	}
-	// Anti-farming: withhold the Stars starting grant if this exact
-	// device+IP fingerprint already received one on another account.
-	// Best-effort -- a guard failure must never block account creation
-	// itself, only the bonus it would have handed out.
-	if s.starsGuard != nil {
-		_, _ = s.starsGuard.GuardStartingGrant(ctx, u.ID, auth.DeviceModel, auth.SystemVersion, auth.Platform, auth.IP)
-	}
-	// 给新账号预装一个默认贴纸集，让贴纸面板不至于空空如也。best-effort：装不上不阻断注册。
-	// 存量账号的同等安装见迁移 20260721202007。
-	if s.stickerSets != nil && s.defaultStickerSetID > 0 {
-		_ = s.stickerSets.InstallUserStickerSet(ctx, u.ID, s.defaultStickerSetID, domain.StickerSetKindStickers, false, int(time.Now().Unix()))
-	}
 	loginMessage := domain.Message{}
 	// A new account has no owner/dialog at issuance time. Only the development
 	// phone/App registration path creates its bootstrap 777000 message here;
-	// external SMS, email setup, and email-signup registration retain only
-	// their verified fact — every account additionally gets the welcome
-	// message below regardless of channel.
+	// external SMS and email setup registration retain only their verified fact.
 	if rec.Channel == codeChannelPhone {
 		loginMessage, err = s.recordLoginMessage(ctx, u.ID, rec.Code)
 		if err != nil {
@@ -1892,7 +1783,13 @@ func (s *Service) recordWelcomeMessage(ctx context.Context, u domain.User, clien
 	if s == nil || s.messages == nil || s.dialogs == nil {
 		return
 	}
-	method := domain.LoginMethodFromLabel(domain.SignInMethodLabel(u))
+	loginEmail := ""
+	if s.passwords != nil {
+		if settings, found, err := s.passwords.GetByUser(ctx, u.ID); err == nil && found {
+			loginEmail = settings.LoginEmail
+		}
+	}
+	method := domain.LoginMethodFromLabel(domain.SignInMethodLabel(loginEmail))
 	envDefault := s.welcomeMessagePhoneDefault
 	if method == domain.LoginMethodEmail {
 		envDefault = s.welcomeMessageEmailDefault
@@ -2093,52 +1990,6 @@ func authKeyIDInt64(id [8]byte) int64 {
 
 func normalizePhone(phone string) string {
 	return domain.NormalizePhone(phone)
-}
-
-// assignEmailSignupDisplayPhone generates a short "888" display number for a
-// new email-signup account (see domain.NewEmailSignupDisplayPhone),
-// re-rolling on the astronomically unlikely collision with an existing
-// account's phone. maxEmailSignupPhoneAttempts bounds the loop so a store
-// failure can't spin forever.
-const maxEmailSignupPhoneAttempts = 20
-
-func (s *Service) assignEmailSignupDisplayPhone(ctx context.Context) (string, error) {
-	prefix, err := randomEmailSignupPhonePrefix(s.emailSignupPhonePrefixes)
-	if err != nil {
-		return "", err
-	}
-	for i := 0; i < maxEmailSignupPhoneAttempts; i++ {
-		candidate, err := domain.NewEmailSignupDisplayPhone(prefix)
-		if err != nil {
-			return "", err
-		}
-		if _, found, err := s.users.ByPhone(ctx, candidate); err != nil {
-			return "", err
-		} else if !found {
-			return candidate, nil
-		}
-	}
-	return "", fmt.Errorf("assign email signup display phone: exhausted %d attempts", maxEmailSignupPhoneAttempts)
-}
-
-// randomEmailSignupPhonePrefix picks one entry at random from prefixes,
-// falling back to domain.EmailPhonePrefix ("888") when the list is empty —
-// config validation requires a non-empty list whenever email signup is
-// enabled, but store-agnostic callers (tests, WithEmailSignupPhonePrefixes
-// simply never called) shouldn't crash for lack of one.
-func randomEmailSignupPhonePrefix(prefixes []string) (string, error) {
-	if len(prefixes) == 0 {
-		return domain.EmailPhonePrefix, nil
-	}
-	if len(prefixes) == 1 {
-		return prefixes[0], nil
-	}
-	n, err := randomInt64()
-	if err != nil {
-		return "", err
-	}
-	idx := uint64(n) % uint64(len(prefixes))
-	return prefixes[idx], nil
 }
 
 func randomHex(n int) (string, error) {

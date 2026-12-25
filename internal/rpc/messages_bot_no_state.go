@@ -4,7 +4,8 @@ import (
 	"context"
 	"unicode/utf8"
 
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/tg"
+	"github.com/iamxvbaba/td/tgerr"
 
 	"telesrv/internal/domain"
 )
@@ -391,7 +392,8 @@ func (r *Router) onMessagesSetBotShippingResults(ctx context.Context, req *tg.Me
 // resolve only accepts the owning bot of that inquiry, so another bot cannot
 // answer on its behalf even if it obtains the query_id.
 func (r *Router) onMessagesSetBotPrecheckoutResults(ctx context.Context, req *tg.MessagesSetBotPrecheckoutResultsRequest) (bool, error) {
-	if _, err := r.callerBotID(ctx); err != nil {
+	botID, err := r.callerBotID(ctx)
+	if err != nil {
 		return false, err
 	}
 	if req == nil {

@@ -177,7 +177,7 @@ func TestPrivateExternalReplyAllReadPathsAndReplay(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE message_boxes SET reply_external=$2::jsonb WHERE private_message_id=$1`, res.SenderMessage.UID, encoded); err != nil {
 		t.Fatal(err)
 	}
-	down, err := os.ReadFile(filepath.Join("..", "..", "..", "deploy", "migrations", "20260908000002_private_external_reply.down.sql"))
+	down, err := os.ReadFile(filepath.Join("..", "..", "..", "deploy", "migrations", "0203_private_external_reply.down.sql"))
 	if err != nil {
 		t.Fatal(err)
 	}

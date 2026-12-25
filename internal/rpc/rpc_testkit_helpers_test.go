@@ -4,9 +4,9 @@ import (
 	"context"
 	"time"
 
-	"github.com/owpengram/owpengram-td/bin"
-	"github.com/owpengram/owpengram-td/clock"
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/bin"
+	"github.com/iamxvbaba/td/clock"
+	"github.com/iamxvbaba/td/tg"
 	"go.uber.org/zap/zaptest"
 
 	appchannels "telesrv/internal/app/channels"
@@ -255,4 +255,9 @@ func limitIDs(ids []int64, limit int) []int64 {
 		}
 	}
 	return out
+}
+
+func rpcTestBlocklistStores(contacts *memory.ContactStore, users *memory.UserStore, stories *memory.StoryStore, events *memory.UpdateEventStore) {
+	contacts.AttachBlocklistStores(stories, memory.NewPrivacyStore(), users, memory.NewChannelStore())
+	contacts.AttachUpdateEventStore(events)
 }

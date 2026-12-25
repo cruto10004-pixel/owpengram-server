@@ -28,20 +28,15 @@ type ProfilePhotoProvider = userprojection.ProfilePhotoProvider
 
 // Service provides user queries.
 type Service struct {
-	users     store.UserStore
-	cache     store.UserCache
-	contacts  store.ContactStore
-	photos    ProfilePhotoProvider
-	privacy   userprojection.PrivacyEvaluator
-	freezes   userprojection.AccountFreezeProvider
-	projector *userprojection.Projector
-	// hideThirdPartyVerification mirrors config.HideThirdPartyVerification:
-	// while true, ResolveUsername never resolves @marksbot
-	// (domain.VerifierBotUserID), so a client cannot discover it by username.
-	hideThirdPartyVerification bool
-	// reserved blocks UpdateUsername (self-service only) from claiming a
-	// config.ReservedUsernames entry -- see domain.ReservedUsernameSet.
-	reserved domain.ReservedUsernameSet
+	users           store.UserStore
+	cache           store.UserCache
+	contacts        store.ContactStore
+	photos          ProfilePhotoProvider
+	privacy         userprojection.PrivacyEvaluator
+	freezes         userprojection.AccountFreezeProvider
+	phones          store.CollectiblePhoneStore
+	phoneProjection userprojection.CollectiblePhoneProvider
+	projector       *userprojection.Projector
 }
 
 type usernameAvailabilityStore interface {
@@ -88,16 +83,20 @@ func WithAccountFreezeProvider(p userprojection.AccountFreezeProvider) Option {
 	return func(s *Service) { s.freezes = p }
 }
 
-// WithHideThirdPartyVerification mirrors config.HideThirdPartyVerification:
-// while true, ResolveUsername treats @marksbot as not found.
-func WithHideThirdPartyVerification(hidden bool) Option {
-	return func(s *Service) { s.hideThirdPartyVerification = hidden }
+// WithCollectiblePhoneStore enables collectible +888 ownership aliases and
+// their viewer-specific projection. Independent +888 login identities live in
+// users.phone and take lookup precedence over this optional alias registry.
+func WithCollectiblePhoneStore(p store.CollectiblePhoneStore) Option {
+	return func(s *Service) {
+		s.phones = p
+		s.phoneProjection = p
+	}
 }
 
-// WithReservedUsernames mirrors config.ReservedUsernames: UpdateUsername
-// (self-service only) refuses to set any of these.
-func WithReservedUsernames(names []string) Option {
-	return func(s *Service) { s.reserved = domain.NewReservedUsernameSet(names) }
+// WithCollectiblePhoneProvider overrides only response hydration while keeping
+// the full store for collectible-number resolve/admin paths.
+func WithCollectiblePhoneProvider(p userprojection.CollectiblePhoneProvider) Option {
+	return func(s *Service) { s.phoneProjection = p }
 }
 
 const (
@@ -126,6 +125,7 @@ func NewService(users store.UserStore, opts ...Option) *Service {
 		userprojection.WithPhotoProvider(s.photos),
 		userprojection.WithPrivacyEvaluator(s.privacy),
 		userprojection.WithAccountFreezeProvider(s.freezes),
+		userprojection.WithCollectiblePhoneProvider(s.phoneProjection),
 	)
 	return s
 }
@@ -336,16 +336,8 @@ func (s *Service) UpdateUsername(ctx context.Context, userID int64, username str
 		return domain.User{}, err
 	}
 	username = normalizeUsername(username)
-	// Re-submitting the username the account already has is a no-op, not a
-	// claim -- checked before any validation (including the reserved-word
-	// list) so a name that was fine to keep before this feature existed
-	// (or before it was added to config.ReservedUsernames) never gets
-	// rejected just because the client re-sent an unchanged value.
-	if self.Username == username {
-		return s.projectOne(ctx, self.ID, self)
-	}
 	if username != "" {
-		if !validUsername(username) || s.reserved.Contains(username) {
+		if !validUsername(username) {
 			return domain.User{}, domain.ErrUsernameInvalid
 		}
 		ok, err := s.checkUsernameAvailable(ctx, self.ID, username)
@@ -356,12 +348,15 @@ func (s *Service) UpdateUsername(ctx context.Context, userID int64, username str
 			return domain.User{}, domain.ErrUsernameOccupied
 		}
 	}
+	if self.Username == username {
+		return self, nil
+	}
 	u, err := s.users.UpdateUsername(ctx, self.ID, username)
 	if err != nil {
 		return domain.User{}, err
 	}
 	s.refreshCachedUsers(ctx, u)
-	return s.projectOne(ctx, self.ID, u)
+	return u, nil
 }
 
 // UpdateProfile changes the current user's base profile. Unset fields keep their original values.
@@ -393,14 +388,14 @@ func (s *Service) UpdateProfile(ctx context.Context, userID int64, update domain
 		return domain.User{}, domain.ErrAboutTooLong
 	}
 	if firstName == self.FirstName && lastName == self.LastName && about == self.About {
-		return s.projectOne(ctx, self.ID, self)
+		return self, nil
 	}
 	u, err := s.users.UpdateProfile(ctx, self.ID, firstName, lastName, about)
 	if err != nil {
 		return domain.User{}, err
 	}
 	s.refreshCachedUsers(ctx, u)
-	return s.projectOne(ctx, self.ID, u)
+	return u, nil
 }
 
 // SetPhone force-sets the authoritative phone for the trusted admin path. It
@@ -533,7 +528,7 @@ func (s *Service) GrantPremium(ctx context.Context, userID int64, months int) (d
 		return domain.User{}, err
 	}
 	s.refreshCachedUsers(ctx, updated)
-	return s.projectOne(ctx, userID, updated)
+	return updated, nil
 }
 
 // SetVerified sets/clears a user's verified flag. Verification is an account base fact and is consumed uniformly by all user projections.
@@ -552,14 +547,14 @@ func (s *Service) SetVerified(ctx context.Context, userID int64, verified bool) 
 		return domain.User{}, domain.ErrUserNotFound
 	}
 	if u.Verified == verified {
-		return s.projectOne(ctx, userID, u)
+		return u, nil
 	}
 	updated, err := s.users.SetVerified(ctx, userID, verified)
 	if err != nil {
 		return domain.User{}, err
 	}
 	s.refreshCachedUsers(ctx, updated)
-	return s.projectOne(ctx, userID, updated)
+	return updated, nil
 }
 
 // SetScamFake sets/clears a user's scam and fake flags (bots reuse the same path).
@@ -660,7 +655,7 @@ func (s *Service) UpdateEmojiStatus(ctx context.Context, userID int64, status do
 		return domain.User{}, err
 	}
 	s.refreshCachedUsers(ctx, u)
-	return s.projectOne(ctx, self.ID, u)
+	return u, nil
 }
 
 // UpdateEmojiStatusWithEvent uses the store's aggregate transaction when it
@@ -701,7 +696,7 @@ func (s *Service) validateEmojiStatusUpdate(ctx context.Context, userID int64, s
 		return domain.User{}, err
 	}
 	if !status.Valid() {
-		return domain.User{}, domain.ErrEmojiStatusCollectibleInvalid
+		return domain.User{}, domain.ErrStarGiftCollectibleInvalid
 	}
 	if !status.Empty() && !self.PremiumActiveAt(time.Now().Unix()) {
 		return domain.User{}, domain.ErrPremiumRequired
@@ -727,7 +722,7 @@ func (s *Service) UpdateBirthday(ctx context.Context, userID int64, birthday dom
 		return domain.User{}, err
 	}
 	s.refreshCachedUsers(ctx, u)
-	return s.projectOne(ctx, self.ID, u)
+	return u, nil
 }
 
 // UpdatePersonalChannel sets/clears the profile personal channel
@@ -743,7 +738,7 @@ func (s *Service) UpdatePersonalChannel(ctx context.Context, userID int64, chann
 		return domain.User{}, err
 	}
 	s.refreshCachedUsers(ctx, u)
-	return s.projectOne(ctx, self.ID, u)
+	return u, nil
 }
 
 // ObserveUserLanguage persists the latest normalized client language for
@@ -773,7 +768,7 @@ func (s *Service) UpdateColor(ctx context.Context, userID int64, forProfile bool
 		return domain.User{}, err
 	}
 	s.refreshCachedUsers(ctx, u)
-	return s.projectOne(ctx, self.ID, u)
+	return u, nil
 }
 
 // ResolveUsername resolves a username to a user; the caller must be logged in.
@@ -786,20 +781,13 @@ func (s *Service) ResolveUsername(ctx context.Context, currentUserID int64, user
 	// Resolution covers both the editable username slot (5..32) and
 	// Fragment-style collectible usernames (4..32). Keep the stricter
 	// validUsername check on create/update paths; only lookup accepts the
-	// collectible lower bound. Built-in system accounts (e.g. @gif, 3
-	// characters) are exempted from the floor itself -- they're fixed,
-	// server-controlled handles, not user input -- but still resolve through
-	// the normal DB-backed path below, so caching/projection/hidden-bot
-	// handling stay exactly as for any other account.
+	// collectible lower bound.
 	if !reservedSystemUsername && !domain.ValidCollectibleUsername(username) {
 		return domain.User{}, false, domain.ErrUsernameInvalid
 	}
 	u, found, err := s.users.ByUsername(ctx, username)
 	if err != nil || !found {
 		return u, found, err
-	}
-	if s.hideThirdPartyVerification && u.ID == domain.VerifierBotUserID {
-		return domain.User{}, false, nil
 	}
 	s.putCachedUsers(ctx, u)
 	u, err = s.projectOne(ctx, currentUserID, u)
@@ -826,16 +814,38 @@ func (s *Service) ResolvePhone(ctx context.Context, currentUserID int64, phone s
 	if _, err := s.loadSelf(ctx, currentUserID); err != nil {
 		return domain.User{}, false, err
 	}
-	phone = domain.NormalizePhone(phone)
-	if phone == "" {
+	canonicalPhone := domain.NormalizePhone(phone)
+	collectiblePhone := domain.NormalizeCollectiblePhone(phone)
+	validCollectible := domain.ValidCollectiblePhone(collectiblePhone)
+	if canonicalPhone == "" && !validCollectible {
 		return domain.User{}, false, domain.ErrPhoneNotOccupied
 	}
-	u, found, err := s.users.ByPhone(ctx, phone)
+	var (
+		u     domain.User
+		found bool
+		err   error
+	)
+	if canonicalPhone != "" {
+		u, found, err = s.users.ByPhone(ctx, canonicalPhone)
+	}
+	collectibleExclusive := false
+	if err != nil {
+		return u, false, err
+	}
+	if !found && s.phones != nil && validCollectible {
+		asset, assetErr := s.phones.CollectiblePhone(ctx, collectiblePhone)
+		if assetErr == nil && asset.Owned() {
+			u, found, err = s.loadBaseUserByID(ctx, asset.OwnerUserID)
+			collectibleExclusive = asset.AlwaysVisible()
+		} else if assetErr != nil && !errors.Is(assetErr, domain.ErrCollectiblePhoneNotFound) {
+			return domain.User{}, false, assetErr
+		}
+	}
 	if err != nil || !found {
 		return u, found, err
 	}
 	s.putCachedUsers(ctx, u)
-	if s.privacy != nil && u.ID != currentUserID {
+	if s.privacy != nil && u.ID != currentUserID && !collectibleExclusive {
 		allowed := false
 		var err error
 		if batch, ok := s.privacy.(userprojection.BatchPrivacyEvaluator); ok {

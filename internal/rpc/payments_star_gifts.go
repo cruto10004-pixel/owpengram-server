@@ -12,8 +12,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/owpengram/owpengram-td/tg"
-	"github.com/owpengram/owpengram-td/tgerr"
+	"github.com/iamxvbaba/td/tg"
+	"github.com/iamxvbaba/td/tgerr"
 	"go.uber.org/zap"
 
 	"telesrv/internal/branding"
@@ -501,6 +501,9 @@ func (r *Router) starsGiveawayPaymentForm(ctx context.Context, buyerUserID int64
 	if !ok {
 		return nil, notImplementedErr()
 	}
+	if err := r.devPaymentsErr(); err != nil {
+		return nil, err
+	}
 	now := int(r.clock.Now().Unix())
 	form, err := service.IssuePurchaseForm(ctx, domain.StarsPurchaseForm{
 		Kind: domain.StarsPurchaseGiveaway, BuyerUserID: buyerUserID, Giveaway: giveaway,
@@ -536,7 +539,7 @@ func (r *Router) onPaymentsGetStarGifts(ctx context.Context, hash int) (tg.Payme
 	_ = catalogHash
 	return &tg.PaymentsStarGifts{
 		Hash:  catalogHash,
-		Gifts: tgStarGifts(catalog),
+		Gifts: tgStarGifts(catalog, r.clock.Now().Unix()),
 		Chats: []tg.ChatClass{},
 		Users: []tg.UserClass{},
 	}, nil
@@ -819,7 +822,7 @@ func (r *Router) onPaymentsSendStarsForm(ctx context.Context, req *tg.PaymentsSe
 	}
 
 	switch inv := req.Invoice.(type) {
-	case *tg.InputInvoicePremiumGiftStars, *tg.InputInvoiceMessage:
+	case *tg.InputInvoicePremiumGiftStars:
 		return r.sendPremiumStarsForm(ctx, userID, req.FormID, inv)
 	case *tg.InputInvoiceStars:
 		if inv != nil {
@@ -1883,7 +1886,7 @@ func emptySavedStarGifts() *tg.PaymentsSavedStarGifts {
 func tgStarGifts(catalog []domain.StarGift, now int64) []tg.StarGiftClass {
 	out := make([]tg.StarGiftClass, 0, len(catalog))
 	for _, g := range catalog {
-		out = append(out, tgStarGift(g))
+		out = append(out, tgStarGift(g, now))
 	}
 	return out
 }
@@ -1939,7 +1942,7 @@ func tgStarGift(g domain.StarGift, now int64) *tg.StarGift {
 		gift.SetPerUserTotal(g.PerUserTotal)
 		gift.SetPerUserRemains(g.PerUserRemains)
 	}
-	if g.LockedUntilDate > 0 {
+	if g.LockedUntilDate > 0 && int64(g.LockedUntilDate) > now {
 		gift.SetLockedUntilDate(g.LockedUntilDate)
 	}
 	if g.Auction {
@@ -2086,7 +2089,7 @@ func tgSavedStarGifts(viewerUserID int64, gifts []domain.SavedStarGift, catalog 
 	for _, g := range gifts {
 		item := tg.SavedStarGift{
 			Date: g.Date,
-			Gift: tgSavedStarGiftGift(g, catalog, availability),
+			Gift: tgSavedStarGiftGift(g, catalog, availability, now),
 		}
 		if g.NameHidden {
 			item.NameHidden = true
@@ -2178,7 +2181,7 @@ func tgSavedStarGiftGift(g domain.SavedStarGift, catalog map[int64]domain.StarGi
 			gift.UpgradeTotal = current.SupplyTotal
 			gift.UpgradeIssued = current.Issued
 		}
-		out := tgStarGift(gift)
+		out := tgStarGift(gift, now)
 		out.ConvertStars = g.ConvertStars
 		// A gift won at auction must show the sale price (the winning bid); the catalog revision
 		// stores the starting price.

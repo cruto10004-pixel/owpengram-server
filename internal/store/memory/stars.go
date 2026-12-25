@@ -3,7 +3,6 @@ package memory
 import (
 	"context"
 	"sync"
-	"time"
 
 	"telesrv/internal/domain"
 )
@@ -92,56 +91,6 @@ func (s *StarsStore) Debit(_ context.Context, userID, amount int64, reason domai
 	st.balance -= amount
 	s.appendTxn(st, userID, -amount, reason, peer, date, title, desc)
 	return domain.StarsBalance{UserID: userID, Balance: st.balance, Granted: st.granted}, nil
-}
-
-func (s *StarsStore) ClaimMonthly(_ context.Context, userID, amount int64, date int, cooldown time.Duration) (domain.StarsBalance, bool, time.Time, error) {
-	if userID == 0 || amount <= 0 {
-		return domain.StarsBalance{}, false, time.Time{}, domain.ErrStarsInvalidAmount
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	st := s.states[userID]
-	if st == nil {
-		st = &starsState{}
-		s.states[userID] = st
-	}
-	now := time.Unix(int64(date), 0).UTC()
-	if !st.claimedAt.IsZero() {
-		nextAt := st.claimedAt.Add(cooldown)
-		if now.Before(nextAt) {
-			return domain.StarsBalance{UserID: userID, Balance: st.balance, Granted: st.granted}, false, nextAt, nil
-		}
-	}
-	st.balance += amount
-	st.claimedAt = now
-	s.appendTxn(st, userID, amount, domain.StarsReasonMonthlyClaim, domain.Peer{}, date, "Monthly Stars claim", "")
-	return domain.StarsBalance{UserID: userID, Balance: st.balance, Granted: st.granted}, true, now.Add(cooldown), nil
-}
-
-// DeviceFingerprintGranted always reports false: this in-memory test double
-// has no authorizations table to join against (that lives in a separate
-// memory store), so it can't answer the cross-store question the postgres
-// implementation joins for. The device/IP guard is proven against real
-// Postgres -- see internal/store/postgres/stars_integration_test.go.
-func (s *StarsStore) DeviceFingerprintGranted(_ context.Context, _ int64, _, _, _, _ string, _ int) (bool, error) {
-	return false, nil
-}
-
-// SkipStartingGrant mirrors postgres: idempotently marks granted=true with
-// balance 0 so EnsureGrant's lazy path never retries it.
-func (s *StarsStore) SkipStartingGrant(_ context.Context, userID int64) error {
-	if userID == 0 {
-		return nil
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	st := s.states[userID]
-	if st == nil {
-		st = &starsState{}
-		s.states[userID] = st
-	}
-	st.granted = true
-	return nil
 }
 
 func (s *StarsStore) ListTransactions(_ context.Context, userID int64, query domain.StarsTransactionQuery) (domain.StarsTransactionPage, error) {

@@ -3,10 +3,10 @@ package rpc
 import (
 	"context"
 
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/tg"
 	"go.uber.org/zap"
 
-	"github.com/owpengram/owpengram-td/tlprofile"
+	"github.com/iamxvbaba/td/tlprofile"
 	"telesrv/internal/domain"
 )
 
@@ -46,7 +46,11 @@ func (r *Router) onUpdatesGetState(ctx context.Context) (*tg.UpdatesState, error
 	if getStateEstablishesObservedBaseline(ctx) {
 		mode = domain.UpdateStateCommitDeliveredAndObservedBaseline
 	} else if err == nil {
-		r.log.Warn("updates.getState returned current snapshot without advancing observed baseline for client without audited baseline policy",
+		// iOS-and-other clients intentionally opt out of the audited baseline
+		// policy (see getStateEstablishesObservedBaseline) and are served the
+		// plain snapshot. That is the designed behavior, not an anomaly, so it
+		// is debug noise rather than a warn.
+		r.log.Debug("updates.getState returned current snapshot without advancing observed baseline for client without audited baseline policy",
 			r.contextLogFields(ctx)...)
 	}
 	if err != nil {
@@ -59,21 +63,6 @@ func (r *Router) onUpdatesGetState(ctx context.Context) (*tg.UpdatesState, error
 	r.stageUpdatesBaselineAfterDelivery(ctx, userID, &st, mode, nil, true)
 	out := tgUpdateState(st)
 	return ptr(out), nil
-}
-
-// peerDialogsState is the state attached to messages.peerDialogs: the
-// account's current pts, as Telegram returns it, not this device's confirmed
-// cursor. That cursor only moves on getState/getDifference, so it trails every
-// update the client has already taken from a push. Web K compares this pts with
-// its own before applying a reloaded dialog and retries until they match: with
-// the trailing cursor they never did, so the first message to a new peer never
-// got a dialog and every later reload queued behind it. The value commits
-// nothing; only getState/getDifference move the device cursor.
-func (r *Router) peerDialogsState(ctx context.Context, userID int64) (domain.UpdateState, error) {
-	if r.deps.Updates == nil {
-		return domain.UpdateState{Date: int(r.clock.Now().Unix())}, nil
-	}
-	return r.deps.Updates.CurrentState(ctx, userID)
 }
 
 func getStateEstablishesObservedBaseline(ctx context.Context) bool {

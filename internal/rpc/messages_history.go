@@ -3,8 +3,7 @@ package rpc
 import (
 	"context"
 	"errors"
-	"github.com/owpengram/owpengram-td/tg"
-	"github.com/owpengram/owpengram-td/tgerr"
+	"github.com/iamxvbaba/td/tg"
 	"sort"
 	"telesrv/internal/domain"
 	"unicode/utf8"
@@ -937,7 +936,8 @@ func (r *Router) messageFilterFromSearchRequest(ctx context.Context, userID int6
 		filter.HasPeer = true
 		filter.Peer = peer
 	}
-	if req.FromID != nil {
+	_, hasFrom := req.GetFromID()
+	if req.FromID != nil || hasFrom {
 		from, err := r.checkedMessageReadPeer(ctx, userID, req.FromID, true)
 		if err != nil {
 			return domain.MessageFilter{}, err
@@ -961,7 +961,7 @@ func (r *Router) messageFilterFromSearchRequest(ctx context.Context, userID int6
 		if savedPeerInput == nil {
 			return domain.MessageFilter{}, peerIDInvalidErr()
 		}
-		savedPeer, err := r.checkedDomainPeerFromInputPeer(ctx, userID, savedPeerInput)
+		savedPeer, err := r.checkedMessageReadPeer(ctx, userID, savedPeerInput, false)
 		if err != nil {
 			return domain.MessageFilter{}, err
 		}

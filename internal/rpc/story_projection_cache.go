@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/tg"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"

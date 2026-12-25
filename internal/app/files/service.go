@@ -14,6 +14,8 @@ import (
 	"telesrv/internal/domain"
 	"telesrv/internal/store"
 
+	"telesrv/internal/app/files/botavatars"
+
 	"go.uber.org/zap"
 	"golang.org/x/sync/singleflight"
 )
@@ -69,14 +71,10 @@ type Service struct {
 	// stickers/reactions/avatars are pulled by many users at once).
 	blobMetaSF         singleflight.Group
 	blobBytesSF        singleflight.Group
+	blobRangeSF        singleflight.Group
 	stickerSetCache    *stickerSetFullCache
 	stickerSetNegCache *stickerSetNegativeCache
 	uploadQuota        domain.UploadPartQuota
-	spaceGuard         SpaceGuard
-	// maxUploadFileBytes caps a single upload's total assembled size (sum of
-	// all parts). <=0 means unlimited (still bounded by the protocol's own
-	// MaxUploadPartBytes*MaxUploadParts ceiling). See WithMaxUploadFileBytes.
-	maxUploadFileBytes int64
 	mapTiles           *mapTileProxy
 	mapTileSlots       chan struct{}
 	thumbsReadSlots    chan struct{}
@@ -155,109 +153,12 @@ func WithUploadPartQuota(quota domain.UploadPartQuota) Option {
 	}
 }
 
-// WithSpaceGuard installs the low-disk-space upload guard. Not calling this
-// (or passing nil) leaves the default NoopSpaceGuard, which never rejects.
-func WithSpaceGuard(guard SpaceGuard) Option {
-	return func(s *Service) {
-		if guard != nil {
-			s.spaceGuard = guard
-		}
-	}
-}
-
-// WithMaxUploadFileBytes caps a single uploaded file's total assembled size
-// (sum of all parts, not any one part) -- TELESRV_STORAGE_MAX_UPLOAD_FILE_BYTES.
-// <=0 leaves it unlimited (still bounded by MaxUploadPartBytes*MaxUploadParts).
-func WithMaxUploadFileBytes(maxBytes int64) Option {
-	return func(s *Service) {
-		s.maxUploadFileBytes = maxBytes
-	}
-}
-
-// WithAdditionalBlobBackend registers a non-active blob backend purely for
-// reading/deleting rows written while it used to be active. Register the
-// previous backend here whenever TELESRV_BLOB_BACKEND changes and the old
-// backend's storage/credentials are still reachable -- otherwise every file
-// written before the switch becomes unreadable (see Service.otherBackends).
-func WithAdditionalBlobBackend(backend BlobBackend) Option {
-	return func(s *Service) {
-		if backend == nil {
-			return
-		}
-		if s.otherBackends == nil {
-			s.otherBackends = make(map[string]BlobBackend, 1)
-		}
-		s.otherBackends[backend.Name()] = backend
-	}
-}
-
-// WithUploadPartBackend overrides where transient upload-part chunks are
-// staged before assembly, independent of the permanent blob backend passed
-// to NewService. Needed when the permanent backend is s3 (S3FS doesn't
-// implement UploadPartBackend -- chunk-per-request S3 round trips aren't
-// worth it for scratch data deleted within minutes): pass a LocalFS here so
-// uploads keep working, while permanent blobs still land in s3.
+// WithUploadPartBackend separates transient upload staging from permanent blob
+// storage. S3 mode uses a local implementation here without making localfs a
+// permanent read/write fallback.
 func WithUploadPartBackend(backend UploadPartBackend) Option {
 	return func(s *Service) {
-		if backend != nil {
-			s.uploadParts = backend
-		}
-	}
-}
-
-// WithGifCatalog injects the store backing the admin-curated GIF catalog
-// (AdminUploadGifMaterial/AdminCreateGifCatalogEntry and friends below, plus
-// the ListGifCatalog the built-in @gif inline bot reads through
-// bots.gifCatalogSource). Without it those methods report
-// domain.ErrGifCatalogUnavailable.
-func WithGifCatalog(c store.GifCatalogStore) Option {
-	return func(s *Service) {
-		if c != nil {
-			s.gifCatalog = c
-		}
-	}
-}
-
-// WithStorageRetentionAges configures the per-category storage retention age
-// overrides (Config.StorageRetentionMaxAgeByCategory/-MaxAgeAvatar) plus the
-// shared global fallback age (Config.StorageRetentionMaxAge), consumed by
-// categoryRetentionAge/avatarRetentionAge in retention.go.
-func WithStorageRetentionAges(global time.Duration, byCategory map[domain.MediaCategory]time.Duration, avatarMaxAge time.Duration) Option {
-	return func(s *Service) {
-		s.storageRetentionGlobalMaxAge = global
-		s.storageRetentionCategoryAges = byCategory
-		s.storageRetentionAvatarMaxAge = avatarMaxAge
-	}
-}
-
-// WithStorageMaxTotalBytes records TELESRV_STORAGE_MAX_TOTAL_BYTES for
-// EvictOldestMediaOverBudget's active-eviction trigger threshold, reusing the
-// same cap SpaceGuard already enforces against new uploads.
-func WithStorageMaxTotalBytes(maxBytes int64) Option {
-	return func(s *Service) {
-		s.storageMaxTotalBytes = maxBytes
-	}
-}
-
-// WithSecretChatDeleteFileAfterDownload enables DeleteEncryptedFileBlob's
-// actual deletion (TELESRV_SECRET_CHAT_DELETE_FILE_AFTER_DOWNLOAD). Default
-// true -- see that env var's doc comment in internal/config/config.go for
-// why (secret-chat blobs have no other cleanup path at all otherwise).
-// Passing false opts back out for a self-hoster who wants the ciphertext
-// kept around regardless.
-func WithSecretChatDeleteFileAfterDownload(enabled bool) Option {
-	return func(s *Service) {
-		s.secretChatDeleteFileAfterDownload = enabled
-	}
-}
-
-// WithGifSeedDir records the gif seed directory (cfg.GifSeedDir) so
-// AdminDeleteUncategorizedGifs can remove a seed-imported entry's source
-// file alongside its DB row -- see the field's doc comment for why that
-// matters.
-func WithGifSeedDir(dir string) Option {
-	return func(s *Service) {
-		s.gifSeedDir = dir
+		s.uploadParts = backend
 	}
 }
 
@@ -415,15 +316,29 @@ func NewService(media store.MediaStore, blobs BlobBackend, dc int, opts ...Optio
 	return s
 }
 
-// backendFor resolves the BlobBackend that actually holds a given blob row,
-// which is not necessarily the currently active s.blobs -- a row written
-// before a TELESRV_BLOB_BACKEND switch stays on whichever backend wrote it.
-// Falls back to the active backend for an empty/unset name (older rows
-// predating this field) rather than failing a previously-working read.
-func (s *Service) backendFor(backend domain.MediaBackend) (BlobBackend, error) {
-	name := string(backend)
-	if name == "" || name == s.blobs.Name() {
-		return s.blobs, nil
+// txMediaStore is a subset of store.MediaStore that supports transactions.
+type txMediaStore interface {
+	store.MediaStore
+	WithTx(ctx context.Context, fn func(ctx context.Context, txMedia store.MediaStore) error) error
+}
+
+// SeedTx implements botavatars.AvatarSetter. It runs fn inside a single
+// transaction holding the PostgreSQL advisory lock that serialises bot-avatar
+// seeding across instances. If fn returns an error the transaction is rolled
+// back (including any media created inside), otherwise it is committed. This
+// makes the check+create+bind sequence atomic and orphan-free.
+//
+// The avatar pipeline needs more than the media store: creating the Premium
+// bot's animated avatar stages bytes through uploadParts (SaveFilePart) and
+// derives the video still through thumbs. Both, along with every other
+// configured dependency, are carried onto the transaction-scoped service;
+// only media is swapped for its transactional view. The singleflight groups
+// and the premiumPromo mutex are deliberately re-initialised fresh because a
+// lock must never be copied after it has been used by the outer service.
+func (s *Service) SeedTx(ctx context.Context, fn func(ctx context.Context, tx botavatars.AvatarSetter) error) error {
+	txMs, ok := s.media.(txMediaStore)
+	if !ok {
+		return fmt.Errorf("bot avatar: media store does not support transactions")
 	}
 	return txMs.WithTx(ctx, func(ctx context.Context, txMedia store.MediaStore) error {
 		txService := &Service{
@@ -502,16 +417,6 @@ func (s *Service) SaveBigFilePart(ctx context.Context, ownerUserID, fileID int64
 func (s *Service) saveFilePart(ctx context.Context, part domain.UploadPart, bytes []byte) error {
 	if s.uploadParts == nil {
 		return fmt.Errorf("upload part backend not configured")
-	}
-	// Cheapest possible rejection point: reject before any disk write once
-	// the permanent blob backend is low on space. Upload parts themselves
-	// always land on local scratch disk (see UploadPartBackend), but a
-	// low-space condition on the permanent backend means assembly will
-	// fail anyway, so there's no point accepting more chunks toward it.
-	if allowed, err := s.spaceGuard.Allow(int64(len(bytes))); err != nil {
-		return err
-	} else if !allowed {
-		return domain.ErrStorageFull
 	}
 	slot, err := s.checkUploadPartQuota(ctx, part)
 	if err != nil {
@@ -607,6 +512,7 @@ type blobMetaResult struct {
 type blobBytesResult struct {
 	data        []byte
 	total       int64
+	rangeSHA256 [sha256.Size]byte
 	cacheable   bool
 	cacheHit    bool
 	cacheFilled bool
@@ -621,6 +527,7 @@ type getFileCacheLog struct {
 	byteCacheHit      bool
 	byteCacheFilled   bool
 	byteSingleflight  bool
+	rangeSingleflight bool
 	backendRead       bool
 	source            string
 }
@@ -663,27 +570,25 @@ func (s *Service) GetFile(ctx context.Context, req domain.FileDownloadRequest) (
 		}
 		blob = res.blob
 	}
-	backend, err := s.backendFor(blob.Backend)
-	if err != nil {
-		return domain.FileChunk{}, false, err
+	if blob.Backend != domain.MediaBackend(s.blobs.Name()) {
+		return domain.FileChunk{}, false, fmt.Errorf(
+			"blob backend mismatch for %q: stored=%q configured=%q",
+			blob.LocationKey, blob.Backend, s.blobs.Name(),
+		)
 	}
 	if blob.Size > 0 && blob.Size <= blobBytesCacheMaxEntryBytes {
 		cacheLog.byteCacheEligible = true
 		if data, ok := s.byteCache.get(blob.ObjectKey); ok {
 			cacheLog.byteCacheHit = true
 			cacheLog.source = "byte_cache"
-			return domain.FileChunk{
-				Bytes:    sliceBlobBytes(data, req.Offset, int64(req.Limit)),
-				MimeType: blob.MimeType,
-				Total:    int64(len(data)),
-			}, true, nil
+			return immutableFileChunk(blob, viewBlobBytes(data, req.Offset, int64(req.Limit)), int64(len(data)), req.Offset), true, nil
 		}
 		// Concurrent first access to the same object_key's small blob is merged into one full backend read + one byteCache fill.
 		v, err, shared := s.blobBytesSF.Do(blob.ObjectKey, func() (any, error) {
 			if cached, ok := s.byteCache.get(blob.ObjectKey); ok {
 				return blobBytesResult{data: cached, total: int64(len(cached)), cacheable: true, cacheHit: true}, nil
 			}
-			data, total, err := backend.GetRange(ctx, blob.ObjectKey, 0, blobBytesCacheMaxEntryBytes+1)
+			data, total, err := s.blobs.GetRange(ctx, blob.ObjectKey, 0, blobBytesCacheMaxEntryBytes+1)
 			if err != nil {
 				return blobBytesResult{}, err
 			}
@@ -707,11 +612,7 @@ func (s *Service) GetFile(ctx context.Context, req domain.FileDownloadRequest) (
 			} else {
 				cacheLog.source = "backend_fill_byte_cache"
 			}
-			return domain.FileChunk{
-				Bytes:    sliceBlobBytes(res.data, req.Offset, int64(req.Limit)),
-				MimeType: blob.MimeType,
-				Total:    res.total,
-			}, true, nil
+			return immutableFileChunk(blob, viewBlobBytes(res.data, req.Offset, int64(req.Limit)), res.total, req.Offset), true, nil
 		}
 		// Size mismatch/over limit: fall through to the on-demand range read below (same as the original behavior).
 		cacheLog.source = "backend_range_uncacheable"
@@ -720,15 +621,71 @@ func (s *Service) GetFile(ctx context.Context, req domain.FileDownloadRequest) (
 	if cacheLog.source == "unknown" {
 		cacheLog.source = "backend_range"
 	}
-	data, total, err := backend.GetRange(ctx, blob.ObjectKey, req.Offset, int64(req.Limit))
+	rangeKey := fmt.Sprintf("%s:%d:%d", blob.ObjectKey, req.Offset, req.Limit)
+	v, err, shared := s.blobRangeSF.Do(rangeKey, func() (any, error) {
+		data, total, err := s.blobs.GetRange(ctx, blob.ObjectKey, req.Offset, int64(req.Limit))
+		if err != nil {
+			return blobBytesResult{}, err
+		}
+		return blobBytesResult{data: data, total: total, rangeSHA256: sha256.Sum256(data)}, nil
+	})
+	cacheLog.rangeSingleflight = shared
 	if err != nil {
 		return domain.FileChunk{}, false, fmt.Errorf("read blob %q: %w", blob.LocationKey, err)
+	}
+	res := v.(blobBytesResult)
+	return immutableFileChunkWithDigest(blob, res.data, res.total, req.Offset, res.rangeSHA256), true, nil
+}
+
+func immutableFileChunk(blob domain.FileBlob, data []byte, total, offset int64) domain.FileChunk {
+	return immutableFileChunkWithDigest(blob, data, total, offset, sha256.Sum256(data))
+}
+
+func immutableFileChunkWithDigest(blob domain.FileBlob, data []byte, total, offset int64, digest [sha256.Size]byte) domain.FileChunk {
+	if offset < 0 {
+		offset = 0
 	}
 	return domain.FileChunk{
 		Bytes:    data,
 		MimeType: blob.MimeType,
 		Total:    total,
-	}, true, nil
+		ImmutableRange: &domain.ImmutableFileRange{
+			Backend:     blob.Backend,
+			ObjectKey:   blob.ObjectKey,
+			Offset:      offset,
+			Length:      len(data),
+			Total:       total,
+			MimeType:    blob.MimeType,
+			RangeSHA256: digest,
+		},
+	}
+}
+
+// ReadImmutableFileRange is the replay-only byte path. It intentionally skips
+// location metadata and authorization: those facts were resolved by the fresh
+// RPC execution, while this capability names one immutable content-addressed
+// object and one digest-protected range.
+func (s *Service) ReadImmutableFileRange(ctx context.Context, source domain.ImmutableFileRange) ([]byte, error) {
+	if s == nil || s.blobs == nil {
+		return nil, fmt.Errorf("immutable blob backend is unavailable")
+	}
+	if source.ObjectKey == "" || source.Offset < 0 || source.Length < 0 || source.Total < 0 {
+		return nil, fmt.Errorf("invalid immutable file range")
+	}
+	if source.Backend != domain.MediaBackend(s.blobs.Name()) {
+		return nil, fmt.Errorf("immutable blob backend mismatch: source=%q configured=%q", source.Backend, s.blobs.Name())
+	}
+	data, total, err := s.blobs.GetRange(ctx, source.ObjectKey, source.Offset, int64(source.Length))
+	if err != nil {
+		return nil, fmt.Errorf("read immutable blob range: %w", err)
+	}
+	if total != source.Total || len(data) != source.Length {
+		return nil, fmt.Errorf("immutable blob range changed: total=%d/%d length=%d/%d", total, source.Total, len(data), source.Length)
+	}
+	if digest := sha256.Sum256(data); digest != source.RangeSHA256 {
+		return nil, fmt.Errorf("immutable blob range digest mismatch")
+	}
+	return data, nil
 }
 
 func (s *Service) logGetFileCache(req domain.FileDownloadRequest, blob domain.FileBlob, found bool, chunk domain.FileChunk, cacheLog getFileCacheLog, err error) {
@@ -745,6 +702,7 @@ func (s *Service) logGetFileCache(req domain.FileDownloadRequest, blob domain.Fi
 		zap.Bool("byte_cache_hit", cacheLog.byteCacheHit),
 		zap.Bool("byte_cache_filled", cacheLog.byteCacheFilled),
 		zap.Bool("byte_singleflight_shared", cacheLog.byteSingleflight),
+		zap.Bool("range_singleflight_shared", cacheLog.rangeSingleflight),
 		zap.Bool("backend_read", cacheLog.backendRead),
 		zap.Int("returned_bytes", len(chunk.Bytes)),
 		zap.Int64("total_bytes", chunk.Total),
@@ -760,10 +718,14 @@ func (s *Service) logGetFileCache(req domain.FileDownloadRequest, blob domain.Fi
 	if err != nil {
 		fields = append(fields, zap.Error(err))
 	}
-	s.log.Info("upload.getFile cache", fields...)
+	if err != nil {
+		s.log.Warn("upload.getFile cache failed", fields...)
+		return
+	}
+	s.log.Debug("upload.getFile cache", fields...)
 }
 
-func sliceBlobBytes(data []byte, offset, limit int64) []byte {
+func viewBlobBytes(data []byte, offset, limit int64) []byte {
 	total := int64(len(data))
 	if offset < 0 {
 		offset = 0
@@ -775,7 +737,10 @@ func sliceBlobBytes(data []byte, offset, limit int64) []byte {
 	if limit > 0 && offset+limit < end {
 		end = offset + limit
 	}
-	return append([]byte(nil), data[offset:end]...)
+	// Clip capacity at end so an accidental append cannot overwrite a neighboring
+	// range in the immutable cache entry. Element mutation remains forbidden by the
+	// FileChunk contract and is covered by ownership tests at every consumer boundary.
+	return data[offset:end:end]
 }
 
 // ---- Resource reads (reaction / sticker / document) ----
@@ -931,18 +896,9 @@ type assembledUploadBlob struct {
 // cleanupUploadParts only after the durable media metadata is successfully committed, so a metadata
 // write failure does not lose retryable upload parts.
 func (s *Service) assembleUploadBlob(ctx context.Context, ownerUserID, fileID int64, expectedParts int) (assembledUploadBlob, error) {
-	parts, total, err := s.loadAndValidateUploadParts(ctx, ownerUserID, fileID, expectedParts)
+	parts, _, err := s.loadAndValidateUploadParts(ctx, ownerUserID, fileID, expectedParts)
 	if err != nil {
 		return assembledUploadBlob{}, err
-	}
-	// Re-check free space against the full assembled size right before
-	// committing to the permanent blob backend: SaveFilePart already
-	// checked each chunk, but free space may have dropped since then over
-	// the lifetime of a large multi-part upload.
-	if allowed, err := s.spaceGuard.Allow(total); err != nil {
-		return assembledUploadBlob{}, err
-	} else if !allowed {
-		return assembledUploadBlob{}, domain.ErrStorageFull
 	}
 	if s.uploadParts == nil {
 		return assembledUploadBlob{}, fmt.Errorf("upload part backend not configured")
@@ -1013,11 +969,6 @@ func (s *Service) loadAndValidateUploadParts(ctx context.Context, ownerUserID, f
 		if total > DefaultUploadInFlightMaxBytes {
 			return nil, 0, domain.ErrFilePartsInvalid
 		}
-	}
-	// Checked against the total assembled size, not any single part --
-	// MaxUploadPartBytes above already bounds each part individually.
-	if s.maxUploadFileBytes > 0 && total > s.maxUploadFileBytes {
-		return nil, 0, domain.ErrFileTooLarge
 	}
 	return parts, total, nil
 }

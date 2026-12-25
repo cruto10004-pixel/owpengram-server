@@ -3,7 +3,7 @@ package rpc
 import (
 	"context"
 
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/tg"
 
 	"telesrv/internal/domain"
 )
@@ -33,6 +33,9 @@ func (r *Router) suggestedPostApprovalUpdatesWithPeerCacheAndOverlaysStrict(ctx 
 		if update := tgChannelUpdate(viewerUserID, result.Published.Event); update != nil {
 			updates = append(updates, update)
 		}
+	}
+	if result.PayerStarsBalance != nil && result.PayerStarsBalance.UserID == viewerUserID {
+		updates = append(updates, &tg.UpdateStarsBalance{Balance: &tg.StarsAmount{Amount: result.PayerStarsBalance.Balance}})
 	}
 	chats := r.monoforumChats(ctx, viewerUserID, result.Monoforum)
 	if result.Parent.ID != 0 {

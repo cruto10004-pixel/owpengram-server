@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/tg"
 
 	"telesrv/internal/compat/tdesktop"
 	"telesrv/internal/domain"

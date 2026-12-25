@@ -152,7 +152,7 @@ func (s *ChannelStore) boostCacheActive(db sqlcgen.DBTX) bool {
 
 // NewChannelStore creates a ChannelStore backed by a pgx pool (or transaction).
 func NewChannelStore(db sqlcgen.DBTX, opts ...ChannelStoreOption) *ChannelStore {
-	s := &ChannelStore{db: db}
+	s := &ChannelStore{db: db, paidReactionStartingGrant: domain.DefaultStarsStartingGrant}
 	for _, opt := range opts {
 		opt(s)
 	}

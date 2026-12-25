@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/owpengram/owpengram-td/clock"
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/clock"
+	"github.com/iamxvbaba/td/tg"
 	"go.uber.org/zap/zaptest"
 
 	appusers "telesrv/internal/app/users"

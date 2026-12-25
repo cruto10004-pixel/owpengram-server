@@ -6,9 +6,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/tg"
 
-	"github.com/owpengram/owpengram-td/tlprofile"
+	"github.com/iamxvbaba/td/tlprofile"
 	"telesrv/internal/app/users"
 	"telesrv/internal/compat/tdesktop"
 	"telesrv/internal/domain"
@@ -43,7 +43,6 @@ func (r *Router) registerUsers(d *tlprofile.Dispatcher) {
 	})
 }
 
-// onUsersGetUsers 处理 users.getUsers：支持 self 和已知 user peer（含 777000 官方账号）。
 func (r *Router) onUsersGetUsers(ctx context.Context, ids []tg.InputUserClass) ([]tg.UserClass, error) {
 	currentUserID, authorized, err := r.currentUserID(ctx)
 	if err != nil {
@@ -500,52 +499,6 @@ func (r *Router) buildUserFullProjection(ctx context.Context, currentUserID int6
 	// (applyPersonalChannelToUserFull), avoiding baking it into the per-(viewer,target)
 	// projection cache and resolving the same channel twice in build/chats.
 	return full, nil
-}
-
-// applyAccountRatingToUserFull projects the stored composite account rating
-// through the rating fields official clients already render. This is a
-// server-local policy score, not a claim that its inputs or thresholds match
-// Telegram's own service.
-//
-// The projection is built inside the existing per-(viewer,target) UserFull
-// cache, so a cache miss adds at most one primary-key read and a cache hit
-// adds none. Recompute and writes stay exclusively in the background
-// worker/admin paths.
-func (r *Router) applyAccountRatingToUserFull(ctx context.Context, viewerUserID int64, target domain.User, full *tg.UserFull) {
-	targetUserID := target.ID
-	if r.deps.AccountRatings == nil || full == nil || !domain.RatableAccount(targetUserID, target.Bot) {
-		return
-	}
-	rating, err := r.deps.AccountRatings.Rating(ctx, targetUserID)
-	if err != nil {
-		// Missing, disabled and temporarily unavailable projections all preserve
-		// the legacy wire shape instead of failing the surrounding profile read.
-		return
-	}
-	full.SetStarsRating(tgAccountRatingLevel(rating.LevelSnapshot()))
-	if viewerUserID == 0 || viewerUserID != targetUserID {
-		return
-	}
-	pending, ok := rating.PendingLevel()
-	if !ok {
-		return
-	}
-	full.SetStarsMyPendingRating(tgAccountRatingLevel(pending))
-	full.SetStarsMyPendingRatingDate(int(rating.PendingDate.Unix()))
-}
-
-// tgAccountRatingLevel maps the local level snapshot onto starsRating#1b0e4f07.
-// next_level_stars remains absent at the configured maximum local level.
-func tgAccountRatingLevel(in domain.AccountRatingLevel) tg.StarsRating {
-	out := tg.StarsRating{
-		Level:             in.Level,
-		CurrentLevelStars: in.CurrentLevelStars,
-		Stars:             in.Stars,
-	}
-	if in.HasNextLevelStars {
-		out.SetNextLevelStars(in.NextLevelStars)
-	}
-	return out
 }
 
 // userFullPrivacyVisibility evaluates every privacy-controlled UserFull field

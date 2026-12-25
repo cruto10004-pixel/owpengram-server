@@ -16,20 +16,10 @@ import (
 
 	"golang.org/x/text/language"
 
-	"telesrv/internal/app/files"
 	"telesrv/internal/branding"
 	"telesrv/internal/domain"
-	"telesrv/internal/embeddedpg"
 	"telesrv/internal/links"
 	"telesrv/internal/ton"
-)
-
-// Storage retention modes for TELESRV_STORAGE_RETENTION_MODE. See
-// Config.StorageRetentionMode for what each one does.
-const (
-	StorageRetentionModeOff    = "off"
-	StorageRetentionModeOrphan = "orphan"
-	StorageRetentionModeHard   = "hard"
 )
 
 const (
@@ -99,12 +89,10 @@ type Config struct {
 	// DefaultCountryCode is the ISO 3166-1 alpha-2 country code returned by help.getNearestDc.
 	// The client login page preselects the country and international dialing code from it; e.g. CN maps to +86.
 	DefaultCountryCode string
-	// StrictDCCheck turns on exact DC-ID validation for the permanent-key
-	// exchange (default off = lenient). See mtprotoedge.Options.StrictDC doc
-	// for the full rationale: telesrv is always a single physical backend,
-	// but the OwpenGram client forks intentionally alias dc_id 1..5 to it,
-	// so a mismatched client-chosen dc_id is expected, not an attack — strict
-	// mode exists only for a hypothetical future real multi-DC deployment.
+	// StrictDCCheck enables the default-off key-exchange DC-label diagnostic.
+	// The normal single-backend mode accepts every wire int32 label without
+	// partitioning auth keys, sessions, or business state. See
+	// mtprotoedge.Options.StrictDC for the optional strict behavior.
 	StrictDCCheck bool
 	// LogLevel is the zap level of the process logger (debug|info|warn|error).
 	// It is a Hot setting: a change is applied to the live logger without a
@@ -554,27 +542,12 @@ type Config struct {
 	S3UseSSL          bool
 	S3PathStyle       bool
 	S3CreateBucket    bool
-	// StorageLowSpaceGuardEnable turns on the pre-upload free-space check.
-	StorageLowSpaceGuardEnable bool
-	// StorageMinFreeBytes: for the localfs backend, reject new uploads once
-	// real free disk bytes fall below this. <=0 disables this check.
-	StorageMinFreeBytes int64
-	// StorageMaxTotalBytes: reject new uploads once total tracked blob
-	// bytes would exceed this -- the only meaningful "low space" signal for
-	// the s3 backend (no OS-level free space concept), and usable as an
-	// optional soft budget cap on localfs too. <=0 disables this check.
-	StorageMaxTotalBytes int64
-	// StorageMaxUploadFileBytes caps the total assembled size of a single
-	// uploaded file (sum of all its parts, not any one part) -- rejected at
-	// upload-finalize time with a FILE_TOO_BIG rpc error. <=0 disables this
-	// check (the only remaining ceiling is then the protocol's own part-count
-	// limit, files.MaxUploadPartBytes*files.MaxUploadParts, ~4GB). Validated
-	// at config-load time to never exceed that protocol ceiling -- a larger
-	// value could never actually be reached, so it's refused as a
-	// startup-time misconfiguration rather than silently accepted as a no-op.
-	StorageMaxUploadFileBytes int64
-	// StorageUsageRefreshInterval is how often the cached free-space/budget
-	// usage gauge refreshes; <=0 uses a 1 minute default.
+	// StorageLowSpaceGuardEnable enables both the local filesystem reserve and,
+	// when configured, the S3 tracked-byte budget. A successful initial capacity
+	// snapshot is required before the service starts accepting writes.
+	StorageLowSpaceGuardEnable  bool
+	StorageMinFreeBytes         int64
+	StorageMaxTotalBytes        int64
 	StorageUsageRefreshInterval time.Duration
 	// Abuse-hardening policies (see docs/abuse-hardening.md).
 	//
@@ -692,15 +665,13 @@ type Config struct {
 	DialogListSnapshotCacheMaxEntries int
 	DialogListSnapshotCacheMaxHeaders int64
 	DialogListSnapshotCacheTTL        time.Duration
-	// DialogListSnapshotRedisTTL controls the shared L2 in-process,
-	// version-addressed materialized owner snapshot lifetime (the field name
-	// predates removing Redis; the backing store is now internal/store/memory).
-	// Correctness comes from durable read-model generations rather than this TTL.
+	// DialogListSnapshotRedisTTL controls the cross-process, version-addressed
+	// materialized owner snapshot lifetime. Correctness comes from durable read-model
+	// generations rather than this TTL.
 	DialogListSnapshotRedisTTL time.Duration
 	// ActiveChannelIDs* controls the session-readiness owner membership page.
-	// L1 and the shared L2 in-process cache share the exact
-	// durable-generation/page identity; an L2 miss uses a bounded synchronous
-	// multi-owner PostgreSQL batch.
+	// L1 and Redis share the exact durable-generation/page identity; Redis miss
+	// uses a bounded synchronous multi-owner PostgreSQL batch.
 	ActiveChannelIDsCacheMaxEntries int
 	ActiveChannelIDsCacheTTL        time.Duration
 	ActiveChannelIDsRedisTTL        time.Duration
@@ -971,27 +942,27 @@ type Config struct {
 	StarGiftCraftChancePermille      int
 
 	// RatingEnabled controls the local admin-only composite account rating.
-	// Disabled keeps every local projection empty and refuses rating writes;
-	// no client-facing Telegram field changes in either mode.
+	// Disabled keeps every local projection empty and refuses rating writes; no
+	// client-facing Telegram field changes in either mode.
 	RatingEnabled bool
-	// RatingPendingDelay is how long a rating increase stays parked as a
-	// pending local score before it becomes the visible admin level. A
-	// decrease is always applied immediately: a penalty must not sit behind
-	// a delay. 0 applies every change immediately.
+	// RatingPendingDelay is how long a rating increase stays parked as a pending
+	// local score before it becomes the visible admin level. A decrease is
+	// always applied immediately: a penalty must not sit behind a delay.
+	// 0 applies every change immediately.
 	RatingPendingDelay time.Duration
 	// RatingRecomputeInterval / RatingRecomputeBatch drive the background
 	// recompute worker. The rating derives from signals owned by other
 	// subsystems, so freshness is a worker property, not a write-path one.
 	RatingRecomputeInterval time.Duration
 	RatingRecomputeBatch    int
-	// RatingStaleAfter is the projection age after which the worker
-	// recomputes a user.
+	// RatingStaleAfter is the projection age after which the worker recomputes a
+	// user.
 	RatingStaleAfter time.Duration
 	// Rating weights are the integer composite formula. Defaults mirror
-	// domain.DefaultAccountRatingWeights() exactly, so the shipped behaviour
-	// is identical whether or not these keys are set. Every weight is a
-	// magnitude: the penalties are subtracted by the domain formula, so all
-	// values are non-negative and a negative value fails startup.
+	// domain.DefaultAccountRatingWeights() exactly, so the shipped behaviour is
+	// identical whether or not these keys are set. Every weight is a magnitude:
+	// the penalties are subtracted by the domain formula, so all values are
+	// non-negative and a negative value fails startup.
 	RatingWeightStarsReceivedPermille int64
 	RatingWeightStarsSpentPermille    int64
 	RatingWeightMessageSent           int64
@@ -1000,8 +971,8 @@ type Config struct {
 	RatingWeightModerationCase        int64
 	RatingWeightScamPenalty           int64
 	RatingWeightFakePenalty           int64
-	// RatingActivityCap bounds the activity component so activity alone
-	// cannot outweigh Stars and moderation; 0 leaves it uncapped.
+	// RatingActivityCap bounds the activity component so activity alone cannot
+	// outweigh Stars and moderation; 0 leaves it uncapped.
 	RatingActivityCap int64
 	// DonationsEnabled is the master switch for crypto donations (deposit ->
 	// Stars). OFF by default, and that default is the point: the feature takes
@@ -1101,31 +1072,6 @@ type Config struct {
 	// verifier bots. 0 for either disables the budget.
 	BotVerificationRequestRateLimit  int
 	BotVerificationRequestRateWindow time.Duration
-	// BroadcastWorkerInterval / BroadcastWorkerBatch drive the system-broadcast
-	// delivery worker (internal/app/broadcast): an admin-created broadcast is
-	// snapshotted immediately, and this worker both enumerates "all"-mode
-	// recipients incrementally and drains delivery in batches, so sending to
-	// thousands of users never blocks the admin action itself.
-	BroadcastWorkerInterval time.Duration
-	// BroadcastWorkerBatch bounds one cycle's delivery claims.
-	BroadcastWorkerBatch int
-	// BroadcastWorkerMaterializeBatch bounds one cycle's "all"-mode recipient
-	// enumeration inserts.
-	BroadcastWorkerMaterializeBatch int
-	// BroadcastWorkerLease bounds how long a delivery worker holds a claimed
-	// recipient row before another cycle is allowed to reclaim it (e.g. after
-	// a crash mid-delivery).
-	BroadcastWorkerLease time.Duration
-
-	// HideThirdPartyVerification hides third-party bot verification instead of
-	// removing it: the admin panel drops its "Third-party marks" nav entry and
-	// refuses every botverification.* route with 404 (regardless of session
-	// permissions), and the built-in @marksbot service bot stops responding to
-	// messages entirely. Defaults to true because this feature is NOT FULLY
-	// FINISHED and may cause unstable server behavior -- it stays wired up
-	// (nothing is deleted) so it can be re-enabled later, but it should not be
-	// exposed on a deployment that isn't specifically testing it.
-	HideThirdPartyVerification bool
 
 	// CollectibleUsernameURLTemplate is the landing URL recorded on a minted
 	// collectible username when the mint request carries no explicit URL.
@@ -1294,22 +1240,13 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("TELESRV_PUBLIC_APP_LINK_BASE: %w", err)
 	}
-	// TELESRV_PUBLIC_WEB_BASE_URL is nullable: an explicitly empty value disables
-	// the "Open in Web" button on public landing pages instead of falling back
-	// to the default telesrv Web client URL.
-	publicWebBaseURL := envAllowEmptyOr("TELESRV_PUBLIC_WEB_BASE_URL", links.DefaultWebBaseURL)
-	if publicWebBaseURL != "" {
-		if publicWebBaseURL, err = links.ValidateBaseURL(publicWebBaseURL); err != nil {
-			return Config{}, fmt.Errorf("TELESRV_PUBLIC_WEB_BASE_URL: %w", err)
-		}
+	publicWebBaseURL, err := links.ValidateBaseURL(envOr("TELESRV_PUBLIC_WEB_BASE_URL", links.DefaultWebBaseURL))
+	if err != nil {
+		return Config{}, fmt.Errorf("TELESRV_PUBLIC_WEB_BASE_URL: %w", err)
 	}
-	publicAppName, err := links.ValidateAppName(envOr("TELESRV_PUBLIC_APP_NAME", links.DefaultAppName))
+	publicAppName, err := links.ValidateAppName(envOr("TELESRV_PUBLIC_APP_NAME", brandConfig.ProductName))
 	if err != nil {
 		return Config{}, fmt.Errorf("TELESRV_PUBLIC_APP_NAME: %w", err)
-	}
-	publicDownloadURL, err := links.ValidateBaseURL(envOr("TELESRV_PUBLIC_DOWNLOAD_URL", links.DefaultDownloadURL))
-	if err != nil {
-		return Config{}, fmt.Errorf("TELESRV_PUBLIC_DOWNLOAD_URL: %w", err)
 	}
 	countryCode, err := normalizeDefaultCountryCode(envOr("TELESRV_DEFAULT_COUNTRY_CODE", defaultCountryCode))
 	if err != nil {
@@ -1319,6 +1256,9 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("TELESRV_ADVERTISE_IP: %w", err)
 	}
+	// The composite rating weight defaults are the domain formula's own defaults;
+	// see RatingWeight* below.
+	defaultRatingWeights := domain.DefaultAccountRatingWeights()
 	adminScopedTokens, err := parseAdminScopedTokens(envAllowEmptyOr("TELESRV_ADMIN_SCOPED_TOKENS", ""))
 	if err != nil {
 		return Config{}, err
@@ -1372,17 +1312,7 @@ func Load() (Config, error) {
 	cfg := Config{
 		ListenAddr:      envOr("TELESRV_LISTEN", "0.0.0.0:2398"),
 		WebSocketEnable: envBoolOr("TELESRV_WEBSOCKET_ENABLE", true),
-		// Only local web-client dev servers, because a real deployment's own
-		// origin cannot be guessed and has to be added by whoever sets it up
-		// (a browser always sends Origin, so an unlisted one is a 403 and
-		// not a silent fallback -- see mtprotoedge.websocketRouteHandler).
-		// Both spellings of each: which one the browser sends depends on
-		// what was typed in the address bar, and matching is exact.
-		//   :8080 -- tweb / owpengram-web-client (`pnpm start`)
-		//   :1234 -- telegram-tt (WebA)
 		WebSocketAllowedOrigins: envListOr("TELESRV_WEBSOCKET_ALLOWED_ORIGINS", []string{
-			"http://localhost:8080",
-			"http://127.0.0.1:8080",
 			"http://localhost:1234",
 			"http://127.0.0.1:1234",
 		}),
@@ -1596,18 +1526,11 @@ func Load() (Config, error) {
 		StorageLowSpaceGuardEnable:        envBoolOr("TELESRV_STORAGE_LOW_SPACE_GUARD_ENABLE", true),
 		StorageMinFreeBytes:               envInt64Or("TELESRV_STORAGE_MIN_FREE_BYTES", 1<<30),
 		StorageMaxTotalBytes:              envInt64Or("TELESRV_STORAGE_MAX_TOTAL_BYTES", 0),
-		StorageMaxUploadFileBytes:         envInt64Or("TELESRV_STORAGE_MAX_UPLOAD_FILE_BYTES", 0),
 		StorageUsageRefreshInterval:       envDurationOr("TELESRV_STORAGE_USAGE_REFRESH_INTERVAL", time.Minute),
-		StorageRetentionMode:              strings.ToLower(strings.TrimSpace(envOr("TELESRV_STORAGE_RETENTION_MODE", StorageRetentionModeOff))),
-		StorageRetentionMaxAge:            envDurationOr("TELESRV_STORAGE_RETENTION_MAX_AGE", 30*24*time.Hour),
-		StorageRetentionMaxAgeByCategory:  storageRetentionMaxAgeByCategoryFromEnv(envDurationOr),
-		StorageRetentionMaxAgeAvatar:      envDurationOr("TELESRV_STORAGE_RETENTION_MAX_AGE_AVATAR", 0),
-		StorageEvictionEnable:             envBoolOr("TELESRV_STORAGE_EVICTION_ENABLE", false),
-		SecretChatDeleteFileAfterDownload: envBoolOr("TELESRV_SECRET_CHAT_DELETE_FILE_AFTER_DOWNLOAD", true),
 		StickerSeedDir:                    envOr("TELESRV_STICKER_SEED_DIR", "data/sticker-seed"),
+		GifSeedDir:                        envOr("TELESRV_GIF_SEED_DIR", "data/gifs"),
 		StickerSeedMaxSets:                envIntOr("TELESRV_STICKER_SEED_MAX_SETS", 300),
 		PremiumPromoSeedDir:               envOr("TELESRV_PREMIUM_PROMO_SEED_DIR", "data/premium-promo"),
-		GifSeedDir:                        envOr("TELESRV_GIF_SEED_DIR", "data/gifs"),
 		IdentityDir:                       envOr("TELESRV_IDENTITY_DIR", "data/identity"),
 		MapboxToken:                       envOr("TELESRV_MAPBOX_TOKEN", ""),
 		MapTileCacheDir:                   envOr("TELESRV_MAPTILE_CACHE_DIR", "data/maptiles"),
@@ -1790,7 +1713,23 @@ func Load() (Config, error) {
 		DonationWalletKey:                strings.TrimSpace(envAllowEmptyOr("TELESRV_DONATION_WALLET_KEY", "")),
 		DonationPollInterval:             envDurationOr("TELESRV_DONATION_POLL_INTERVAL", 5*time.Second),
 
-		CollectibleUsernameURLTemplate: strings.TrimSpace(envAllowEmptyOr("TELESRV_COLLECTIBLE_USERNAME_URL_TEMPLATE", "")),
+		RatingEnabled:           envBoolOr("TELESRV_RATING_ENABLED", true),
+		RatingPendingDelay:      envDurationOr("TELESRV_RATING_PENDING_DELAY", 24*time.Hour),
+		RatingRecomputeInterval: envDurationOr("TELESRV_RATING_RECOMPUTE_INTERVAL", 15*time.Minute),
+		RatingRecomputeBatch:    envIntOr("TELESRV_RATING_RECOMPUTE_BATCH", 500),
+		RatingStaleAfter:        envDurationOr("TELESRV_RATING_STALE_AFTER", 6*time.Hour),
+		// Weight defaults are read from the domain formula itself so the shipped
+		// behaviour cannot drift from domain.DefaultAccountRatingWeights().
+		RatingWeightStarsReceivedPermille: envInt64Or("TELESRV_RATING_WEIGHT_STARS_RECEIVED_PERMILLE", defaultRatingWeights.StarsReceivedPermille),
+		RatingWeightStarsSpentPermille:    envInt64Or("TELESRV_RATING_WEIGHT_STARS_SPENT_PERMILLE", defaultRatingWeights.StarsSpentPermille),
+		RatingWeightMessageSent:           envInt64Or("TELESRV_RATING_WEIGHT_MESSAGE_SENT", defaultRatingWeights.PerMessageSent),
+		RatingWeightAccountAgeDay:         envInt64Or("TELESRV_RATING_WEIGHT_ACCOUNT_AGE_DAY", defaultRatingWeights.PerAccountAgeDay),
+		RatingWeightGiftReceived:          envInt64Or("TELESRV_RATING_WEIGHT_GIFT_RECEIVED", defaultRatingWeights.PerGiftReceived),
+		RatingWeightModerationCase:        envInt64Or("TELESRV_RATING_WEIGHT_MODERATION_CASE", defaultRatingWeights.PerModerationCase),
+		RatingWeightScamPenalty:           envInt64Or("TELESRV_RATING_WEIGHT_SCAM_PENALTY", defaultRatingWeights.ScamPenalty),
+		RatingWeightFakePenalty:           envInt64Or("TELESRV_RATING_WEIGHT_FAKE_PENALTY", defaultRatingWeights.FakePenalty),
+		RatingActivityCap:                 envInt64Or("TELESRV_RATING_ACTIVITY_CAP", defaultRatingWeights.ActivityCap),
+		CollectibleUsernameURLTemplate:    strings.TrimSpace(envAllowEmptyOr("TELESRV_COLLECTIBLE_USERNAME_URL_TEMPLATE", "")),
 
 		// Official verification defaults ship the feature on with the official bar
 		// in place: user accounts are not accepted, a rejection costs a month, and
@@ -1822,11 +1761,6 @@ func Load() (Config, error) {
 		// verifier bots, and filing with a second company is not a retry of the first.
 		BotVerificationRequestRateLimit:  envIntOr("TELESRV_BOT_VERIFICATION_REQUEST_RATE_LIMIT", 5),
 		BotVerificationRequestRateWindow: envDurationOr("TELESRV_BOT_VERIFICATION_REQUEST_RATE_WINDOW", 24*time.Hour),
-		BroadcastWorkerInterval:          envDurationOr("TELESRV_BROADCAST_WORKER_INTERVAL", 3*time.Second),
-		BroadcastWorkerBatch:             envIntOr("TELESRV_BROADCAST_WORKER_BATCH", 50),
-		BroadcastWorkerMaterializeBatch:  envIntOr("TELESRV_BROADCAST_WORKER_MATERIALIZE_BATCH", 200),
-		BroadcastWorkerLease:             envDurationOr("TELESRV_BROADCAST_WORKER_LEASE", 30*time.Second),
-		HideThirdPartyVerification:       envBoolOr("TELESRV_HIDE_THIRD_PARTY_VERIFICATION", true),
 
 		GroupCallCheckTTL:        envDurationOr("TELESRV_GROUPCALL_CHECK_TTL", 45*time.Second),
 		GroupCallSweepInterval:   envDurationOr("TELESRV_GROUPCALL_SWEEP_INTERVAL", 10*time.Second),
@@ -1851,35 +1785,6 @@ func Load() (Config, error) {
 		LiveStreamFFmpegPath:  envOr("TELESRV_LIVESTREAM_FFMPEG_PATH", "ffmpeg"),
 		LiveStreamWorkDir:     envOr("TELESRV_LIVESTREAM_WORK_DIR", ""),
 		LiveStreamSegmentKeep: envIntOr("TELESRV_LIVESTREAM_SEGMENT_KEEP", 32),
-	}
-	// TELESRV_EDITION is retired; an .env written while it existed still
-	// carries it, and "portable" there meant the embedded PostgreSQL plus no
-	// MinIO to talk to.
-	legacyPortable := strings.EqualFold(strings.TrimSpace(envOr("TELESRV_EDITION", "")), "portable")
-	cfg.PostgresMode = ResolvePostgresMode(cfg.PostgresMode, envOr("TELESRV_EDITION", ""), envOr("TELESRV_POSTGRES_DSN", ""))
-	// With the embedded PostgreSQL the DSN is not a setting: it always points at
-	// the server owpengram-ctl starts (see internal/embeddedpg), whatever
-	// TELESRV_POSTGRES_DSN says. telesrv-admin computes the identical DSN here
-	// without ever starting a server of its own -- there must be exactly one.
-	if cfg.PostgresMode == PostgresModeEmbedded {
-		cfg.PostgresDSN = embeddedpg.DSN(cfg.EmbeddedPostgresPort)
-	}
-	if cfg.BlobBackendKind == "" {
-		if strings.TrimSpace(envOr("TELESRV_S3_ENDPOINT", "")) != "" {
-			cfg.BlobBackendKind = "s3"
-		} else {
-			cfg.BlobBackendKind = "localfs"
-		}
-	}
-	if legacyPortable {
-		cfg.BlobBackendKind = "localfs"
-		// A loopback S3 endpoint left in a portable .env can only be a MinIO
-		// container that is not running; cmd/telesrv builds the s3 backend
-		// whenever one is configured, so keeping it only bought a dial
-		// timeout on every start.
-		if isLoopbackHostPort(cfg.S3Endpoint) {
-			cfg.S3Endpoint = ""
-		}
 	}
 	if err := validateLoginEmailConfig(cfg); err != nil {
 		return Config{}, err
@@ -2165,9 +2070,6 @@ func validateBlobStorageConfig(cfg Config) error {
 	if cfg.StorageMaxTotalBytes < 0 {
 		return fmt.Errorf("TELESRV_STORAGE_MAX_TOTAL_BYTES must be non-negative")
 	}
-	if err := validateMaxUploadFileBytes(cfg.StorageMaxUploadFileBytes); err != nil {
-		return err
-	}
 	if cfg.StorageLowSpaceGuardEnable && cfg.StorageUsageRefreshInterval <= 0 {
 		return fmt.Errorf("TELESRV_STORAGE_USAGE_REFRESH_INTERVAL must be positive when storage capacity guard is enabled")
 	}
@@ -2195,48 +2097,40 @@ func validateBlobStorageConfig(cfg Config) error {
 	return nil
 }
 
-// AccountRatingWeights renders the configured composite rating formula. It
-// is the single conversion point between env keys and the domain formula,
-// so the app service and the admin explanation always use the same numbers.
-func (c Config) AccountRatingWeights() domain.AccountRatingWeights {
-	return domain.AccountRatingWeights{
-		StarsReceivedPermille: c.RatingWeightStarsReceivedPermille,
-		StarsSpentPermille:    c.RatingWeightStarsSpentPermille,
-		PerMessageSent:        c.RatingWeightMessageSent,
-		PerAccountAgeDay:      c.RatingWeightAccountAgeDay,
-		PerGiftReceived:       c.RatingWeightGiftReceived,
-		PerModerationCase:     c.RatingWeightModerationCase,
-		ScamPenalty:           c.RatingWeightScamPenalty,
-		FakePenalty:           c.RatingWeightFakePenalty,
-		ActivityCap:           c.RatingActivityCap,
+func parsePremiumPlans(raw string) ([]domain.PremiumPlan, error) {
+	parts := strings.Split(strings.TrimSpace(raw), ",")
+	if len(parts) == 0 {
+		return nil, fmt.Errorf("at least one plan is required")
 	}
-}
-
-// validateAccountRatingConfig rejects a formula or worker cadence that
-// cannot produce a reproducible rating. Weights are validated even when the
-// feature is disabled: enabling it later must not be the moment a typo is
-// discovered.
-func validateAccountRatingConfig(cfg Config) error {
-	if err := cfg.AccountRatingWeights().Validate(); err != nil {
-		return fmt.Errorf("TELESRV_RATING_WEIGHT_* and TELESRV_RATING_ACTIVITY_CAP must be non-negative: %w", err)
+	plans := make([]domain.PremiumPlan, 0, len(parts))
+	seen := make(map[int]struct{}, len(parts))
+	for index, item := range parts {
+		fields := strings.Split(strings.TrimSpace(item), ":")
+		if len(fields) != 3 {
+			return nil, fmt.Errorf("plan %q must use months:days:stars", item)
+		}
+		months, errMonths := strconv.Atoi(strings.TrimSpace(fields[0]))
+		days, errDays := strconv.Atoi(strings.TrimSpace(fields[1]))
+		amount, errAmount := strconv.ParseInt(strings.TrimSpace(fields[2]), 10, 64)
+		if errMonths != nil || errDays != nil || errAmount != nil ||
+			months <= 0 || days <= 0 || amount <= 0 {
+			return nil, fmt.Errorf("plan %q contains a non-positive integer", item)
+		}
+		if _, exists := seen[months]; exists {
+			return nil, fmt.Errorf("duplicate %d-month plan", months)
+		}
+		seen[months] = struct{}{}
+		plan := domain.PremiumPlan{
+			Months: months, DurationDays: days, AmountStars: amount,
+			Enabled: true, SortOrder: (index + 1) * 10,
+			Label: fmt.Sprintf("%d months", months), Version: 1,
+		}
+		if !plan.Valid() {
+			return nil, fmt.Errorf("plan %q exceeds Premium catalog bounds", item)
+		}
+		plans = append(plans, plan)
 	}
-	if cfg.RatingPendingDelay < 0 {
-		return fmt.Errorf("TELESRV_RATING_PENDING_DELAY must be non-negative")
-	}
-	const maxRatingPendingDelay = 30 * 24 * time.Hour
-	if cfg.RatingPendingDelay > maxRatingPendingDelay {
-		return fmt.Errorf("TELESRV_RATING_PENDING_DELAY must not exceed 720h")
-	}
-	if cfg.RatingRecomputeInterval <= 0 {
-		return fmt.Errorf("TELESRV_RATING_RECOMPUTE_INTERVAL must be positive")
-	}
-	if cfg.RatingStaleAfter <= 0 {
-		return fmt.Errorf("TELESRV_RATING_STALE_AFTER must be positive")
-	}
-	if cfg.RatingRecomputeBatch <= 0 || cfg.RatingRecomputeBatch > 10000 {
-		return fmt.Errorf("TELESRV_RATING_RECOMPUTE_BATCH must be 1..10000")
-	}
-	return nil
+	return plans, nil
 }
 
 // parseStarsTopupTiers parses the Stars catalog in USD minor units, e.g.
@@ -2828,14 +2722,14 @@ func validateVerificationConfig(cfg Config) error {
 	if cfg.BroadcastWorkerInterval <= 0 {
 		return fmt.Errorf("TELESRV_BROADCAST_WORKER_INTERVAL must be positive")
 	}
-	if cfg.BroadcastWorkerLease <= 0 {
-		return fmt.Errorf("TELESRV_BROADCAST_WORKER_LEASE must be positive")
+	if cfg.BroadcastWorkerLease <= 0 || cfg.BroadcastWorkerLease > time.Hour {
+		return fmt.Errorf("TELESRV_BROADCAST_WORKER_LEASE must be positive and at most 1h")
 	}
-	if cfg.BroadcastWorkerMaterializeBatch <= 0 || cfg.BroadcastWorkerMaterializeBatch > 1000 {
-		return fmt.Errorf("TELESRV_BROADCAST_WORKER_MATERIALIZE_BATCH must be 1..1000")
+	if cfg.BroadcastMaterializeBatch <= 0 || cfg.BroadcastMaterializeBatch > 1000 {
+		return fmt.Errorf("TELESRV_BROADCAST_MATERIALIZE_BATCH must be 1..1000")
 	}
-	if cfg.BroadcastWorkerBatch <= 0 || cfg.BroadcastWorkerBatch > 500 {
-		return fmt.Errorf("TELESRV_BROADCAST_WORKER_BATCH must be 1..500")
+	if cfg.BroadcastDeliveryBatch <= 0 || cfg.BroadcastDeliveryBatch > 500 {
+		return fmt.Errorf("TELESRV_BROADCAST_DELIVERY_BATCH must be 1..500")
 	}
 	if cfg.VerificationMaxActivePerUser < 0 || cfg.VerificationMaxActivePerUser > 50 {
 		return fmt.Errorf("TELESRV_VERIFICATION_MAX_ACTIVE_PER_USER must be 0..50")
@@ -2859,73 +2753,6 @@ func validateVerificationConfig(cfg Config) error {
 	// not "unlimited", it is a limiter that can never refill.
 	if cfg.BotVerificationRequestRateLimit > 0 && cfg.BotVerificationRequestRateWindow <= 0 {
 		return fmt.Errorf("TELESRV_BOT_VERIFICATION_REQUEST_RATE_WINDOW must be positive when TELESRV_BOT_VERIFICATION_REQUEST_RATE_LIMIT is set")
-	}
-	return nil
-}
-
-// validateStorageConfig checks the blob backend selection and storage
-// management (low-space guard, retention sweep) settings.
-func validateStorageConfig(cfg Config) error {
-	switch cfg.BlobBackendKind {
-	case "localfs":
-		// no extra requirements
-	case "s3":
-		if strings.TrimSpace(cfg.S3Endpoint) == "" {
-			return fmt.Errorf("TELESRV_S3_ENDPOINT is required when TELESRV_BLOB_BACKEND=s3")
-		}
-		if strings.TrimSpace(cfg.S3Bucket) == "" {
-			return fmt.Errorf("TELESRV_S3_BUCKET is required when TELESRV_BLOB_BACKEND=s3")
-		}
-	default:
-		return fmt.Errorf("TELESRV_BLOB_BACKEND must be \"localfs\" or \"s3\", got %q", cfg.BlobBackendKind)
-	}
-	if cfg.StorageMinFreeBytes < 0 {
-		return fmt.Errorf("TELESRV_STORAGE_MIN_FREE_BYTES must be non-negative")
-	}
-	if cfg.StorageMaxTotalBytes < 0 {
-		return fmt.Errorf("TELESRV_STORAGE_MAX_TOTAL_BYTES must be non-negative")
-	}
-	if err := validateMaxUploadFileBytes(cfg.StorageMaxUploadFileBytes); err != nil {
-		return err
-	}
-	if cfg.StorageUsageRefreshInterval < 0 {
-		return fmt.Errorf("TELESRV_STORAGE_USAGE_REFRESH_INTERVAL must be non-negative")
-	}
-	if cfg.StorageRetentionMaxAge < 0 {
-		return fmt.Errorf("TELESRV_STORAGE_RETENTION_MAX_AGE must be non-negative")
-	}
-	if cfg.StorageRetentionMaxAgeAvatar < 0 {
-		return fmt.Errorf("TELESRV_STORAGE_RETENTION_MAX_AGE_AVATAR must be non-negative")
-	}
-	switch cfg.StorageRetentionMode {
-	case StorageRetentionModeOff:
-		// no sweep; StorageRetentionMaxAge is ignored.
-	case StorageRetentionModeOrphan, StorageRetentionModeHard:
-		// StorageRetentionMaxAge (the shared default) is no longer required to
-		// be positive here: it can legitimately be 0 -- "no sweep by default"
-		// -- while individual TELESRV_STORAGE_RETENTION_MAX_AGE_<CATEGORY>/
-		// _AVATAR overrides opt specific categories in. The sweep itself
-		// (internal/app/files/retention.go) skips any category whose
-		// *effective* age (its own override, or this shared default) is <=0,
-		// so a 0 default with no overrides simply means the mode runs and
-		// purges nothing -- equivalent to "off" in practice, not dangerous.
-	default:
-		return fmt.Errorf("TELESRV_STORAGE_RETENTION_MODE must be \"off\", \"orphan\", or \"hard\", got %q", cfg.StorageRetentionMode)
-	}
-	return nil
-}
-
-// validateMaxUploadFileBytes checks TELESRV_STORAGE_MAX_UPLOAD_FILE_BYTES: it
-// must be non-negative, and if set (>0) must not exceed the protocol's own
-// part-count upload ceiling -- a larger configured value could never actually
-// be hit, so it's refused as a startup-time misconfiguration.
-func validateMaxUploadFileBytes(v int64) error {
-	if v < 0 {
-		return fmt.Errorf("TELESRV_STORAGE_MAX_UPLOAD_FILE_BYTES must be non-negative")
-	}
-	const protocolCeiling = int64(files.MaxUploadPartBytes) * int64(files.MaxUploadParts)
-	if v > protocolCeiling {
-		return fmt.Errorf("TELESRV_STORAGE_MAX_UPLOAD_FILE_BYTES (%d) must not exceed the protocol upload ceiling of %d bytes (%d parts x %d bytes)", v, protocolCeiling, files.MaxUploadParts, files.MaxUploadPartBytes)
 	}
 	return nil
 }
@@ -3125,16 +2952,6 @@ func validateLoginEmailConfig(cfg Config) error {
 	default:
 		return fmt.Errorf("TELESRV_SMTP_TLS must be starttls, tls, or none")
 	}
-	if cfg.EmailSignupEnable {
-		if len(cfg.EmailSignupPhonePrefixes) == 0 {
-			return fmt.Errorf("TELESRV_EMAIL_SIGNUP_PHONE_PREFIXES must not be empty when TELESRV_EMAIL_SIGNUP_ENABLE=true")
-		}
-		for _, prefix := range cfg.EmailSignupPhonePrefixes {
-			if !isDigitsOnly(prefix) || len(prefix) < 1 || len(prefix) > 4 {
-				return fmt.Errorf("TELESRV_EMAIL_SIGNUP_PHONE_PREFIXES entry %q must be 1-4 digits", prefix)
-			}
-		}
-	}
 	switch cfg.PhoneCodeDeliveryProvider {
 	case "development", "webhook":
 	default:
@@ -3145,13 +2962,8 @@ func validateLoginEmailConfig(cfg Config) error {
 	default:
 		return fmt.Errorf("TELESRV_EMAIL_CODE_DELIVERY_PROVIDER must be smtp or webhook")
 	}
-	// EmailSignupEnable shares the same delivery channel as LoginEmailEnable
-	// (see Config.EmailSignupEnable doc), so it must gate the webhook/SMTP
-	// requirement checks identically, or an email-signup-only deployment
-	// (LoginEmailEnable=false) would skip webhook URL validation and SMTP
-	// requiredness below even though it needs one of them configured.
 	webhookEnabled := cfg.PhoneCodeDeliveryProvider == "webhook" ||
-		((cfg.LoginEmailEnable || cfg.EmailSignupEnable) && cfg.EmailCodeDeliveryProvider == "webhook")
+		(cfg.LoginEmailEnable && cfg.EmailCodeDeliveryProvider == "webhook")
 	if webhookEnabled {
 		if cfg.OTPWebhookTimeout <= 0 {
 			return fmt.Errorf("TELESRV_OTP_WEBHOOK_TIMEOUT must be positive")
@@ -3161,17 +2973,17 @@ func validateLoginEmailConfig(cfg Config) error {
 			return fmt.Errorf("TELESRV_OTP_WEBHOOK_URL must be an absolute http(s) URL without userinfo")
 		}
 	}
-	if (!cfg.LoginEmailEnable && !cfg.EmailSignupEnable) || cfg.EmailCodeDeliveryProvider == "webhook" {
+	if !cfg.LoginEmailEnable || cfg.EmailCodeDeliveryProvider == "webhook" {
 		return nil
 	}
 	if strings.TrimSpace(cfg.SMTPHost) == "" {
-		return fmt.Errorf("TELESRV_SMTP_HOST is required when TELESRV_LOGIN_EMAIL_ENABLE=true or TELESRV_EMAIL_SIGNUP_ENABLE=true")
+		return fmt.Errorf("TELESRV_SMTP_HOST is required when TELESRV_LOGIN_EMAIL_ENABLE=true")
 	}
 	if cfg.SMTPPort <= 0 || cfg.SMTPPort > 65535 {
 		return fmt.Errorf("TELESRV_SMTP_PORT must be between 1 and 65535")
 	}
 	if strings.TrimSpace(cfg.SMTPFrom) == "" && strings.TrimSpace(cfg.SMTPUsername) == "" {
-		return fmt.Errorf("TELESRV_SMTP_FROM or TELESRV_SMTP_USERNAME is required when TELESRV_LOGIN_EMAIL_ENABLE=true or TELESRV_EMAIL_SIGNUP_ENABLE=true")
+		return fmt.Errorf("TELESRV_SMTP_FROM or TELESRV_SMTP_USERNAME is required when TELESRV_LOGIN_EMAIL_ENABLE=true")
 	}
 	if cfg.SMTPTimeout <= 0 {
 		return fmt.Errorf("TELESRV_SMTP_TIMEOUT must be positive")
@@ -3398,16 +3210,26 @@ func (e envSource) envAllowEmptyOr(key, def string) string {
 	return def
 }
 
-func isDigitsOnly(s string) bool {
-	if s == "" {
-		return false
+func postgresDSN(e envSource) string {
+	if dsn := e.envOr("TELESRV_POSTGRES_DSN", ""); dsn != "" {
+		return dsn
 	}
-	for _, c := range s {
-		if c < '0' || c > '9' {
-			return false
-		}
+	// Match Compose's ${TELESRV_POSTGRES_PASSWORD:-telesrv}: an explicitly
+	// empty process value overrides the file, then selects the local default.
+	password := e.envAllowEmptyOr("TELESRV_POSTGRES_PASSWORD", "")
+	if password == "" {
+		password = "telesrv"
 	}
-	return true
+	u := url.URL{
+		Scheme: "postgres",
+		User:   url.UserPassword("telesrv", password),
+		Host:   "127.0.0.1:5432",
+		Path:   "/telesrv_main",
+	}
+	query := u.Query()
+	query.Set("sslmode", "disable")
+	u.RawQuery = query.Encode()
+	return u.String()
 }
 
 func (e envSource) envListOr(key string, def []string) []string {
@@ -3470,6 +3292,7 @@ func validateStrictMTProtoCapacityEnv(e envSource) error {
 		"TELESRV_MTPROTO_RPC_GLOBAL_MAX_BYTES",
 		"TELESRV_MTPROTO_INBOUND_FRAME_GLOBAL_MAX_BYTES",
 		"TELESRV_MTPROTO_OUTBOUND_TRACKED_GLOBAL_MAX_BYTES",
+		"TELESRV_MTPROTO_OUTBOUND_CRITICAL_GLOBAL_MAX_BYTES",
 		"TELESRV_MTPROTO_OUTBOUND_WRITE_GLOBAL_MAX_BYTES",
 	} {
 		if raw := e.envOr(key, ""); raw != "" {
@@ -3530,30 +3353,4 @@ func (e envSource) envDurationOr(key string, def time.Duration) time.Duration {
 		}
 	}
 	return def
-}
-
-// isLoopbackHostPort reports whether hostPort ("host", "host:port" or
-// "[ipv6]:port") names this machine's loopback interface -- used by the
-// legacy portable install to tell "the MinIO the old compose file
-// started" apart from a genuinely external object store. A bare
-// "localhost"/"127.x"/"::1" counts; anything unparseable or non-loopback
-// does not.
-func isLoopbackHostPort(hostPort string) bool {
-	s := strings.TrimSpace(hostPort)
-	if s == "" {
-		return false
-	}
-	host := s
-	if h, _, err := net.SplitHostPort(s); err == nil {
-		host = h
-	}
-	host = strings.Trim(host, "[]")
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	addr, err := netip.ParseAddr(host)
-	if err != nil {
-		return false
-	}
-	return addr.IsLoopback()
 }

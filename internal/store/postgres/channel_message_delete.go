@@ -479,11 +479,6 @@ ORDER BY id`, channel.ID, id32)
 			// delete entry point silently skips it (official clients disable deletion for it).
 			continue
 		}
-		// Drop this message's media_references (storage GC); orphans the
-		// document/photo if this was its last live reference anywhere.
-		if err := removeMediaReferencesByKeyTx(ctx, tx, domain.MediaRefKindChannelMessage, channelMessageRefKey(channel.ID, id)); err != nil {
-			return nil, domain.ChannelUpdateEvent{}, channel, fmt.Errorf("remove deleted channel message media references: %w", err)
-		}
 		deleted = append(deleted, id)
 		if err := s.insertChannelAdminLogTx(ctx, tx, domain.ChannelAdminLogEvent{
 			ChannelID: channel.ID,

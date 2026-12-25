@@ -28,10 +28,6 @@ type Service struct {
 	activeIDsLoader   store.ActiveChannelIDsPageLoader
 	activeIDsMetrics  ActiveChannelIDsReadModelMetrics
 	botMemberIDsCache *activeBotMemberIDsCache
-	// reserved blocks the self-service UpdateUsername (not AdminSetUsername)
-	// from claiming a config.ReservedUsernames entry -- see
-	// domain.ReservedUsernameSet.
-	reserved domain.ReservedUsernameSet
 }
 
 type Option func(*Service)
@@ -128,14 +124,6 @@ func WithActiveChannelIDsReadModel(
 func WithSendPermissionChecker(c SendPermissionChecker) Option {
 	return func(s *Service) {
 		s.sendGate = c
-	}
-}
-
-// WithReservedUsernames mirrors config.ReservedUsernames: the self-service
-// UpdateUsername refuses to set any of these.
-func WithReservedUsernames(names []string) Option {
-	return func(s *Service) {
-		s.reserved = domain.NewReservedUsernameSet(names)
 	}
 }
 
@@ -620,19 +608,8 @@ func (s *Service) UpdateUsername(ctx context.Context, userID int64, req domain.U
 		return domain.Channel{}, domain.ErrChannelInvalid
 	}
 	req.Username = normalizeChannelUsername(req.Username)
-	// Re-submitting the username the channel already has is a no-op, not a
-	// claim -- checked before any validation (including the reserved-word
-	// list) so a name that was fine to keep before this feature existed (or
-	// before it was added to config.ReservedUsernames) never gets rejected
-	// just because the client re-sent an unchanged value.
-	current, err := s.channels.GetChannelByID(ctx, req.ChannelID)
-	if err != nil {
-		return domain.Channel{}, err
-	}
-	if !strings.EqualFold(current.Username, req.Username) {
-		if req.Username != "" && (!validChannelUsername(req.Username) || s.reserved.Contains(req.Username)) {
-			return domain.Channel{}, domain.ErrUsernameInvalid
-		}
+	if req.Username != "" && !validChannelUsername(req.Username) {
+		return domain.Channel{}, domain.ErrUsernameInvalid
 	}
 	return s.channels.UpdateUsername(ctx, req)
 }
@@ -688,8 +665,8 @@ func (s *Service) AdminSetEmojiStatus(ctx context.Context, channelID int64, stat
 	return s.channels.SetChannelEmojiStatusAdmin(ctx, channelID, status)
 }
 
-// AdminSetPhoto force-sets a channel's avatar through the admin path (no
-// permission checks, no "changed photo" service message).
+// AdminSetPhoto changes the channel base photo without fabricating a member
+// action or service message. It is a non-PTS administrative metadata repair.
 func (s *Service) AdminSetPhoto(ctx context.Context, channelID int64, photo domain.Photo) (domain.Channel, error) {
 	if s == nil || s.channels == nil || channelID == 0 || photo.ID == 0 {
 		return domain.Channel{}, domain.ErrChannelInvalid
@@ -1651,22 +1628,6 @@ func (s *Service) EditMessage(ctx context.Context, userID int64, req domain.Edit
 	return s.channels.EditChannelMessage(ctx, req)
 }
 
-// EditChannelMessageInternal performs a server-internal channel message edit
-// with no acting user -- currently only the storage retention sweep
-// (internal/app/files.notifyRetentionPurge), which needs to turn a purged
-// message into a visible notice but has no RPC caller/channel member behind
-// it. Bypasses the userID==0 gate EditMessage enforces for ordinary
-// RPC-driven edits; the store's own RetentionPurge bypass (see
-// EditChannelMessageRequest.RetentionPurge) enforces the actual permission
-// bypass semantics, so this refuses anything that isn't actually a retention
-// purge request rather than becoming a second general-purpose edit path.
-func (s *Service) EditChannelMessageInternal(ctx context.Context, req domain.EditChannelMessageRequest) (domain.EditChannelMessageResult, error) {
-	if s == nil || s.channels == nil || !req.RetentionPurge || req.RetentionPurgeAction == nil || req.ChannelID == 0 || req.ID <= 0 {
-		return domain.EditChannelMessageResult{}, domain.ErrChannelInvalid
-	}
-	return s.channels.EditChannelMessage(ctx, req)
-}
-
 // GetInlineBotMessage returns one live channel message addressed by a signed inline id.
 func (s *Service) GetInlineBotMessage(ctx context.Context, botID, channelID int64, id int) (domain.Channel, domain.ChannelMessage, bool, error) {
 	if s == nil || s.channels == nil || botID == 0 || channelID == 0 || id <= 0 || id > domain.MaxMessageBoxID {
@@ -2237,7 +2198,7 @@ func (s *Service) SendMonoforumMessage(ctx context.Context, req domain.SendMonof
 		return result, err
 	}
 	// The saved-peer owner gains (or refreshes) monoforum readiness visibility.
-	// Evict locally at commit return; migration 20260901000022 advances the durable token
+	// Evict locally at commit return; migration 0201 advances the durable token
 	// and NOTIFY handles every other process.
 	s.invalidateActiveChannelIDs(req.SavedPeer.ID)
 	return result, nil

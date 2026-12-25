@@ -11,7 +11,7 @@ import (
 	"telesrv/internal/domain"
 )
 
-const premiumBotHistoryLimit = 10
+const premiumBotHelpText = `Покупка Telegram Premium за Stars.
 
 /premium - доступные тарифы
 /gift - подарить Premium другому пользователю
@@ -56,27 +56,11 @@ func premiumLocaleFromSession(session domain.ClientSessionMetadata) premiumBotLo
 	return premiumBotLocaleEN
 }
 
-func premiumBotGiftText() string {
-	return "To gift " + branding.ProductName() + " Premium, open the recipient's profile and choose \"Gift Premium\", or use Settings → Premium → Gift Premium in the app. Delivery and payment happen there -- this chat is for information only."
-}
-
-// NotifyDonationCredited satisfies donations.CreditNotifier: it's called
-// once per deposit the crypto donations watcher just credited (see
-// cmd/telesrv, which wires donationsService.SetNotifier(botsService)), and
-// sends the donor a @premiumbot message saying so. Without this wired up,
-// crediting still happens exactly the same -- the user just finds out only
-// by checking /deposit or their Stars balance themselves, never proactively.
-func (s *Service) NotifyDonationCredited(ctx context.Context, notice domain.DonationCreditNotice) {
-	if s == nil || notice.UserID <= 0 || notice.Deposit.StarsCredited <= 0 {
-		return
+func premiumLocaleArg(locales []premiumBotLocale) premiumBotLocale {
+	if len(locales) > 0 && locales[0] != "" {
+		return locales[0]
 	}
-	mu := s.serviceBotReplyLock(domain.PremiumBotUserID, notice.UserID)
-	mu.Lock()
-	defer mu.Unlock()
-	amount := formatAssetAmount(notice.Deposit.AmountRaw, notice.AssetDecimals)
-	text := fmt.Sprintf("Your deposit of %s %s on %s was confirmed and credited: +%d %s.",
-		amount, notice.AssetSymbol, notice.ChainName, notice.Deposit.StarsCredited, branding.StarsName())
-	s.sendServiceBotReply(ctx, domain.PremiumBotUserID, notice.UserID, botReply{Text: text})
+	return premiumBotLocaleRU
 }
 
 // NotifyDonationCredited satisfies donations.CreditNotifier: it's called
@@ -128,68 +112,89 @@ func (locale premiumBotLocale) text(ru, en string) string {
 	if locale == premiumBotLocaleRU {
 		return ru
 	}
-	mu := s.serviceBotReplyLock(domain.PremiumBotUserID, userID)
-	mu.Lock()
-	defer mu.Unlock()
-	// Deliberately vague about why: naming the device/IP check would just
-	// tell a farmer exactly what to change (a VPN, a different phone
-	// profile) to get past it next time.
-	text := "Your starting " + branding.StarsName() + " bonus isn't available for this account. You can still buy " + branding.StarsName() + " and use every other feature normally."
-	s.sendServiceBotReply(ctx, domain.PremiumBotUserID, userID, botReply{Text: text})
+	return en
 }
 
-// formatAssetAmount renders a raw smallest-unit amount (wei, or an ERC-20's
-// base units) as a human string with the asset's actual decimal point.
-// Deliberately duplicated from (rather than imported off)
-// app/donations.FormatAssetAmount: bots depends on donations only through
-// the narrow donationsSource/CreditNotifier ports, matching every other
-// cross-service dependency in this file, never the concrete package.
-func formatAssetAmount(amountRaw string, decimals int) string {
-	if decimals <= 0 || len(amountRaw) == 0 {
-		return amountRaw
-	}
-	neg := strings.HasPrefix(amountRaw, "-")
-	digits := strings.TrimPrefix(amountRaw, "-")
-	for len(digits) <= decimals {
-		digits = "0" + digits
-	}
-	intPart, fracPart := digits[:len(digits)-decimals], strings.TrimRight(digits[len(digits)-decimals:], "0")
-	out := intPart
-	if fracPart != "" {
-		out += "." + fracPart
-	}
-	if neg {
-		out = "-" + out
-	}
-	return out
+func (locale premiumBotLocale) help() string {
+	return locale.text(premiumBotHelpText, premiumBotHelpTextEN)
 }
 
-// respondAsPremium answers a private message to the built-in @premiumbot.
-// Unlike @Stickers/@BotFather, this bot has no stateful multi-step flow: the
-// server has no invoice-message media type to send a buyable card into a
-// chat (that infrastructure doesn't exist here), so every command answers
-// with plain text and points at the app's own working Settings -> Premium
-// purchase/gift UI rather than pretending to replicate it in chat.
-func (s *Service) respondAsPremium(userID int64, msg domain.Message) {
-	mu := s.serviceBotReplyLock(domain.PremiumBotUserID, userID)
+const premiumGiftPeerButtonID = 7101
+
+const (
+	premiumCallbackPrefix  = "premium:"
+	premiumCallbackPlans   = premiumCallbackPrefix + "plans"
+	premiumCallbackGift    = premiumCallbackPrefix + "gift"
+	premiumCallbackStatus  = premiumCallbackPrefix + "status"
+	premiumCallbackHistory = premiumCallbackPrefix + "history"
+	premiumCallbackTerms   = premiumCallbackPrefix + "terms"
+	premiumCallbackBuy     = premiumCallbackPrefix + "buy:"
+	premiumCallbackGiftBuy = premiumCallbackPrefix + "gift-buy:"
+)
+
+func (s *Service) respondAsPremium(botUserID, userID int64, msg domain.Message, session domain.ClientSessionMetadata) {
+	mu := s.serviceBotReplyLock(botUserID, userID)
 	mu.Lock()
 	defer mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	locale := premiumLocaleFromSession(session)
+	s.sendServiceBotReply(ctx, botUserID, userID, s.handlePremiumMessage(ctx, userID, msg, locale))
+}
 
-	cmd, ok := parseBotCommand(strings.TrimSpace(msg.Body))
-	if !ok {
-		s.sendServiceBotReply(ctx, domain.PremiumBotUserID, userID, botReply{Text: premiumBotHelpText()})
-		return
+func (s *Service) handlePremiumMessage(ctx context.Context, userID int64, msg domain.Message, locales ...premiumBotLocale) botReply {
+	locale := premiumLocaleArg(locales)
+	if msg.Media != nil && msg.Media.ServiceAction != nil &&
+		msg.Media.ServiceAction.Kind == domain.MessageServiceActionRequestedPeer {
+		action := msg.Media.ServiceAction.RequestedPeer
+		if action == nil || action.ButtonID != premiumGiftPeerButtonID ||
+			len(action.Peers) != 1 || action.Peers[0].Type != domain.PeerTypeUser {
+			return s.premiumBotGiftError(locale.text(
+				"Выберите ровно одного обычного пользователя кнопкой «Выбрать получателя».",
+				"Select exactly one regular user with the “Choose recipient” button."), locale)
+		}
+		return s.premiumBotGiftPlans(ctx, userID, action.Peers[0].ID, locale)
 	}
-	switch cmd {
-	case "start", "help":
-		s.sendServiceBotReply(ctx, domain.PremiumBotUserID, userID, botReply{Text: premiumBotHelpText()})
-	case "premium":
-		s.sendServiceBotReply(ctx, domain.PremiumBotUserID, userID, botReply{Text: s.premiumBotPlansText(ctx)})
+	return s.handlePremium(ctx, userID, msg.Body, locale)
+}
+
+func (s *Service) handlePremium(ctx context.Context, userID int64, body string, locales ...premiumBotLocale) botReply {
+	locale := premiumLocaleArg(locales)
+	command, argument := premiumBotCommand(body)
+	switch command {
+	case "start":
+		if strings.HasPrefix(argument, "buy_") {
+			months, err := strconv.Atoi(strings.TrimPrefix(argument, "buy_"))
+			if err == nil {
+				return s.premiumBotInvoice(ctx, userID, months, locale)
+			}
+		}
+		switch argument {
+		case "premium":
+			return s.premiumBotPlans(ctx, locale.text("Выберите тариф Premium:", "Choose a Premium plan:"), locale)
+		case "gift":
+			return s.premiumBotGift(locale)
+		case "status":
+			return s.premiumBotStatus(ctx, userID, locale)
+		case "history":
+			return s.premiumBotHistory(ctx, userID, locale)
+		case "terms":
+			return premiumBotTerms(locale)
+		default:
+			// settings/profile/business/deeplink and feature identifiers are
+			// navigation hints only. They never select a price or recipient.
+			return s.premiumBotHome(locale.text("Добро пожаловать в магазин Premium.", "Welcome to the Premium store."), locale)
+		}
+	case "premium", "buy":
+		if months, err := strconv.Atoi(argument); err == nil && months > 0 {
+			return s.premiumBotInvoice(ctx, userID, months, locale)
+		}
+		return s.premiumBotPlans(ctx, locale.text("Выберите тариф Premium:", "Choose a Premium plan:"), locale)
 	case "status":
-		s.sendServiceBotReply(ctx, domain.PremiumBotUserID, userID, botReply{Text: s.premiumBotStatusText(ctx, userID)})
+		return s.premiumBotStatus(ctx, userID, locale)
+	case "gift":
+		return s.handlePremiumGiftCommand(ctx, userID, argument, locale)
 	case "history":
 		return s.premiumBotHistory(ctx, userID, locale)
 	case "terms":
@@ -199,89 +204,62 @@ func (s *Service) respondAsPremium(userID int64, msg domain.Message) {
 	case "deposit":
 		return s.premiumBotDepositReply(ctx, userID)
 	default:
-		s.sendServiceBotReply(ctx, domain.PremiumBotUserID, userID, botReply{Text: "Unrecognized command. Send /help for a list of commands."})
+		return s.premiumBotHome(locale.text("Неизвестная команда.", "Unknown command.")+"\n\n"+locale.help(), locale)
 	}
 }
 
-func (s *Service) premiumBotPlansText(ctx context.Context) string {
+func premiumBotCommand(body string) (command, argument string) {
+	fields := strings.Fields(strings.TrimSpace(body))
+	if len(fields) == 0 {
+		return "", ""
+	}
+	head := strings.TrimPrefix(fields[0], "/")
+	if at := strings.IndexByte(head, '@'); at >= 0 {
+		head = head[:at]
+	}
+	if len(fields) > 1 {
+		argument = strings.Join(fields[1:], " ")
+	}
+	return strings.ToLower(head), argument
+}
+
+func (s *Service) premiumBotHome(text string, locales ...premiumBotLocale) botReply {
+	locale := premiumLocaleArg(locales)
+	button := func(label, data string) domain.MarkupButton {
+		return domain.MarkupButton{
+			Type: domain.MarkupButtonCallback,
+			Text: label,
+			Data: []byte(data),
+		}
+	}
+	return botReply{
+		Text: text,
+		ReplyMarkup: &domain.MessageReplyMarkup{
+			Type: domain.MessageReplyMarkupInline,
+			Inline: [][]domain.MarkupButton{
+				{button(locale.text("Купить Premium", "Buy Premium"), premiumCallbackPlans), button(locale.text("Подарить Premium", "Gift Premium"), premiumCallbackGift)},
+				{button(locale.text("Мой Premium", "My Premium"), premiumCallbackStatus), button(locale.text("История покупок", "Purchase history"), premiumCallbackHistory)},
+				{button(locale.text("Условия", "Terms"), premiumCallbackTerms)},
+			},
+		},
+	}
+}
+
+func (s *Service) premiumBotPlans(ctx context.Context, heading string, locales ...premiumBotLocale) botReply {
+	locale := premiumLocaleArg(locales)
 	if s.premium == nil {
-		return "Premium plans are not available right now. Please try again later."
+		return botReply{Text: locale.text("Покупка Premium временно недоступна.", "Premium purchases are temporarily unavailable.")}
 	}
 	plans, err := s.premium.Plans(ctx)
 	if err != nil || len(plans) == 0 {
-		return "Premium plans are not available right now. Please try again later."
+		return botReply{Text: locale.text("Тарифы Premium временно недоступны.", "Premium plans are temporarily unavailable.")}
 	}
-	var b strings.Builder
-	b.WriteString(branding.ProductName() + " Premium plans:\n\n")
+	var text strings.Builder
+	text.WriteString(heading)
+	text.WriteString("\n\n")
+	rows := make([][]domain.MarkupButton, 0, len(plans))
 	for _, plan := range plans {
-		label := strings.TrimSpace(plan.Label)
-		if label == "" {
-			label = fmt.Sprintf("%d months", plan.Months)
-		}
-		fmt.Fprintf(&b, "• %s — %d %s\n", label, plan.AmountStars, branding.StarsName())
-	}
-	b.WriteString("\nOpen Settings → Premium in the app to subscribe or gift one of these plans.")
-	return b.String()
-}
-
-func (s *Service) premiumBotStatusText(ctx context.Context, userID int64) string {
-	if s.users == nil {
-		return "Could not check your Premium status right now."
-	}
-	user, found, err := s.users.ByID(ctx, userID)
-	if err != nil || !found {
-		return "Could not check your Premium status right now."
-	}
-	if user.PremiumUntil > 0 && int64(user.PremiumUntil) > s.now().Unix() {
-		until := time.Unix(int64(user.PremiumUntil), 0).UTC().Format("2006-01-02")
-		return fmt.Sprintf("You have Premium until %s (UTC).", until)
-	}
-	return "You do not have an active Premium subscription. Send /premium to see available plans."
-}
-
-func (s *Service) premiumBotClaimText(ctx context.Context, userID int64) string {
-	if s.stars == nil || s.starsMonthlyClaim <= 0 {
-		return "The free " + branding.StarsName() + " claim is not available right now."
-	}
-	// Deliberately worded the same as the "feature not configured" case
-	// below: naming the device/IP check would just tell a farmer exactly
-	// what to change (a VPN, a different phone profile) to get past it.
-	if withheld, err := s.stars.GuardClaim(ctx, userID); err == nil && withheld {
-		return "The free " + branding.StarsName() + " claim is not available for this account right now."
-	}
-	bal, claimed, nextAt, err := s.stars.ClaimMonthly(ctx, userID, s.starsMonthlyClaim, s.starsMonthlyClaimCooldown)
-	if err != nil {
-		return "Could not process your claim right now. Please try again later."
-	}
-	if claimed {
-		return fmt.Sprintf("You claimed %d %s! Your balance is now %d %s.\n\nNext claim available on %s (UTC).",
-			s.starsMonthlyClaim, branding.StarsName(), bal.Balance, branding.StarsName(), nextAt.UTC().Format("2006-01-02"))
-	}
-	return fmt.Sprintf("You already claimed your free %s. Next claim available on %s (UTC).", branding.StarsName(), nextAt.UTC().Format("2006-01-02"))
-}
-
-// premiumBotDepositReply answers /deposit with the user's permanent crypto
-// deposit address (the same address on every chain listed) and which
-// chains it actually works on right now. The address is assigned once, on
-// first call, and reused forever after -- see donations.Service.AddressForUser.
-//
-// It returns a full botReply rather than plain text because this server has
-// no markdown parser on the send path (see service_bot_entities.go): the
-// address must be marked up as a domain.MessageEntityCode span, the same
-// way tokenReply does for BotFather tokens, not wrapped in literal
-// backticks the client would show verbatim.
-func (s *Service) premiumBotDepositReply(ctx context.Context, userID int64) botReply {
-	if s.donations == nil || !s.donations.Ready() {
-		return botReply{Text: "Crypto deposits are not available right now."}
-	}
-	chains, err := s.donations.EnabledChains(ctx)
-	if err != nil {
-		return botReply{Text: "Could not load deposit info right now. Please try again later."}
-	}
-	starPrice := s.donations.StarPriceMicros()
-	var lines []string
-	for _, c := range chains {
-		if !c.Watchable() {
+		if !plan.Valid() || !plan.Enabled {
 			continue
 		}
 		fmt.Fprintf(&text, "%s - %d Stars\n", plan.Label, plan.AmountStars)
@@ -651,104 +629,30 @@ func (s *Service) onPremiumCallback(
 			if err != nil || months <= 0 {
 				return premiumBotCallbackExpired(locale), true, nil
 			}
+			reply = s.premiumBotInvoice(ctx, userID, months, locale)
+		case strings.HasPrefix(data, premiumCallbackGiftBuy):
+			payload := strings.TrimPrefix(data, premiumCallbackGiftBuy)
+			recipientText, monthsText, ok := strings.Cut(payload, ":")
+			recipientID, recipientErr := strconv.ParseInt(recipientText, 10, 64)
+			months, monthsErr := strconv.Atoi(monthsText)
+			if !ok || recipientErr != nil || monthsErr != nil || recipientID <= 0 || months <= 0 {
+				return premiumBotCallbackExpired(locale), true, nil
+			}
+			reply = s.premiumBotGiftInvoice(ctx, userID, recipientID, months, "", locale)
+		default:
+			return premiumBotCallbackExpired(locale), true, nil
 		}
-		line := "• " + c.Name + " — " + assets
-		// Only quote a rate the watcher would actually credit at: a price
-		// too low to be worth a single Star means deposits are detected and
-		// then never credited, and promising a number here would be a lie.
-		if stars := starsPerWholeUnit(c.ManualUSDRateMicros, starPrice); stars > 0 {
-			line += "\n   1 " + c.NativeSymbol + " ≈ " + formatStarCount(stars) + " " + branding.StarsName()
-		}
-		lines = append(lines, line)
 	}
-	if len(lines) == 0 {
-		return botReply{Text: "Crypto deposits are not available right now -- no network is configured yet."}
-	}
-	address, err := s.donations.AddressForUser(ctx, userID)
-	if err != nil || address == "" {
-		return botReply{Text: "Could not assign your deposit address right now. Please try again later."}
-	}
-
-	head := "Your personal crypto deposit address:\n\n"
-	tail := "\n\nSupported networks and coins:\n" + strings.Join(lines, "\n") +
-		"\n\nRate: 1 " + branding.StarsName() + " = " + formatUSDMicros(starPrice) +
-		" (" + formatStarCount(starsPerUSD(starPrice)) + " per $1)." +
-		"\n\nSend any coin listed above to this address from any wallet. Once the deposit reaches enough confirmations it is converted automatically and credited to your balance -- nothing else to do." +
-		"\n\nThis is the same address every time you check /deposit. Do not send anything on a network that is not listed above, and do not send a token that is not listed for that network -- those funds cannot be credited."
-	return botReply{
-		Text: head + address + tail,
-		Entities: []domain.MessageEntity{
-			// address is ASCII (0x + 40 lowercase hex chars), so byte length
-			// and UTF-16 length coincide -- same assumption tokenReply makes.
-			{Type: domain.MessageEntityCode, Offset: len(head), Length: len(address)},
-		},
-	}
+	sendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	s.sendServiceBotReply(sendCtx, query.BotUserID, userID, reply)
+	return domain.BotCallbackAnswer{}, true, nil
 }
 
-// starsPerWholeUnit is how many Stars one whole coin buys at a chain's USD
-// rate, rounded down exactly like the crediting path does.
-func starsPerWholeUnit(rateMicros, starPriceMicros int64) int64 {
-	if rateMicros <= 0 || starPriceMicros <= 0 {
-		return 0
+func premiumBotCallbackExpired(locales ...premiumBotLocale) domain.BotCallbackAnswer {
+	locale := premiumLocaleArg(locales)
+	return domain.BotCallbackAnswer{
+		Alert:   true,
+		Message: locale.text("Кнопка устарела. Отправьте /start и попробуйте ещё раз.", "This button has expired. Send /start and try again."),
 	}
-	return rateMicros / starPriceMicros
-}
-
-// starsPerUSD is how many Stars one US dollar buys.
-func starsPerUSD(starPriceMicros int64) int64 {
-	if starPriceMicros <= 0 {
-		return 0
-	}
-	return 1_000_000 / starPriceMicros
-}
-
-// formatUSDMicros renders a micro-dollar amount as a plain price, trimming
-// the trailing zeros a fixed 6-decimal rendering would leave ("$0.005",
-// not "$0.005000").
-func formatUSDMicros(micros int64) string {
-	if micros <= 0 {
-		return "$0"
-	}
-	out := strconv.FormatFloat(float64(micros)/1_000_000, 'f', -1, 64)
-	return "$" + out
-}
-
-// formatStarCount groups thousands so a six-figure quote stays readable.
-func formatStarCount(n int64) string {
-	digits := strconv.FormatInt(n, 10)
-	if len(digits) <= 3 {
-		return digits
-	}
-	var b strings.Builder
-	lead := len(digits) % 3
-	if lead > 0 {
-		b.WriteString(digits[:lead])
-	}
-	for i := lead; i < len(digits); i += 3 {
-		if b.Len() > 0 {
-			b.WriteString(",")
-		}
-		b.WriteString(digits[i : i+3])
-	}
-	return b.String()
-}
-
-func (s *Service) premiumBotHistoryText(ctx context.Context, userID int64) string {
-	if s.premium == nil {
-		return "Purchase history is not available right now."
-	}
-	entitlements, err := s.premium.Entitlements(ctx, userID, premiumBotHistoryLimit)
-	if err != nil {
-		return "Could not load your purchase history right now."
-	}
-	if len(entitlements) == 0 {
-		return "You have no Premium purchases yet. Send /premium to see available plans."
-	}
-	var b strings.Builder
-	b.WriteString("Your last Premium entitlements:\n\n")
-	for _, e := range entitlements {
-		start := time.Unix(int64(e.StartsAt), 0).UTC().Format("2006-01-02")
-		fmt.Fprintf(&b, "• %s — %d months, %s, status: %s\n", start, e.Months, string(e.Source), string(e.Status))
-	}
-	return b.String()
 }

@@ -1,7 +1,7 @@
 package rpc
 
 import (
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/tg"
 	"telesrv/internal/domain"
 )
 
@@ -28,6 +28,9 @@ func tgUpdatesDifference(viewerUserID int64, diff domain.UpdateDifference) tg.Up
 					out.NewMessages = append(out.NewMessages, msg)
 					addMessageUsers(out, seenUsers, event.Message)
 				}
+			}
+			if balance := tgGiftStarsBalanceUpdate(event.Message); balance != nil {
+				out.OtherUpdates = append(out.OtherUpdates, balance)
 			}
 		case domain.UpdateEventReadHistoryInbox:
 			if update := tgReadHistoryInboxUpdate(event); update != nil {
@@ -433,15 +436,6 @@ func tgOtherUpdateFromEvent(event domain.UpdateEvent) tg.UpdateClass {
 			return nil
 		}
 		return &tg.UpdatePeerSettings{Peer: peer, Settings: tgPeerSettings(event.Settings)}
-	case domain.UpdateEventNotifySettings:
-		if event.Peer.Type != domain.PeerTypeCommunity && tgPeer(event.Peer) == nil {
-			return nil
-		}
-		if event.NotifyPeerSettings == nil {
-			return nil
-		}
-		scope := domain.NotifyScope{Kind: domain.NotifyScopePeer, Peer: event.Peer, TopicID: event.TopMsgID}
-		return &tg.UpdateNotifySettings{Peer: tgNotifyPeer(scope), NotifySettings: *tgPeerNotifySettings(event.NotifyPeerSettings)}
 	case domain.UpdateEventPeerStoryBlocked:
 		peer := tgPeer(event.Peer)
 		if peer == nil {

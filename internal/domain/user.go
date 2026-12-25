@@ -1,14 +1,6 @@
 package domain
 
-import (
-	"errors"
-	"time"
-)
-
-// ErrEmojiStatusCollectibleInvalid is returned when a collectible emoji-status
-// snapshot fails EmojiStatusCollectible.Valid() -- partial/malformed rather
-// than either fully empty or fully populated.
-var ErrEmojiStatusCollectibleInvalid = errors.New("emoji status collectible invalid")
+import "time"
 
 // UserIDSequenceBase is the starting value of ordinary user IDs.
 //
@@ -119,14 +111,9 @@ func (c PeerColor) Empty() bool {
 // User is an account. Phase one keeps only the fields required by the login path;
 // access_hash is required for any InputUser validation and cannot be omitted.
 type User struct {
-	ID         int64
-	AccessHash int64
-	Phone      string
-	// SignupEmail is set only for email-signup accounts (see
-	// domain.NewEmailSignupDisplayPhone): it is the durable email->user
-	// reverse lookup key, since Phone itself no longer encodes the email.
-	// Empty for every ordinary phone-number account.
-	SignupEmail string
+	ID          int64
+	AccessHash  int64
+	Phone       string
 	FirstName   string
 	LastName    string
 	About       string

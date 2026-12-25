@@ -2,18 +2,17 @@ package rpc
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/url"
+	"strconv"
 
-	"github.com/owpengram/owpengram-td/tg"
-	"github.com/owpengram/owpengram-td/tgerr"
+	"github.com/iamxvbaba/td/tg"
+	"github.com/iamxvbaba/td/tgerr"
 
 	"telesrv/internal/domain"
 )
 
-// onPaymentsGetPremiumGiftCodeOptions answers the Settings -> Premium ->
-// Gift storefront: one Stars-denominated option per enabled plan. Fiat/app
-// store checkout is not implemented, so every option is Stars-only --
-// which DrKLO cannot consume at all, see the client guard below.
 func (r *Router) onPaymentsGetPremiumGiftCodeOptions(
 	ctx context.Context,
 	req *tg.PaymentsGetPremiumGiftCodeOptionsRequest,
@@ -36,49 +35,40 @@ func (r *Router) onPaymentsGetPremiumGiftCodeOptions(
 			if _, err := r.checkedDomainPeerFromInputPeer(ctx, userID, peer); err != nil {
 				return nil, err
 			}
-			return nil, tgerr.New(400, "BOOST_PEER_INVALID")
 		}
-	}
-	// DrKLO builds its premium tiers from the *fiat* options and treats an
-	// "XTR" one only as a companion price of a fiat tier
-	// (GiftSheet.updatePremiumTiers skips every XTR option). A Stars-only
-	// catalog therefore leaves its tier list empty, and the empty-tier branch
-	// re-reads the now-cached options synchronously and calls itself again:
-	// GiftSheet.updatePremiumTiers -> BoostRepository.loadGiftOptions ->
-	// updatePremiumTiers -> ... until the app dies with StackOverflowError
-	// the moment "send a gift" is tapped. Android never shows the section
-	// anyway (userFull.disallowed_gifts.disallow_premium_gifts, see
-	// users.go), so an empty catalog costs it nothing, while TDesktop keeps
-	// consuming the Stars options for its own Gift Premium flow.
-	if ClientTypeFrom(ctx) == ClientTypeAndroid {
-		return []tg.PremiumGiftCodeOption{}, nil
 	}
 	plans, err := r.deps.Premium.Plans(ctx)
 	if err != nil {
 		return nil, internalErr()
 	}
-	out := make([]tg.PremiumGiftCodeOption, 0, len(plans))
+	out := make([]tg.PremiumGiftCodeOption, 0, len(plans)*2)
 	for _, plan := range plans {
 		if !plan.Valid() || !plan.Enabled {
 			continue
 		}
-		out = append(out, tg.PremiumGiftCodeOption{
+		fiat := tg.PremiumGiftCodeOption{
 			Users: 1, Months: plan.Months,
-			Currency: domain.PremiumCurrencyStars, Amount: plan.AmountStars,
+			Currency: plan.EffectiveFiatCurrency(), Amount: plan.EffectiveFiatAmount(),
+		}
+		if plan.StoreProduct != "" {
+			fiat.SetStoreProduct(plan.StoreProduct)
+			fiat.SetStoreQuantity(plan.StoreQuantity)
+		}
+		out = append(out, fiat, tg.PremiumGiftCodeOption{
+			Users:    1,
+			Months:   plan.Months,
+			Currency: domain.PremiumCurrencyStars,
+			Amount:   plan.AmountStars,
 		})
 	}
 	return out, nil
 }
 
-// premiumPaymentForm serves the Stars checkout form for both self-purchase
-// (InputInvoiceStars/InputStorePaymentPremiumSubscription) and gifting
-// Premium to a contact (InputInvoicePremiumGiftStars). Called by
-// onPaymentsGetPaymentForm's dispatcher in payments_star_gifts.go, which
-// owns that TL method since Premium and Star Gift checkout share it.
-func (r *Router) premiumPaymentForm(ctx context.Context, userID int64, input tg.InputInvoiceClass) (tg.PaymentsPaymentFormClass, error) {
-	if r.userIsBot(ctx, userID) {
-		return nil, botMethodInvalidErr()
-	}
+func (r *Router) premiumPaymentForm(
+	ctx context.Context,
+	userID int64,
+	input tg.InputInvoiceClass,
+) (tg.PaymentsPaymentFormClass, error) {
 	if r.deps.Premium == nil {
 		return nil, notImplementedErr()
 	}
@@ -103,9 +93,12 @@ func (r *Router) premiumPaymentForm(ctx context.Context, userID int64, input tg.
 	}
 	now := int(r.clock.Now().Unix())
 	form, err := r.deps.Premium.IssuePaymentForm(ctx, domain.PremiumPaymentForm{
-		BuyerUserID: userID, Kind: invoice.Kind, RecipientUserID: recipientID,
+		IdempotencyKey: premiumPaymentFormIdempotencyKey(userID, r.deps.Premium.BotUserID(), input),
+		BuyerUserID:    userID, Kind: invoice.Kind, RecipientUserID: recipientID,
 		Months: invoice.Months, DurationDays: invoice.DurationDays,
 		AmountStars: invoice.AmountStars, PlanVersion: invoice.PlanVersion,
+		PaymentCurrency: invoice.EffectivePaymentCurrency(),
+		PaymentAmount:   invoice.EffectivePaymentAmount(), DebitStars: debitStars,
 		Message: invoice.Message, IssuedAt: now,
 		ExpiresAt: now + domain.PremiumPaymentFormTTLSeconds,
 	})
@@ -118,18 +111,20 @@ func (r *Router) premiumPaymentForm(ctx context.Context, userID int64, input tg.
 		userIDs = append(userIDs, recipientID)
 	}
 	users := r.domainUsersForIDs(ctx, userID, userIDs)
-	hasBot := false
-	for _, u := range users {
-		hasBot = hasBot || u.ID == botID
-	}
-	if !hasBot {
-		users = append(users, domain.PremiumBotUser())
+	if botID == domain.PremiumBotConfiguredUserID() {
+		hasBot := false
+		for _, user := range users {
+			hasBot = hasBot || user.ID == botID
+		}
+		if !hasBot {
+			users = append(users, domain.PremiumBotUser())
+		}
 	}
 	wireInvoice := tg.Invoice{
-		Currency: domain.PremiumCurrencyStars,
+		Currency: invoice.EffectivePaymentCurrency(),
 		Prices: []tg.LabeledPrice{{
 			Label:  invoice.Title,
-			Amount: invoice.AmountStars,
+			Amount: invoice.EffectivePaymentAmount(),
 		}},
 	}
 	if invoice.Kind == domain.PremiumPurchaseSelf {
@@ -160,16 +155,27 @@ func (r *Router) premiumPaymentForm(ctx context.Context, userID int64, input tg.
 	return &tg.PaymentsPaymentForm{
 		FormID: form.ID, BotID: botID, Title: invoice.Title,
 		Description: invoice.Description, Invoice: wireInvoice,
+		ProviderID: domain.OfficialSystemUserID,
+		URL: r.publicLinkQuery("payments/dev-stars", url.Values{
+			"form_id": []string{strconv.FormatInt(form.ID, 10)},
+		}),
 		Users: tgUsersForViewer(userID, users),
 	}, nil
 }
 
-// sendPremiumStarsForm settles a checkout form issued by
-// premiumPaymentForm: debits Stars, grants (or extends) the recipient's
-// Premium entitlement, and pushes an updateUser to their online sessions so
-// an already-connected client reflects the new status immediately. Called
-// by onPaymentsSendStarsForm's dispatcher in payments_star_gifts.go.
-func (r *Router) sendPremiumStarsForm(ctx context.Context, userID, formID int64, input tg.InputInvoiceClass) (tg.PaymentsPaymentResultClass, error) {
+func premiumPaymentFormIdempotencyKey(userID, botID int64, input tg.InputInvoiceClass) string {
+	invoice, ok := input.(*tg.InputInvoiceMessage)
+	if !ok || invoice == nil || invoice.MsgID <= 0 || userID <= 0 || botID <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("premiumbot-message:%d:%d:%d", userID, botID, invoice.MsgID)
+}
+
+func (r *Router) sendPremiumStarsForm(
+	ctx context.Context,
+	userID, formID int64,
+	input tg.InputInvoiceClass,
+) (tg.PaymentsPaymentResultClass, error) {
 	if formID == 0 {
 		return nil, formIDEmptyErr()
 	}
@@ -184,28 +190,99 @@ func (r *Router) sendPremiumStarsForm(ctx context.Context, userID, formID int64,
 	if invoice.Kind == domain.PremiumPurchaseSelf {
 		recipientID = userID
 	}
+	recipientBlocked := false
+	if invoice.Kind == domain.PremiumPurchaseGift {
+		recipientBlocked, err = r.peerBlocksUser(ctx, userID, recipientID)
+		if err != nil {
+			return nil, internalErr()
+		}
+	}
 	result, err := r.deps.Premium.Purchase(ctx, domain.PremiumPurchaseRequest{
 		BuyerUserID: userID, FormID: formID, Kind: invoice.Kind,
 		RecipientUserID: recipientID, Months: invoice.Months,
 		PlanVersion: invoice.PlanVersion, Message: invoice.Message,
-		Date: int(r.clock.Now().Unix()),
+		Date: int(r.clock.Now().Unix()), CommandKey: fmt.Sprintf("premium:%d", formID),
+		OriginAuthKeyID: rawAuthKeyIDForOrigin(ctx), OriginSessionID: sessionIDOrZero(ctx),
+		RecipientBlocked: recipientBlocked,
 	})
 	if err != nil {
 		return nil, premiumPaymentErr(err)
 	}
+	if result.Duplicate {
+		return nil, tgerr.New(400, "INVOICE_ALREADY_PAID")
+	}
+	r.invalidatePremiumUserCaches(ctx, result.User.ID)
+	r.invalidateRPCProjectionForUser(result.User.ID)
 	r.pushPremiumStatusUpdate(ctx, result.User)
-	return &tg.PaymentsPaymentResult{Updates: &tg.Updates{Date: int(r.clock.Now().Unix())}}, nil
+	updates := r.starGiftSendUpdates(ctx, userID, result.Send)
+	if result.Form.EffectiveDebitStars() {
+		appendStarGiftBalanceUpdate(updates, domain.StarGiftCurrencyStars, result.Balance.Balance)
+	}
+	return &tg.PaymentsPaymentResult{Updates: updates}, nil
 }
 
-// resolvePremiumInvoice prices and validates a checkout request; the amount,
-// duration and plan version always come from the server's own catalog, never
-// from the client.
 func (r *Router) resolvePremiumInvoice(
 	ctx context.Context,
 	userID int64,
 	input tg.InputInvoiceClass,
 ) (domain.PremiumInvoice, error) {
 	switch invoice := input.(type) {
+	case *tg.InputInvoicePremiumGiftCode:
+		if invoice == nil || r.deps.Premium == nil {
+			return domain.PremiumInvoice{}, tgerr.New(400, "PREMIUM_GIFT_CODE_INVALID")
+		}
+		purpose, ok := invoice.Purpose.(*tg.InputStorePaymentPremiumGiftCode)
+		if !ok || purpose == nil || purpose.BoostPeer != nil || len(purpose.Users) != 1 ||
+			invoice.Option.Users != 1 || invoice.Option.Months <= 0 {
+			return domain.PremiumInvoice{}, tgerr.New(400, "PREMIUM_GIFT_CODE_INVALID")
+		}
+		recipient, found, err := r.userFromInput(ctx, userID, purpose.Users[0])
+		if err != nil {
+			return domain.PremiumInvoice{}, internalErr()
+		}
+		if !found || recipient.ID <= 0 || recipient.ID == userID || recipient.Bot ||
+			recipient.Deleted || domain.IsSystemUserID(recipient.ID) {
+			if recipient.ID == userID {
+				return domain.PremiumInvoice{}, tgerr.New(400, "PREMIUM_GIFT_SELF_INVALID")
+			}
+			return domain.PremiumInvoice{}, userIDInvalidErr()
+		}
+		if err := r.rejectActivePremiumGiftRecipient(recipient); err != nil {
+			return domain.PremiumInvoice{}, err
+		}
+		if restricted, err := r.premiumGiftsRestricted(ctx, recipient.ID); err != nil {
+			return domain.PremiumInvoice{}, internalErr()
+		} else if restricted {
+			return domain.PremiumInvoice{}, tgerr.New(403, "USER_PRIVACY_RESTRICTED")
+		}
+		plan, err := r.deps.Premium.Plan(ctx, invoice.Option.Months)
+		if err != nil {
+			return domain.PremiumInvoice{}, premiumPaymentErr(err)
+		}
+		storeProduct, _ := invoice.Option.GetStoreProduct()
+		storeQuantity, _ := invoice.Option.GetStoreQuantity()
+		if purpose.Currency != plan.EffectiveFiatCurrency() || purpose.Amount != plan.EffectiveFiatAmount() ||
+			invoice.Option.Currency != purpose.Currency || invoice.Option.Amount != purpose.Amount ||
+			storeProduct != plan.StoreProduct || storeQuantity != plan.StoreQuantity {
+			return domain.PremiumInvoice{}, starsFormAmountMismatchErr()
+		}
+		message := domain.PremiumGiftMessage{}
+		if text, ok := purpose.GetMessage(); ok {
+			if len([]rune(text.Text)) > domain.MaxPremiumGiftMessageRunes {
+				return domain.PremiumInvoice{}, messageTooLongErr()
+			}
+			message.Text = text.Text
+			message.Entities = domainMessageEntitiesForViewer(userID, text.Entities)
+			if len(message.Entities) != len(text.Entities) || !message.Valid() {
+				return domain.PremiumInvoice{}, entityBoundsInvalidErr()
+			}
+		}
+		out := premiumInvoiceFromPlan(domain.PremiumPurchaseGift, recipient.ID, plan, message)
+		out.PaymentCurrency = plan.EffectiveFiatCurrency()
+		out.PaymentAmount = plan.EffectiveFiatAmount()
+		out.DebitStars = false
+		return out, nil
+
 	case *tg.InputInvoicePremiumGiftStars:
 		if invoice == nil || invoice.Months <= 0 {
 			return domain.PremiumInvoice{}, tgerr.New(400, "PREMIUM_GIFT_CODE_INVALID")
@@ -220,6 +297,14 @@ func (r *Router) resolvePremiumInvoice(
 				return domain.PremiumInvoice{}, tgerr.New(400, "PREMIUM_GIFT_SELF_INVALID")
 			}
 			return domain.PremiumInvoice{}, userIDInvalidErr()
+		}
+		if err := r.rejectActivePremiumGiftRecipient(recipient); err != nil {
+			return domain.PremiumInvoice{}, err
+		}
+		if restricted, err := r.premiumGiftsRestricted(ctx, recipient.ID); err != nil {
+			return domain.PremiumInvoice{}, internalErr()
+		} else if restricted {
+			return domain.PremiumInvoice{}, tgerr.New(403, "USER_PRIVACY_RESTRICTED")
 		}
 		plan, err := r.deps.Premium.Plan(ctx, invoice.Months)
 		if err != nil {
@@ -238,6 +323,63 @@ func (r *Router) resolvePremiumInvoice(
 		}
 		return premiumInvoiceFromPlan(domain.PremiumPurchaseGift, recipient.ID, plan, message), nil
 
+	case *tg.InputInvoiceMessage:
+		if invoice == nil || invoice.MsgID <= 0 || r.deps.Messages == nil {
+			return domain.PremiumInvoice{}, tgerr.New(400, "MESSAGE_ID_INVALID")
+		}
+		peer, err := r.checkedDomainPeerFromInputPeer(ctx, userID, invoice.Peer)
+		if err != nil {
+			return domain.PremiumInvoice{}, err
+		}
+		if peer.Type != domain.PeerTypeUser || peer.ID != r.deps.Premium.BotUserID() {
+			return domain.PremiumInvoice{}, tgerr.New(400, "INVOICE_INVALID")
+		}
+		list, err := r.deps.Messages.GetMessages(ctx, userID, []int{invoice.MsgID})
+		if err != nil || len(list.Messages) != 1 {
+			return domain.PremiumInvoice{}, tgerr.New(400, "MESSAGE_ID_INVALID")
+		}
+		message := list.Messages[0]
+		if message.Peer != peer || message.Media == nil ||
+			message.Media.Kind != domain.MessageMediaKindInvoice ||
+			message.Media.Invoice == nil || !message.Media.Invoice.Valid() {
+			return domain.PremiumInvoice{}, tgerr.New(400, "INVOICE_INVALID")
+		}
+		out := *message.Media.Invoice
+		switch out.Kind {
+		case domain.PremiumPurchaseSelf:
+			if out.RecipientUserID != 0 {
+				return domain.PremiumInvoice{}, tgerr.New(400, "INVOICE_INVALID")
+			}
+		case domain.PremiumPurchaseGift:
+			recipient, found, err := r.deps.Users.ByID(ctx, userID, out.RecipientUserID)
+			if err != nil {
+				return domain.PremiumInvoice{}, internalErr()
+			}
+			if !found || recipient.ID <= 0 || recipient.ID == userID || recipient.Bot ||
+				recipient.Deleted || domain.IsSystemUserID(recipient.ID) {
+				return domain.PremiumInvoice{}, userIDInvalidErr()
+			}
+			if err := r.rejectActivePremiumGiftRecipient(recipient); err != nil {
+				return domain.PremiumInvoice{}, err
+			}
+			if restricted, err := r.premiumGiftsRestricted(ctx, recipient.ID); err != nil {
+				return domain.PremiumInvoice{}, internalErr()
+			} else if restricted {
+				return domain.PremiumInvoice{}, tgerr.New(403, "USER_PRIVACY_RESTRICTED")
+			}
+		default:
+			return domain.PremiumInvoice{}, tgerr.New(400, "INVOICE_INVALID")
+		}
+		plan, err := r.deps.Premium.Plan(ctx, out.Months)
+		if err != nil {
+			return domain.PremiumInvoice{}, premiumPaymentErr(err)
+		}
+		if plan.Version != out.PlanVersion || plan.AmountStars != out.AmountStars ||
+			plan.DurationDays != out.DurationDays {
+			return domain.PremiumInvoice{}, starsFormAmountMismatchErr()
+		}
+		return out, nil
+
 	case *tg.InputInvoiceStars:
 		if invoice == nil {
 			return domain.PremiumInvoice{}, tgerr.New(400, "INVOICE_INVALID")
@@ -250,9 +392,11 @@ func (r *Router) resolvePremiumInvoice(
 		if err != nil || len(plans) == 0 {
 			return domain.PremiumInvoice{}, premiumPaymentErr(domain.ErrPremiumPlanUnavailable)
 		}
-		// The native store purpose carries no month field. Mirror Telegram's
-		// own upgrade bit: map a normal purchase to the shortest enabled
-		// catalog plan and an upgrade to the longest.
+		// The native store purpose has no product/month field. Telegram uses the
+		// upgrade bit to distinguish the longer subscription product, so map a
+		// normal purchase to the shortest enabled catalog plan and an upgrade to
+		// the longest. This is deterministic even if an administrator reorders the
+		// catalog; exact arbitrary durations remain available through @premiumbot.
 		plan, ok := nativePremiumSubscriptionPlan(plans, purpose.Upgrade)
 		if !ok {
 			return domain.PremiumInvoice{}, premiumPaymentErr(domain.ErrPremiumPlanUnavailable)
@@ -280,45 +424,81 @@ func nativePremiumSubscriptionPlan(plans []domain.PremiumPlan, upgrade bool) (do
 	return selected, found
 }
 
-func premiumInvoiceFromPlan(kind domain.PremiumPurchaseKind, recipientID int64, plan domain.PremiumPlan, message domain.PremiumGiftMessage) domain.PremiumInvoice {
+func (r *Router) premiumGiftsRestricted(ctx context.Context, userID int64) (bool, error) {
+	svc, ok := r.accountSettingsSvc()
+	if !ok {
+		return false, nil
+	}
+	settings, err := svc.GetAccountSettings(ctx, userID)
+	if err != nil {
+		return false, err
+	}
+	return settings.GlobalPrivacy.DisallowedGifts.PremiumGifts, nil
+}
+
+func (r *Router) rejectActivePremiumGiftRecipient(recipient domain.User) error {
+	now := r.clock.Now().Unix()
+	if !recipient.PremiumActiveAt(now) {
+		return nil
+	}
+	return tgerr.New(420, fmt.Sprintf("PREMIUM_SUB_ACTIVE_UNTIL_%d", recipient.PremiumUntil))
+}
+
+func premiumInvoiceFromPlan(
+	kind domain.PremiumPurchaseKind,
+	recipientID int64,
+	plan domain.PremiumPlan,
+	message domain.PremiumGiftMessage,
+) domain.PremiumInvoice {
+	title := fmt.Sprintf("Telegram Premium — %s", plan.Label)
+	description := fmt.Sprintf("%d days of Telegram Premium for %d Stars.", plan.DurationDays, plan.AmountStars)
+	if kind == domain.PremiumPurchaseGift {
+		description = fmt.Sprintf("Gift %d days of Telegram Premium for %d Stars.", plan.DurationDays, plan.AmountStars)
+	}
 	return domain.PremiumInvoice{
-		Kind: kind, RecipientUserID: recipientID,
-		Months: plan.Months, DurationDays: plan.DurationDays, AmountStars: plan.AmountStars,
-		PlanVersion: plan.Version, Message: message,
-		Title:       fmt.Sprintf("Telegram Premium (%d months)", plan.Months),
-		Description: domain.PremiumPurchaseDescription(kind, plan.Months, recipientID),
+		Kind: kind, RecipientUserID: recipientID, Months: plan.Months,
+		DurationDays: plan.DurationDays, AmountStars: plan.AmountStars,
+		PlanVersion: plan.Version, Title: title, Description: description,
+		StartParam: fmt.Sprintf("buy_%d", plan.Months), Message: message,
+	}
+}
+
+type premiumUserCacheInvalidator interface {
+	InvalidateUsers(ctx context.Context, userIDs ...int64)
+}
+
+func (r *Router) invalidatePremiumUserCaches(ctx context.Context, userIDs ...int64) {
+	if invalidator, ok := r.deps.Users.(premiumUserCacheInvalidator); ok {
+		invalidator.InvalidateUsers(ctx, userIDs...)
 	}
 }
 
 func premiumPaymentErr(err error) error {
+	var active domain.PremiumSubscriptionActiveError
 	switch {
-	case err == nil:
-		return nil
-	case err == domain.ErrPremiumPlanUnavailable:
-		return tgerr.New(400, "PREMIUM_PLAN_UNAVAILABLE")
-	case err == domain.ErrPremiumRecipientInvalid:
-		return userIDInvalidErr()
-	case err == domain.ErrPremiumRecipientRestricted:
-		return tgerr.New(403, "USER_PRIVACY_RESTRICTED")
-	case err == domain.ErrPremiumGiftSelf:
-		return tgerr.New(400, "PREMIUM_GIFT_SELF_INVALID")
-	case err == domain.ErrPremiumGiftMessageInvalid:
-		return entityBoundsInvalidErr()
-	case err == domain.ErrPremiumFormExpired:
-		return tgerr.New(400, "FORM_EXPIRED")
-	case err == domain.ErrPremiumFormInvalid:
-		return inputRequestInvalidErr()
-	case err == domain.ErrPremiumFormAmountChanged:
-		return starsFormAmountMismatchErr()
-	case err == domain.ErrPremiumInvoiceAlreadyPaid:
-		return tgerr.New(400, "INVOICE_ALREADY_PAID")
-	case err == domain.ErrStarsInsufficient:
+	case errors.As(err, &active):
+		return tgerr.New(420, fmt.Sprintf("PREMIUM_SUB_ACTIVE_UNTIL_%d", active.Until))
+	case errors.Is(err, domain.ErrStarsInsufficient):
 		return balanceTooLowErr()
+	case errors.Is(err, domain.ErrPremiumFormExpired):
+		return formExpiredErr()
+	case errors.Is(err, domain.ErrPremiumFormAmountChanged):
+		return starsFormAmountMismatchErr()
+	case errors.Is(err, domain.ErrPremiumInvoiceAlreadyPaid):
+		return tgerr.New(400, "INVOICE_ALREADY_PAID")
+	case errors.Is(err, domain.ErrPremiumGiftMessageInvalid):
+		return entityBoundsInvalidErr()
+	case errors.Is(err, domain.ErrPremiumGiftSelf):
+		return tgerr.New(400, "PREMIUM_GIFT_SELF_INVALID")
+	case errors.Is(err, domain.ErrPremiumRecipientInvalid):
+		return userIDInvalidErr()
+	case errors.Is(err, domain.ErrPremiumRecipientRestricted):
+		return tgerr.New(403, "USER_PRIVACY_RESTRICTED")
+	case errors.Is(err, domain.ErrPremiumPlanInvalid),
+		errors.Is(err, domain.ErrPremiumPlanUnavailable),
+		errors.Is(err, domain.ErrPremiumFormInvalid):
+		return tgerr.New(400, "PREMIUM_GIFT_CODE_INVALID")
 	default:
-		if until, ok := err.(domain.PremiumSubscriptionActiveError); ok {
-			_ = until
-			return tgerr.New(400, "PREMIUM_SUBSCRIPTION_ACTIVE")
-		}
 		return internalErr()
 	}
 }

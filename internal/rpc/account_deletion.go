@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/owpengram/owpengram-td/tg"
-	"github.com/owpengram/owpengram-td/tgerr"
+	"github.com/iamxvbaba/td/tg"
+	"github.com/iamxvbaba/td/tgerr"
 
 	"telesrv/internal/domain"
 	"telesrv/internal/postresponse"
@@ -170,6 +170,7 @@ func (r *Router) invalidateDeletedUserProjectionFacts(userID int64) {
 		return
 	}
 	r.deps.UserProjectionFacts.InvalidateAccountFreezeFact(userID)
+	r.deps.UserProjectionFacts.InvalidateCollectiblePhoneFact(userID)
 }
 
 func accountDeletionErr(err error) error {

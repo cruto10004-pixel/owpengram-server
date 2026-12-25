@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/tg"
 
-	"github.com/owpengram/owpengram-td/tlprofile"
+	"github.com/iamxvbaba/td/tlprofile"
 	"telesrv/internal/domain"
 )
 

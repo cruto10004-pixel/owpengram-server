@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"time"
 
 	"telesrv/internal/domain"
 )
@@ -40,21 +39,7 @@ type DonationStore interface {
 	// returns THAT row instead -- the caller's freshly derived index/address
 	// is discarded, not an error.
 	InsertDonationAddress(ctx context.Context, userID, index int64, address string) (domain.DonationAddress, error)
-	// ListDonationAddresses lists every address ever assigned, across every
-	// user -- the sweep's enumeration of "every address that could possibly
-	// hold a balance on this chain" (see app/donations.Service.Sweep). There
-	// is no per-chain filter: one address is the same on every EVM chain.
-	ListDonationAddresses(ctx context.Context) ([]domain.DonationAddress, error)
 
-	// CreateDonationChain inserts a brand new chain row (an operator adding
-	// one from the admin panel's preset or custom form). Fails with
-	// domain.ErrDonationChainAlreadyExists if chain.Key is already taken.
-	CreateDonationChain(ctx context.Context, chain domain.DonationChain) (domain.DonationChain, error)
-	// DeleteDonationChain removes a chain row. Fails with
-	// domain.ErrDonationChainHasDeposits if any deposit was ever recorded
-	// against it -- a chain with real donation history is never deletable,
-	// only disable it instead.
-	DeleteDonationChain(ctx context.Context, chainKey string) error
 	// EnabledDonationChains lists every chain row with enabled=true,
 	// regardless of whether it's actually watchable yet (RPCURL may still
 	// be empty) -- callers filter with domain.DonationChain.Watchable.
@@ -67,25 +52,10 @@ type DonationStore interface {
 	// fixed at migration time. Returns domain.ErrDonationChainNotFound if
 	// chainKey doesn't exist.
 	UpdateDonationChainConfig(ctx context.Context, upd domain.DonationChainConfigUpdate) (domain.DonationChain, error)
-	// SetDonationChainPrice writes a freshly fetched USD rate for one
-	// chain, touching nothing else -- see the price refresher in
-	// internal/app/donations.
-	SetDonationChainPrice(ctx context.Context, chainKey string, rateMicros int64, at time.Time) error
 	// DonationTokens lists the stablecoin rows configured for one chain,
 	// including any with an empty ContractAddress the operator hasn't
 	// filled in yet -- callers filter with domain.DonationToken.Watchable.
 	DonationTokens(ctx context.Context, chainKey string) ([]domain.DonationToken, error)
-	// AllDonationTokens lists every configured token row across every chain,
-	// for the admin panel's chain list.
-	AllDonationTokens(ctx context.Context) ([]domain.DonationToken, error)
-	// UpsertDonationToken adds or updates one token row (chain_key, symbol
-	// is the primary key). Returns domain.ErrDonationChainNotFound if the
-	// chain doesn't exist.
-	UpsertDonationToken(ctx context.Context, token domain.DonationToken) (domain.DonationToken, error)
-	// DeleteDonationToken removes one token row. Removing a token the
-	// watcher already credited deposits for is allowed: deposits reference
-	// the symbol as plain text, not a foreign key, so history survives.
-	DeleteDonationToken(ctx context.Context, chainKey, symbol string) error
 
 	// DonationChainCursor is the last block height fully scanned for a
 	// chain (0 before the watcher has run at all).

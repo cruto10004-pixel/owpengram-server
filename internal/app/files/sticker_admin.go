@@ -11,9 +11,8 @@ import (
 	"telesrv/internal/domain"
 )
 
-// ValidateStickerMaterialUpload is a pure check (no store writes), used by a
-// dry-run preview before AdminUploadStickerMaterial actually materializes the
-// document into a blob + row.
+// ValidateStickerMaterialUpload is a pure check used by the admin console
+// before a raw file is materialized into a loose Document.
 func (s *Service) ValidateStickerMaterialUpload(fileName string, data []byte) (string, bool) {
 	if len(data) == 0 || int64(len(data)) > domain.MaxStickerMaterialDocumentSize {
 		return "", false
@@ -21,12 +20,58 @@ func (s *Service) ValidateStickerMaterialUpload(fileName string, data []byte) (s
 	return detectStickerMaterialUploadMime(fileName, data)
 }
 
-// AdminUploadStickerMaterial turns a raw uploaded file (TGS, plain Lottie
-// JSON, or static WebP) into a loose Document not yet attached to any set,
-// the same shape stickers.createStickerSet/addStickerToSet expect as input.
-// Regular users get this document via messages.uploadMedia before referencing
-// it; the admin console has no such upload step, so this does the equivalent
-// materialization directly from the uploaded bytes.
+// ValidateAdminCreateStickerSet checks every non-file invariant that can be
+// rejected before an upload is materialized as a loose document/blob.
+func (s *Service) ValidateAdminCreateStickerSet(ctx context.Context, title, shortName, emoji string, kind domain.StickerSetKind) error {
+	title = strings.TrimSpace(title)
+	if err := validateStickerSetTitle(title); err != nil {
+		return err
+	}
+	if kind != domain.StickerSetKindStickers && kind != domain.StickerSetKindEmoji {
+		return domain.ErrStickerSetTypeInvalid
+	}
+	shortName = normalizeStickerSetShortName(shortName)
+	if err := validateStickerSetShortName(shortName); err != nil {
+		return err
+	}
+	if err := validateStickerEmoji(strings.TrimSpace(emoji)); err != nil {
+		return err
+	}
+	available, err := s.media.StickerSetShortNameAvailable(ctx, shortName)
+	if err != nil {
+		return err
+	}
+	if !available {
+		return domain.ErrStickerSetShortNameOccupied
+	}
+	return nil
+}
+
+// ValidateAdminAddStickerToSet rejects invalid targets and capacity failures
+// before the admin service writes the uploaded material.
+func (s *Service) ValidateAdminAddStickerToSet(ctx context.Context, setID int64, emoji string) error {
+	if setID <= 0 {
+		return domain.ErrStickerSetInvalid
+	}
+	if err := validateStickerEmoji(strings.TrimSpace(emoji)); err != nil {
+		return err
+	}
+	set, found, err := s.media.GetStickerSetByID(ctx, setID)
+	if err != nil {
+		return err
+	}
+	if !found || set.Deleted || set.Kind == domain.StickerSetKindSystem {
+		return domain.ErrStickerSetInvalid
+	}
+	if len(set.DocumentIDs) >= domain.MaxStickerSetItems {
+		return domain.ErrStickerSetTooMuch
+	}
+	return nil
+}
+
+// AdminUploadStickerMaterial turns a raw TGS, Lottie JSON, or WebP upload into
+// a loose Document that can be attached by AdminCreateStickerSet or
+// AdminAddStickerToSet. Bytes go through the configured blob backend directly.
 func (s *Service) AdminUploadStickerMaterial(ctx context.Context, fileName string, data []byte) (domain.Document, error) {
 	if len(data) == 0 || int64(len(data)) > domain.MaxStickerMaterialDocumentSize {
 		return domain.Document{}, domain.ErrStickerSetFileInvalid
@@ -69,11 +114,6 @@ func (s *Service) AdminUploadStickerMaterial(ctx context.Context, fileName strin
 	return doc, nil
 }
 
-// detectStickerMaterialUploadMime accepts exactly the raw upload shapes
-// ensureStickerMaterialShape (sticker_creator.go) already knows how to turn
-// into a real sticker document: gzip'd TGS, plain Lottie JSON (gzip'd on
-// attach), or a static WebP image. Anything else (raster PNG, raw video,
-// unrecognized) is rejected rather than guessed at.
 func detectStickerMaterialUploadMime(fileName string, data []byte) (string, bool) {
 	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(fileName)))
 	webp := isWebPData(data)
@@ -94,51 +134,12 @@ func isWebPData(data []byte) bool {
 	return len(data) >= 12 && string(data[0:4]) == "RIFF" && string(data[8:12]) == "WEBP"
 }
 
-// ValidateAdminAddStickerToSet is a pure check (no store writes), used by a
-// dry-run preview before AdminAddStickerToSet actually mutates the pack.
-func (s *Service) ValidateAdminAddStickerToSet(ctx context.Context, setID int64, emoji string) error {
-	set, _, found, err := s.ResolveStickerSet(ctx, domain.StickerSetRef{Kind: domain.StickerSetRefByID, ID: setID})
-	if err != nil {
-		return err
-	}
-	if !found || set.ID == 0 || set.Deleted || set.Kind == domain.StickerSetKindSystem {
-		return domain.ErrStickerSetInvalid
-	}
-	if len(set.DocumentIDs) >= domain.MaxStickerSetItems {
-		return domain.ErrStickerSetTooMuch
-	}
-	return validateStickerEmoji(strings.TrimSpace(emoji))
-}
-
-// ValidateAdminCreateStickerSet is a pure check (no store writes), used by a
-// dry-run preview before AdminCreateStickerSet actually creates the pack.
-func (s *Service) ValidateAdminCreateStickerSet(ctx context.Context, title, shortName, emoji string, kind domain.StickerSetKind) error {
-	if err := validateStickerSetTitle(strings.TrimSpace(title)); err != nil {
-		return err
-	}
-	if kind != domain.StickerSetKindEmoji && kind != domain.StickerSetKindMasks && kind != "" {
-		return domain.ErrStickerSetTypeInvalid
-	}
-	normalizedShortName := normalizeStickerSetShortName(shortName)
-	if normalizedShortName != "" {
-		if err := validateStickerSetShortName(normalizedShortName); err != nil {
-			return err
-		}
-		available, err := s.media.StickerSetShortNameAvailable(ctx, normalizedShortName)
-		if err != nil {
-			return err
-		}
-		if !available {
-			return domain.ErrStickerSetShortNameOccupied
-		}
-	}
-	return validateStickerEmoji(strings.TrimSpace(emoji))
-}
-
-// AdminAddStickerToSet appends an already-materialized document (from
-// AdminUploadStickerMaterial) to an existing pack with no ownership check —
-// same convention as AdminSetStickerSetArchived and friends.
+// AdminAddStickerToSet appends an already materialized document to any pack,
+// with no ownership check.
 func (s *Service) AdminAddStickerToSet(ctx context.Context, setID int64, item domain.StickerSetItemInput) (domain.StickerSet, []domain.Document, error) {
+	if err := s.ValidateAdminAddStickerToSet(ctx, setID, item.Emoji); err != nil {
+		return domain.StickerSet{}, nil, err
+	}
 	set, docs, found, err := s.ResolveStickerSet(ctx, domain.StickerSetRef{Kind: domain.StickerSetRefByID, ID: setID})
 	if err != nil {
 		return domain.StickerSet{}, nil, err
@@ -203,8 +204,8 @@ func (s *Service) AdminAddStickerToSet(ctx context.Context, setID int64, item do
 	return updated, ordered, nil
 }
 
-// AdminRemoveStickerFromSet detaches one document from a pack with no
-// ownership check; see AdminAddStickerToSet for why that's needed here.
+// AdminRemoveStickerFromSet detaches one document from any pack, with no
+// ownership check.
 func (s *Service) AdminRemoveStickerFromSet(ctx context.Context, setID int64, documentID int64) (domain.StickerSet, []domain.Document, error) {
 	set, docs, found, err := s.ResolveStickerSet(ctx, domain.StickerSetRef{Kind: domain.StickerSetRefByID, ID: setID})
 	if err != nil {

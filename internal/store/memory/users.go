@@ -2,7 +2,6 @@ package memory
 
 import (
 	"context"
-	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -79,23 +78,6 @@ func (s *UserStore) ByPhone(_ context.Context, phone string) (domain.User, bool,
 	defer s.mu.RUnlock()
 	for _, u := range s.byID {
 		if !u.Deleted && u.Phone == phone {
-			return u, true, nil
-		}
-	}
-	return domain.User{}, false, nil
-}
-
-// ByEmail looks up an email-signup account by its signup_email (see
-// domain.NewEmailSignupDisplayPhone). Mirrors postgres.UserStore.ByEmail.
-func (s *UserStore) ByEmail(_ context.Context, email string) (domain.User, bool, error) {
-	email = strings.ToLower(strings.TrimSpace(email))
-	if email == "" {
-		return domain.User{}, false, nil
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, u := range s.byID {
-		if u.SignupEmail != "" && strings.ToLower(u.SignupEmail) == email {
 			return u, true, nil
 		}
 	}
@@ -233,6 +215,23 @@ func (s *UserStore) UpdateUsername(ctx context.Context, userID int64, username s
 	return u, nil
 }
 
+func (s *UserStore) UpdatePhone(_ context.Context, userID int64, phone string) (domain.User, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, ok := s.byID[userID]
+	if !ok || u.Deleted {
+		return domain.User{}, domain.ErrUserNotFound
+	}
+	for id, existing := range s.byID {
+		if id != userID && !existing.Deleted && existing.Phone == phone {
+			return domain.User{}, domain.ErrPhoneNumberOccupied
+		}
+	}
+	u.Phone = phone
+	s.byID[userID] = u
+	return u, nil
+}
+
 func (s *UserStore) UpdateProfile(_ context.Context, userID int64, firstName, lastName, about string) (domain.User, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -243,25 +242,6 @@ func (s *UserStore) UpdateProfile(_ context.Context, userID int64, firstName, la
 	u.FirstName = firstName
 	u.LastName = lastName
 	u.About = about
-	s.byID[userID] = u
-	return u, nil
-}
-
-func (s *UserStore) UpdatePhone(_ context.Context, userID int64, phone string) (domain.User, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	u, ok := s.byID[userID]
-	if !ok || u.Deleted {
-		return domain.User{}, domain.ErrUserNotFound
-	}
-	if phone != "" {
-		for id, existing := range s.byID {
-			if id != userID && existing.Phone == phone {
-				return domain.User{}, domain.ErrPhoneNumberOccupied
-			}
-		}
-	}
-	u.Phone = phone
 	s.byID[userID] = u
 	return u, nil
 }
@@ -432,7 +412,7 @@ func (s *UserStore) UpdateEmojiStatus(_ context.Context, userID int64, status do
 		return domain.User{}, domain.ErrUserNotFound
 	}
 	if !status.Valid() {
-		return domain.User{}, domain.ErrEmojiStatusCollectibleInvalid
+		return domain.User{}, domain.ErrStarGiftCollectibleInvalid
 	}
 	u.EmojiStatusDocumentID = status.DocumentID
 	u.EmojiStatusUntil = status.Until
@@ -514,14 +494,6 @@ func (s *UserStore) Create(_ context.Context, u domain.User) (domain.User, error
 		for _, existing := range s.byID {
 			if strings.ToLower(existing.Username) == username {
 				return domain.User{}, domain.ErrUsernameOccupied
-			}
-		}
-	}
-	signupEmail := strings.ToLower(strings.TrimSpace(u.SignupEmail))
-	if signupEmail != "" {
-		for _, existing := range s.byID {
-			if existing.SignupEmail != "" && strings.ToLower(existing.SignupEmail) == signupEmail {
-				return domain.User{}, fmt.Errorf("create user: signup email occupied")
 			}
 		}
 	}

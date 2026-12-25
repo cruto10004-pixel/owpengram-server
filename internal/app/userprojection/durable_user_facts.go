@@ -14,25 +14,37 @@ type accountFreezeFact struct {
 	found bool
 }
 
+type collectiblePhoneFact struct {
+	value domain.CollectiblePhone
+	found bool
+}
+
 // DurableUserProjectionFacts caches only viewer-independent durable overlays.
 // Contact/privacy/presence decisions remain outside and are evaluated after
 // these facts are loaded.
 type DurableUserProjectionFacts struct {
 	freezes  AccountFreezeProvider
+	phones   CollectiblePhoneProvider
 	versions store.ReadModelVersionStore
 
 	freezeCache *readmodelcache.Cache[int64, accountFreezeFact]
+	phoneCache  *readmodelcache.Cache[int64, collectiblePhoneFact]
 }
 
 func NewDurableUserProjectionFacts(
 	freezes AccountFreezeProvider,
+	phones CollectiblePhoneProvider,
 	versions store.ReadModelVersionStore,
 	maxEntries int,
 ) *DurableUserProjectionFacts {
 	return &DurableUserProjectionFacts{
 		freezes:  freezes,
+		phones:   phones,
 		versions: versions,
 		freezeCache: readmodelcache.New[int64, accountFreezeFact](readmodelcache.Config[int64, accountFreezeFact]{
+			MaxEntries: maxEntries,
+		}),
+		phoneCache: readmodelcache.New[int64, collectiblePhoneFact](readmodelcache.Config[int64, collectiblePhoneFact]{
 			MaxEntries: maxEntries,
 		}),
 	}
@@ -94,6 +106,47 @@ func (f *DurableUserProjectionFacts) AccountFreeze(ctx context.Context, userID i
 	return value, found, nil
 }
 
+func (f *DurableUserProjectionFacts) OwnedCollectiblePhones(ctx context.Context, userIDs []int64) (map[int64]domain.CollectiblePhone, error) {
+	out := make(map[int64]domain.CollectiblePhone)
+	ids := uniqueDurableFactUserIDs(userIDs)
+	if f == nil || f.phones == nil || len(ids) == 0 {
+		return out, nil
+	}
+	hashes, err := f.factHashes(ctx, readmodel.ModelUserCollectiblePhone, ids)
+	if err != nil {
+		return nil, err
+	}
+	loaded, err := f.phoneCache.GetOrLoadBatch(ctx, ids,
+		func(userID int64) (int64, bool) {
+			hash := hashes[userID]
+			return hash, f.versions != nil && hash != 0
+		},
+		func(ctx context.Context, missing []int64) (map[int64]collectiblePhoneFact, error) {
+			values, err := f.phones.OwnedCollectiblePhones(ctx, missing)
+			if err != nil {
+				return nil, err
+			}
+			entries := make(map[int64]collectiblePhoneFact, len(missing))
+			for _, userID := range missing {
+				entry := collectiblePhoneFact{}
+				if value, ok := values[userID]; ok {
+					entry = collectiblePhoneFact{value: value, found: true}
+				}
+				entries[userID] = entry
+			}
+			return entries, nil
+		})
+	if err != nil {
+		return nil, err
+	}
+	for userID, entry := range loaded {
+		if entry.found {
+			out[userID] = entry.value
+		}
+	}
+	return out, nil
+}
+
 func (f *DurableUserProjectionFacts) factHashes(ctx context.Context, model string, userIDs []int64) (map[int64]int64, error) {
 	out := make(map[int64]int64, len(userIDs))
 	if f == nil || f.versions == nil {
@@ -119,9 +172,16 @@ func (f *DurableUserProjectionFacts) InvalidateAccountFreezeFact(userID int64) {
 	}
 }
 
+func (f *DurableUserProjectionFacts) InvalidateCollectiblePhoneFact(userID int64) {
+	if f != nil && userID != 0 {
+		f.phoneCache.Invalidate(userID)
+	}
+}
+
 func (f *DurableUserProjectionFacts) FlushUserProjectionFactReadModel() {
 	if f != nil {
 		f.freezeCache.Flush()
+		f.phoneCache.Flush()
 	}
 }
 

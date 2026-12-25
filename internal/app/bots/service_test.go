@@ -87,7 +87,7 @@ func TestBotFatherNewBotFlow(t *testing.T) {
 	if match == nil {
 		t.Fatalf("done reply = %q, want token", reply)
 	}
-	if !strings.Contains(reply, "owpengram.org/my_test_bot") {
+	if !strings.Contains(reply, "telesrv.net/my_test_bot") {
 		t.Fatalf("done reply = %q, want deep link", reply)
 	}
 

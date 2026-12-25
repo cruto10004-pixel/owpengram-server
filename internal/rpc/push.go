@@ -3,8 +3,8 @@ package rpc
 import (
 	"context"
 
-	"github.com/owpengram/owpengram-td/proto"
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/proto"
+	"github.com/iamxvbaba/td/tg"
 	"go.uber.org/zap"
 )
 

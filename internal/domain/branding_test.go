@@ -5,18 +5,30 @@ import (
 	"testing"
 )
 
-func TestServiceIdentityAndLoginMessageUseOwpenGramBrand(t *testing.T) {
+func TestServiceIdentityAndLoginMessageUseTelesrvBrand(t *testing.T) {
 	serviceUser := OfficialSystemUser()
-	// No Username by design -- see OfficialSystemUser's doc comment: real
-	// Telegram's own 777000 isn't @-addressable either.
-	if serviceUser.FirstName != "OwpenGram" || serviceUser.Username != "" {
-		t.Fatalf("service user = %+v, want OwpenGram identity with no username", serviceUser)
+	if serviceUser.FirstName != "Telesrv" || serviceUser.Username != "telesrv" {
+		t.Fatalf("service user = %+v, want Telesrv identity", serviceUser)
 	}
 	message, err := OfficialLoginCodeMessage(42, "", "12345", 1)
 	if err != nil {
 		t.Fatalf("build login message: %v", err)
 	}
-	if !strings.Contains(message.Body, "OwpenGram") || strings.Contains(strings.ToLower(message.Body), "telegram") {
+	if !strings.Contains(message.Body, "Telesrv") || strings.Contains(strings.ToLower(message.Body), "telegram") {
 		t.Fatalf("login message exposes wrong brand: %q", message.Body)
+	}
+}
+
+func TestLoginCodeTemplateSnapshotAndEntityOffset(t *testing.T) {
+	template := SnapshotLoginCodeMessageTemplate("🔐 {{code}} for {{server_name}}")
+	if strings.Contains(template, "{{server_name}}") || strings.Count(template, "{{code}}") != 1 {
+		t.Fatalf("template snapshot = %q", template)
+	}
+	message, err := OfficialLoginCodeMessageWithTemplate(42, template, "12345", 1)
+	if err != nil || !strings.Contains(message.Body, "🔐 12345 for Telesrv") || len(message.Entities) != 1 || message.Entities[0].Offset != 3 || message.Entities[0].Length != 5 {
+		t.Fatalf("rendered message = %+v err=%v", message, err)
+	}
+	if got := SnapshotLoginCodeMessageTemplate("missing code"); !strings.Contains(got, "{{code}}") || strings.Contains(got, "missing code") {
+		t.Fatalf("invalid template fallback = %q", got)
 	}
 }

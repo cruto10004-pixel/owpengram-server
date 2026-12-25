@@ -3,177 +3,130 @@ package broadcast
 import (
 	"context"
 	"errors"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"telesrv/internal/domain"
-	"telesrv/internal/store/memory"
+	"telesrv/internal/store"
 )
 
-type fakeSender struct {
-	sent    []domain.SendPrivateTextRequest
-	failFor map[int64]bool // fail every send to this recipient user id
-	nextID  int
+func TestNormalizeRequestRejectsAmbiguousTargets(t *testing.T) {
+	tests := []struct {
+		name    string
+		message string
+		mode    domain.BroadcastTargetMode
+		ids     []int64
+		wantErr error
+	}{
+		{name: "empty", message: "  ", mode: domain.BroadcastTargetAll, wantErr: domain.ErrBroadcastMessageEmpty},
+		{name: "too long", message: strings.Repeat("x", domain.MaxBroadcastMessageBytes+1), mode: domain.BroadcastTargetAll, wantErr: domain.ErrBroadcastMessageTooLong},
+		{name: "all with ids", message: "hello", mode: domain.BroadcastTargetAll, ids: []int64{1}, wantErr: domain.ErrBroadcastInvalid},
+		{name: "selected empty", message: "hello", mode: domain.BroadcastTargetSelected, wantErr: domain.ErrBroadcastNoRecipients},
+		{name: "selected duplicate", message: "hello", mode: domain.BroadcastTargetSelected, ids: []int64{1, 1}, wantErr: domain.ErrBroadcastRecipientInvalid},
+		{name: "selected system", message: "hello", mode: domain.BroadcastTargetSelected, ids: []int64{domain.OfficialSystemUserID}, wantErr: domain.ErrBroadcastRecipientInvalid},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, err := normalizeRequest(tt.message, tt.mode, tt.ids)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("normalizeRequest error = %v, want %v", err, tt.wantErr)
+			}
+		})
+	}
 }
 
-func (f *fakeSender) SendPrivateText(_ context.Context, req domain.SendPrivateTextRequest) (domain.SendPrivateTextResult, error) {
-	if f.failFor[req.RecipientUserID] {
-		return domain.SendPrivateTextResult{}, errors.New("simulated send failure")
-	}
-	f.sent = append(f.sent, req)
-	f.nextID++
-	return domain.SendPrivateTextResult{
-		RecipientMessage: domain.Message{
-			ID:  f.nextID,
-			UID: int64(f.nextID),
-			Pts: f.nextID,
-		},
-	}, nil
-}
+func TestCreatePersistsNormalizedAutomaticEntities(t *testing.T) {
+	st := &fakeBroadcastStore{}
+	service := NewService(st, nil, nil)
 
-func TestCreateValidatesInput(t *testing.T) {
-	svc := NewService(memory.NewBroadcastStore(), WithMessageSender(&fakeSender{}))
-	ctx := context.Background()
-
-	if _, err := svc.Create(ctx, "  ", domain.BroadcastTargetAll, nil, "admin"); !errors.Is(err, domain.ErrBroadcastMessageEmpty) {
-		t.Fatalf("empty message: err = %v, want ErrBroadcastMessageEmpty", err)
-	}
-	if _, err := svc.Create(ctx, "hi", domain.BroadcastTargetMode("bogus"), []int64{1}, "admin"); !errors.Is(err, domain.ErrBroadcastInvalid) {
-		t.Fatalf("bad target mode: err = %v, want ErrBroadcastInvalid", err)
-	}
-	if _, err := svc.Create(ctx, "hi", domain.BroadcastTargetSelected, nil, "admin"); !errors.Is(err, domain.ErrBroadcastNoRecipients) {
-		t.Fatalf("no recipients: err = %v, want ErrBroadcastNoRecipients", err)
-	}
-	tooMany := make([]int64, domain.MaxBroadcastSelectedRecipients+1)
-	for i := range tooMany {
-		tooMany[i] = int64(1000 + i)
-	}
-	if _, err := svc.Create(ctx, "hi", domain.BroadcastTargetSelected, tooMany, "admin"); !errors.Is(err, domain.ErrBroadcastInvalid) {
-		t.Fatalf("too many recipients: err = %v, want ErrBroadcastInvalid", err)
-	}
-
-	// A duplicate id in the selected list is rejected outright, not silently
-	// collapsed: the caller's list should already be a set.
-	if _, err := svc.Create(ctx, "hi", domain.BroadcastTargetSelected, []int64{10, 20, 20}, "admin"); !errors.Is(err, domain.ErrBroadcastRecipientInvalid) {
-		t.Fatalf("duplicate recipient: err = %v, want ErrBroadcastRecipientInvalid", err)
-	}
-
-	created, err := svc.Create(ctx, "  News! ", domain.BroadcastTargetSelected, []int64{10, 20}, "admin")
+	_, err := service.Create(context.Background(), " \nاعلان 🚀\n\n@matrixG\t ", domain.BroadcastTargetSelected, []int64{101}, " operator ")
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if created.Message != "News!" {
-		t.Fatalf("Message = %q, want trimmed %q", created.Message, "News!")
+	if st.createdMessage != "اعلان 🚀\n\n@matrixG" {
+		t.Fatalf("created message = %q", st.createdMessage)
 	}
-	if created.TargetCount != 2 {
-		t.Fatalf("TargetCount = %d, want 2", created.TargetCount)
+	want := []domain.MessageEntity{{Type: domain.MessageEntityMention, Offset: 10, Length: 8}}
+	if !reflect.DeepEqual(st.createdEntities, want) {
+		t.Fatalf("created entities = %+v, want %+v", st.createdEntities, want)
+	}
+	if st.createdBy != "operator" {
+		t.Fatalf("created by = %q, want operator", st.createdBy)
 	}
 }
 
-func TestRunCycleDeliversAndCounts(t *testing.T) {
-	store := memory.NewBroadcastStore()
-	sender := &fakeSender{}
-	svc := NewService(store, WithMessageSender(sender))
-	ctx := context.Background()
-
-	created, err := svc.Create(ctx, "Update available", domain.BroadcastTargetSelected, []int64{101, 102, 103}, "admin")
-	if err != nil {
-		t.Fatalf("Create: %v", err)
+func TestRunCycleReleasesOnlyFailedClaims(t *testing.T) {
+	claims := []store.BroadcastRecipientClaim{
+		{RecipientID: 1, BroadcastID: 10, UserID: 101, LeaseToken: "lease"},
+		{RecipientID: 2, BroadcastID: 10, UserID: 102, LeaseToken: "lease"},
 	}
+	st := &fakeBroadcastStore{materialized: 3, claims: claims}
+	delivery := &fakeBroadcastDelivery{failRecipientID: 2}
+	service := NewService(st, delivery, nil)
 
-	result, err := svc.RunCycle(ctx, "lease-1", 100, 10, 30*time.Second)
+	result, err := service.RunCycle(context.Background(), "lease", 20, 10, 30*time.Second)
 	if err != nil {
 		t.Fatalf("RunCycle: %v", err)
 	}
-	if result.Sent != 3 {
-		t.Fatalf("Sent = %d, want 3", result.Sent)
+	if result != (CycleResult{Materialized: 3, Claimed: 2, Sent: 1, Failed: 1}) {
+		t.Fatalf("RunCycle result = %+v", result)
 	}
-	if len(sender.sent) != 3 {
-		t.Fatalf("sender received %d sends, want 3", len(sender.sent))
+	if len(st.released) != 1 || st.released[0].RecipientID != 2 {
+		t.Fatalf("released claims = %+v, want recipient 2 only", st.released)
 	}
-	for _, req := range sender.sent {
-		if req.SenderUserID != domain.OfficialSystemUserID {
-			t.Fatalf("SenderUserID = %d, want OfficialSystemUserID (%d)", req.SenderUserID, domain.OfficialSystemUserID)
-		}
-		if req.Message != "Update available" {
-			t.Fatalf("Message = %q, want %q", req.Message, "Update available")
-		}
-	}
-
-	got, found, err := svc.Get(ctx, created.ID)
-	if err != nil || !found {
-		t.Fatalf("Get: found=%v err=%v", found, err)
-	}
-	if got.SentCount != 3 || got.FailedCount != 0 {
-		t.Fatalf("counts = sent:%d failed:%d, want sent:3 failed:0", got.SentCount, got.FailedCount)
-	}
-
-	// A second cycle finds nothing left pending.
-	result, err = svc.RunCycle(ctx, "lease-2", 100, 10, 30*time.Second)
-	if err != nil {
-		t.Fatalf("RunCycle (second): %v", err)
-	}
-	if result.Claimed != 0 {
-		t.Fatalf("second cycle claimed = %d, want 0 (nothing pending)", result.Claimed)
+	if delivery.calls != 2 {
+		t.Fatalf("delivery calls = %d, want 2", delivery.calls)
 	}
 }
 
-func TestRunCycleRetriesThenTerminatesFailures(t *testing.T) {
-	store := memory.NewBroadcastStore()
-	sender := &fakeSender{failFor: map[int64]bool{999: true}}
-	svc := NewService(store, WithMessageSender(sender))
-	ctx := context.Background()
-
-	if _, err := svc.Create(ctx, "will fail", domain.BroadcastTargetSelected, []int64{999}, "admin"); err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-
-	// Run one cycle per attempt, up to the cap; the row must stay pending
-	// (retried) below the cap and become terminal at it.
-	for i := 0; i < domain.MaxBroadcastRecipientAttempts; i++ {
-		result, err := svc.RunCycle(ctx, "lease", 100, 10, 30*time.Second)
-		if err != nil {
-			t.Fatalf("RunCycle attempt %d: %v", i+1, err)
-		}
-		if result.Sent != 0 || result.Failed != 1 {
-			t.Fatalf("attempt %d: sent=%d failed=%d, want sent=0 failed=1 (always fails)", i+1, result.Sent, result.Failed)
-		}
-	}
-
-	// One more cycle: the row is now terminal ('failed'), so nothing is left
-	// to claim.
-	result, err := svc.RunCycle(ctx, "lease-final", 100, 10, 30*time.Second)
-	if err != nil {
-		t.Fatalf("RunCycle (final): %v", err)
-	}
-	if result.Claimed != 0 {
-		t.Fatalf("final cycle claimed = %d, want 0 (recipient should be terminally failed)", result.Claimed)
-	}
+type fakeBroadcastStore struct {
+	materialized    int
+	claims          []store.BroadcastRecipientClaim
+	released        []store.BroadcastRecipientClaim
+	createdMessage  string
+	createdEntities []domain.MessageEntity
+	createdBy       string
 }
 
-func TestCreateAllModeSnapshotsWithoutExplicitIDs(t *testing.T) {
-	store := memory.NewBroadcastStore()
-	store.SeedEligibleUsers([]int64{1, 2, 3})
-	sender := &fakeSender{}
-	svc := NewService(store, WithMessageSender(sender))
-	ctx := context.Background()
+func (s *fakeBroadcastStore) PreviewBroadcastRecipients(context.Context, domain.BroadcastTargetMode, []int64) (int64, error) {
+	return 0, nil
+}
 
-	created, err := svc.Create(ctx, "hello all", domain.BroadcastTargetAll, nil, "admin")
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	if created.TargetMode != domain.BroadcastTargetAll {
-		t.Fatalf("TargetMode = %q, want all", created.TargetMode)
-	}
+func (s *fakeBroadcastStore) CreateBroadcast(_ context.Context, message string, entities []domain.MessageEntity, _ domain.BroadcastTargetMode, _ []int64, createdBy string) (domain.Broadcast, error) {
+	s.createdMessage = message
+	s.createdEntities = append([]domain.MessageEntity(nil), entities...)
+	s.createdBy = createdBy
+	return domain.Broadcast{}, nil
+}
 
-	result, err := svc.RunCycle(ctx, "lease", 100, 100, 30*time.Second)
-	if err != nil {
-		t.Fatalf("RunCycle: %v", err)
+func (s *fakeBroadcastStore) MaterializeBroadcastRecipients(context.Context, int) (int, error) {
+	return s.materialized, nil
+}
+
+func (s *fakeBroadcastStore) ClaimBroadcastRecipients(context.Context, string, int, time.Duration) ([]store.BroadcastRecipientClaim, error) {
+	return s.claims, nil
+}
+
+func (s *fakeBroadcastStore) ReleaseBroadcastRecipient(_ context.Context, claim store.BroadcastRecipientClaim, _ string) error {
+	s.released = append(s.released, claim)
+	return nil
+}
+
+func (s *fakeBroadcastStore) ListBroadcasts(context.Context, int64, int) ([]domain.Broadcast, bool, error) {
+	return nil, false, nil
+}
+
+type fakeBroadcastDelivery struct {
+	failRecipientID int64
+	calls           int
+}
+
+func (d *fakeBroadcastDelivery) DeliverBroadcastRecipient(_ context.Context, claim store.BroadcastRecipientClaim) (domain.Message, error) {
+	d.calls++
+	if claim.RecipientID == d.failRecipientID {
+		return domain.Message{}, errors.New("synthetic delivery failure")
 	}
-	if result.Materialized != 3 {
-		t.Fatalf("Materialized = %d, want 3", result.Materialized)
-	}
-	if result.Sent != 3 {
-		t.Fatalf("Sent = %d, want 3", result.Sent)
-	}
+	return domain.Message{OwnerUserID: claim.UserID}, nil
 }

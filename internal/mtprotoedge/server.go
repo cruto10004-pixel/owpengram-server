@@ -14,19 +14,18 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/owpengram/owpengram-td/bin"
-	"github.com/owpengram/owpengram-td/clock"
-	"github.com/owpengram/owpengram-td/crypto"
-	"github.com/owpengram/owpengram-td/exchange"
-	"github.com/owpengram/owpengram-td/mt"
-	"github.com/owpengram/owpengram-td/proto"
-	"github.com/owpengram/owpengram-td/proto/codec"
-	"github.com/owpengram/owpengram-td/tg"
-	"github.com/owpengram/owpengram-td/tmap"
-	"github.com/owpengram/owpengram-td/transport"
+	"github.com/iamxvbaba/td/bin"
+	"github.com/iamxvbaba/td/clock"
+	"github.com/iamxvbaba/td/crypto"
+	"github.com/iamxvbaba/td/exchange"
+	"github.com/iamxvbaba/td/mt"
+	"github.com/iamxvbaba/td/proto"
+	"github.com/iamxvbaba/td/proto/codec"
+	"github.com/iamxvbaba/td/tg"
+	"github.com/iamxvbaba/td/tmap"
+	"github.com/iamxvbaba/td/transport"
 
-	"github.com/owpengram/owpengram-td/tlprofile"
-	"telesrv/internal/identity"
+	"github.com/iamxvbaba/td/tlprofile"
 	"telesrv/internal/store"
 	"telesrv/internal/store/memory"
 )
@@ -640,10 +639,6 @@ func New(opts Options) *Server {
 		}),
 		rpcRewrap: newRPCRewrapRegistry(opts.RPCGlobalMaxTasks),
 		admission: newAdmissionController(opts.MaxConnections, opts.MaxConnectionsPerIP, opts.MaxConcurrentHandshakes),
-		pubKeyPEM: rsaPublicKeyPEM(opts.RSAKey),
-	}
-	if opts.IdentityDir != "" {
-		server.identityStore = identity.NewStore(opts.IdentityDir)
 	}
 	conns.setLogicalSessionReleaseHook(func(key sessionKey) {
 		server.rpcResults.forgetSession(key.authKeyID, key.sessionID)
@@ -795,10 +790,6 @@ func (s *Server) serveMixed(ctx context.Context, ln net.Listener) error {
 	httpServer := &http.Server{
 		Handler:           websocketRouteHandler(wsHandler, s.websocketOrigins, s.samePortHTTP),
 		ReadHeaderTimeout: minDuration(10*time.Second, s.handshakeTimeout),
-		// An idle keep-alive connection (a browser that opened the web client and
-		// went away) must not hold a slot for good. WebSocket connections are
-		// hijacked out of the http.Server, so this does not touch them.
-		IdleTimeout: 2 * time.Minute,
 		BaseContext: func(net.Listener) context.Context {
 			return ctx
 		},
@@ -810,7 +801,6 @@ func (s *Server) serveMixed(ctx context.Context, ln net.Listener) error {
 		zap.String("tcp_transport_mode", intakeTransport(s.obfuscated)),
 		zap.Bool("websocket", true),
 		zap.Strings("websocket_origins", s.websocketOrigins),
-		zap.Bool("web_client", s.webClient != nil),
 	)
 	defer s.log.Info("Stopped")
 

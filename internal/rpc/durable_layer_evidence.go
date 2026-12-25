@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/owpengram/owpengram-td/tlprofile"
+	"github.com/iamxvbaba/td/tlprofile"
 	"telesrv/internal/store"
 )
 

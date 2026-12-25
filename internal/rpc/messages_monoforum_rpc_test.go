@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/owpengram/owpengram-td/bin"
-	"github.com/owpengram/owpengram-td/clock"
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/bin"
+	"github.com/iamxvbaba/td/clock"
+	"github.com/iamxvbaba/td/tg"
 	"go.uber.org/zap/zaptest"
 
 	appchannels "telesrv/internal/app/channels"
@@ -414,7 +414,7 @@ func TestMonoforumSendMessageWritePath(t *testing.T) {
 		t.Fatalf("subscriber send updates = %T, want *tg.Updates", subUpd)
 	}
 	var subMessageID int
-	var subPaidStars int64
+	var subPaidStars, subBalance int64
 	for _, update := range subUpdates.Updates {
 		if newMessage, ok := update.(*tg.UpdateNewChannelMessage); ok {
 			if message, ok := newMessage.Message.(*tg.Message); ok {
@@ -422,7 +422,7 @@ func TestMonoforumSendMessageWritePath(t *testing.T) {
 				subPaidStars, _ = message.GetPaidMessageStars()
 				var hasAppLink bool
 				for _, entity := range message.Entities {
-					if url, ok := entity.(*tg.MessageEntityURL); ok && url.Offset == utf16CodeUnitLen("hi from sub ") && url.Length == utf16CodeUnitLen("owpg://resolve?domain=Owner") {
+					if url, ok := entity.(*tg.MessageEntityURL); ok && url.Offset == utf16CodeUnitLen("hi from sub ") && url.Length == utf16CodeUnitLen("telesrv://resolve?domain=Owner") {
 						hasAppLink = true
 					}
 				}
@@ -431,21 +431,36 @@ func TestMonoforumSendMessageWritePath(t *testing.T) {
 				}
 			}
 		}
+		if balance, ok := update.(*tg.UpdateStarsBalance); ok {
+			if amount, ok := balance.Balance.(*tg.StarsAmount); ok {
+				subBalance = amount.Amount
+			}
+		}
 	}
-	// telesrv has no Stars economy: DM sends are always free, so no
-	// UpdateStarsBalance is ever emitted regardless of allow_paid_stars.
-	if subMessageID == 0 || subPaidStars != 0 {
-		t.Fatalf("subscriber send updates id/paid = %d/%d, want id>0/0: %#v", subMessageID, subPaidStars, subUpdates.Updates)
+	if subMessageID == 0 || subPaidStars != 10 || subBalance != 990 {
+		t.Fatalf("subscriber send updates id/paid/balance = %d/%d/%d, want id>0/10/990: %#v", subMessageID, subPaidStars, subBalance, subUpdates.Updates)
 	}
 	if _, found, err := dialogSvc.GetDraft(ctx, sub.ID, domain.Peer{Type: domain.PeerTypeChannel, ID: monoID}, 0); err != nil || found {
-		t.Fatalf("clear_draft after send found/err = %v/%v, want false/nil", found, err)
+		t.Fatalf("clear_draft after paid send found/err = %v/%v, want false/nil", found, err)
 	}
 	duplicateUpd, err := r.onMessagesSendMessage(WithUserID(ctx, sub.ID), subReq)
 	if err != nil {
-		t.Fatalf("subscriber replay: %v", err)
+		t.Fatalf("subscriber paid replay: %v", err)
 	}
-	if _, ok := duplicateUpd.(*tg.Updates); !ok {
-		t.Fatalf("subscriber replay = %T, want *tg.Updates", duplicateUpd)
+	duplicateUpdates, ok := duplicateUpd.(*tg.Updates)
+	if !ok {
+		t.Fatalf("subscriber paid replay = %T, want *tg.Updates", duplicateUpd)
+	}
+	var duplicateBalance int64
+	for _, update := range duplicateUpdates.Updates {
+		if balance, ok := update.(*tg.UpdateStarsBalance); ok {
+			if amount, ok := balance.Balance.(*tg.StarsAmount); ok {
+				duplicateBalance = amount.Amount
+			}
+		}
+	}
+	if duplicateBalance != 990 {
+		t.Fatalf("subscriber paid replay balance = %d, want 990 without a second debit", duplicateBalance)
 	}
 
 	// The admin replies to that subscriber's sub-dialog: the same
@@ -516,10 +531,8 @@ func TestMonoforumSendMessageWritePath(t *testing.T) {
 	if _, ok := top.Media.(*tg.MessageMediaContact); !ok {
 		t.Fatalf("history[0] media = %T, want MessageMediaContact", top.Media)
 	}
-	// telesrv has no Stars economy: sends are always free regardless of the
-	// channel's configured price, so paid_message_stars is never set.
-	if paid, ok := top.GetPaidMessageStars(); ok || paid != 0 {
-		t.Fatalf("media paid_message_stars = %d/%v, want 0/false", paid, ok)
+	if paid, ok := top.GetPaidMessageStars(); !ok || paid != 10 {
+		t.Fatalf("media paid_message_stars = %d/%v, want actual configured price 10", paid, ok)
 	}
 	topSuggested, ok := top.GetSuggestedPost()
 	if !ok {

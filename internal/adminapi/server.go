@@ -16,8 +16,8 @@ import (
 	"go.uber.org/zap"
 
 	"telesrv/internal/admin"
-	"telesrv/internal/app/giftpack"
 	"telesrv/internal/domain"
+	"telesrv/internal/officialgifts"
 )
 
 type Config struct {
@@ -54,8 +54,8 @@ type PaymentAdmin interface {
 }
 
 type Service interface {
-	AccountAvatar(ctx context.Context, userID int64) ([]byte, string, bool, error)
 	SetAccountFrozen(ctx context.Context, req admin.SetAccountFrozenRequest) (admin.CommandResult, error)
+	DeleteAccount(ctx context.Context, req admin.DeleteAccountRequest) (admin.CommandResult, error)
 	GrantPremium(ctx context.Context, req admin.GrantPremiumRequest) (admin.CommandResult, error)
 	GrantStars(ctx context.Context, req admin.GrantStarsRequest) (admin.CommandResult, error)
 	GrantStarsAll(ctx context.Context, req admin.GrantStarsAllRequest) (admin.CommandResult, error)
@@ -65,7 +65,6 @@ type Service interface {
 	SetChannelVerified(ctx context.Context, req admin.SetChannelVerifiedRequest) (admin.CommandResult, error)
 	SetChannelFlags(ctx context.Context, req admin.SetChannelFlagsRequest) (admin.CommandResult, error)
 	CreateBot(ctx context.Context, req admin.CreateBotRequest) (admin.CommandResult, error)
-	CreateBroadcast(ctx context.Context, req admin.CreateBroadcastRequest) (admin.CommandResult, error)
 	DeleteBot(ctx context.Context, req admin.DeleteBotRequest) (admin.CommandResult, error)
 	ExportBotToken(ctx context.Context, req admin.ExportBotTokenRequest) (admin.CommandResult, error)
 	SetSupport(ctx context.Context, req admin.SetSupportRequest) (admin.CommandResult, error)
@@ -73,8 +72,8 @@ type Service interface {
 	SetProfile(ctx context.Context, req admin.SetProfileRequest) (admin.CommandResult, error)
 	SetPhone(ctx context.Context, req admin.SetPhoneRequest) (admin.CommandResult, error)
 	SetLoginEmail(ctx context.Context, req admin.SetLoginEmailRequest) (admin.CommandResult, error)
+	AccountAvatar(ctx context.Context, userID int64) ([]byte, string, bool, error)
 	SetAccountAvatar(ctx context.Context, req admin.SetAccountAvatarRequest) (admin.CommandResult, error)
-	SetAccountAvatarVideo(ctx context.Context, req admin.SetAccountAvatarVideoRequest) (admin.CommandResult, error)
 	ChannelAvatar(ctx context.Context, channelID int64) ([]byte, string, bool, error)
 	SetChannelAvatar(ctx context.Context, req admin.SetChannelAvatarRequest) (admin.CommandResult, error)
 	SetUserColor(ctx context.Context, req admin.SetUserColorRequest) (admin.CommandResult, error)
@@ -110,27 +109,13 @@ type Service interface {
 	EmojiAnimation(ctx context.Context, documentID int64) ([]byte, bool, error)
 	GifCatalog(ctx context.Context) ([]domain.GifCatalogEntry, error)
 	CreateGifCatalogEntry(ctx context.Context, req admin.CreateGifCatalogEntryRequest) (admin.CommandResult, error)
-	StarGiftCatalogAnimation(ctx context.Context, giftID int64) ([]byte, bool, error)
-	CreateStarGiftCatalogEntry(ctx context.Context, req admin.CreateStarGiftCatalogEntryRequest) (admin.CommandResult, error)
-	SetStarGiftCatalogEnabled(ctx context.Context, req admin.SetStarGiftCatalogEnabledRequest) (admin.CommandResult, error)
-	SetStarGiftCatalogSortOrder(ctx context.Context, req admin.SetStarGiftCatalogSortOrderRequest) (admin.CommandResult, error)
-	StarGiftCollectibles(ctx context.Context, giftID int64) (domain.StarGiftUpgradePreview, bool, error)
-	StarGiftCollectibleAnimation(ctx context.Context, giftID int64, kind domain.StarGiftCollectibleAttributeKind, attributeID int64) ([]byte, bool, error)
-	PublishStarGiftCollectibles(ctx context.Context, req admin.PublishStarGiftCollectiblesRequest) (admin.CommandResult, error)
-	GiveStarGift(ctx context.Context, req admin.GiveStarGiftRequest) (admin.CommandResult, error)
-	ImportGiftPack(ctx context.Context, req admin.ImportGiftPackRequest) (admin.CommandResult, error)
-	UploadGiftPack(ctx context.Context, req admin.UploadGiftPackRequest) (admin.CommandResult, error)
-	DeleteGiftPack(ctx context.Context, req admin.DeleteGiftPackRequest) (admin.CommandResult, error)
-	GiftPacks(ctx context.Context) ([]giftpack.PackSummary, error)
-	GiftPackAnimation(ctx context.Context, packID, slug string) ([]byte, bool, error)
 	SetGifCatalogEnabled(ctx context.Context, req admin.SetGifCatalogEnabledRequest) (admin.CommandResult, error)
 	SetGifCatalogSortOrder(ctx context.Context, req admin.SetGifCatalogSortOrderRequest) (admin.CommandResult, error)
 	SetGifCatalogCategory(ctx context.Context, req admin.SetGifCatalogCategoryRequest) (admin.CommandResult, error)
-	AutoCategorizeGifCatalog(ctx context.Context, req admin.AutoCategorizeGifCatalogRequest) (admin.CommandResult, error)
-	DeleteUncategorizedGifs(ctx context.Context, req admin.DeleteUncategorizedGifsRequest) (admin.CommandResult, error)
 	DeleteGifCatalogEntry(ctx context.Context, req admin.DeleteGifCatalogEntryRequest) (admin.CommandResult, error)
-	ManualPurgeStorage(ctx context.Context, req admin.ManualPurgeStorageRequest) (admin.CommandResult, error)
-	EmojiAnimation(ctx context.Context, documentID int64) ([]byte, bool, error)
+	GifCatalogDocumentPreview(ctx context.Context, documentID int64) ([]byte, string, bool, error)
+	StarGiftCollectibles(ctx context.Context, giftID int64) (domain.StarGiftUpgradePreview, bool, error)
+	StarGiftCollectibleAnimation(ctx context.Context, giftID int64, kind domain.StarGiftCollectibleAttributeKind, attributeID int64) ([]byte, bool, error)
 	ModerationCases(ctx context.Context, filter domain.ModerationCaseFilter) ([]domain.ModerationCase, error)
 	ModerationCase(ctx context.Context, caseID int64) (domain.ModerationCaseDetail, bool, error)
 	ModerationReport(ctx context.Context, reportID int64) (domain.ModerationReport, bool, error)
@@ -150,6 +135,7 @@ type Service interface {
 	AccountRating(ctx context.Context, userID int64) (domain.AccountRating, error)
 	AccountRatings(ctx context.Context, filter domain.AccountRatingFilter) ([]domain.AccountRating, error)
 	AccountRatingEvents(ctx context.Context, userID int64, limit int) ([]domain.AccountRatingEvent, error)
+	ListRecentAdminCommands(ctx context.Context, limit int, actor string) ([]domain.AdminCommand, error)
 	ClaimVerification(ctx context.Context, req admin.ClaimVerificationRequest) (admin.CommandResult, error)
 	ApproveVerification(ctx context.Context, req admin.ApproveVerificationRequest) (admin.CommandResult, error)
 	RejectVerification(ctx context.Context, req admin.RejectVerificationRequest) (admin.CommandResult, error)
@@ -274,8 +260,13 @@ func (s *Server) routes() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("POST /v1/accounts/set-frozen", s.authenticated(s.handleSetAccountFrozen))
-	mux.HandleFunc("GET /v1/accounts/{id}/avatar", s.authenticated(s.handleAccountAvatar))
-	mux.HandleFunc("POST /v1/accounts/grant-premium", s.authenticated(s.handleGrantPremium))
+	mux.HandleFunc("POST /v1/accounts/delete", s.authenticated(s.handleDeleteAccount))
+	mux.HandleFunc("POST /v1/accounts/grant-premium", s.authorized(PermissionPremiumManage, s.handleGrantPremium))
+	mux.HandleFunc("POST /v1/accounts/refund-premium", s.authorized(PermissionPremiumManage, s.handleRefundPremium))
+	mux.HandleFunc("GET /v1/premium/plans", s.authorized(PermissionPremiumManage, s.handlePremiumPlans))
+	mux.HandleFunc("POST /v1/premium/plans/upsert", s.authorized(PermissionPremiumManage, s.handleUpsertPremiumPlan))
+	mux.HandleFunc("GET /v1/premium/users/{id}/entitlements", s.authorized(PermissionPremiumManage, s.handlePremiumEntitlements))
+	mux.HandleFunc("GET /v1/premium/payments/{id}", s.authorized(PermissionPremiumManage, s.handlePremiumPayment))
 	mux.HandleFunc("POST /v1/accounts/grant-stars", s.authenticated(s.handleGrantStars))
 	mux.HandleFunc("POST /v1/accounts/grant-stars-all", s.authenticated(s.handleGrantStarsAll))
 	mux.HandleFunc("POST /v1/accounts/debit-stars", s.authenticated(s.handleDebitStars))
@@ -302,18 +293,17 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/accounts/set-phone", s.authenticated(s.handleSetPhone))
 	mux.HandleFunc("POST /v1/accounts/set-login-email", s.authenticated(s.handleSetLoginEmail))
 	mux.HandleFunc("POST /v1/accounts/set-avatar", s.authenticated(s.handleSetAccountAvatar))
-	mux.HandleFunc("POST /v1/accounts/set-avatar-video", s.authenticated(s.handleSetAccountAvatarVideo))
 	mux.HandleFunc("POST /v1/accounts/set-color", s.authenticated(s.handleSetUserColor))
 	mux.HandleFunc("POST /v1/accounts/set-emoji-status", s.authenticated(s.handleSetUserEmojiStatus))
 	mux.HandleFunc("POST /v1/accounts/revoke-sessions", s.authenticated(s.handleRevokeSessions))
-	mux.HandleFunc("GET /v1/channels/{id}/avatar", s.authenticated(s.handleChannelAvatar))
-	mux.HandleFunc("POST /v1/channels/set-avatar", s.authenticated(s.handleSetChannelAvatar))
 	mux.HandleFunc("POST /v1/channels/set-verified", s.authenticated(s.handleSetChannelVerified))
 	mux.HandleFunc("POST /v1/channels/set-flags", s.authenticated(s.handleSetChannelFlags))
 	mux.HandleFunc("POST /v1/channels/set-settings", s.authenticated(s.handleSetChannelSettings))
 	mux.HandleFunc("POST /v1/channels/set-username", s.authenticated(s.handleSetChannelUsername))
 	mux.HandleFunc("POST /v1/channels/set-color", s.authenticated(s.handleSetChannelColor))
 	mux.HandleFunc("POST /v1/channels/set-emoji-status", s.authenticated(s.handleSetChannelEmojiStatus))
+	mux.HandleFunc("GET /v1/channels/{id}/avatar", s.authenticated(s.handleChannelAvatar))
+	mux.HandleFunc("POST /v1/channels/set-avatar", s.authenticated(s.handleSetChannelAvatar))
 	mux.HandleFunc("POST /v1/bots/create", s.authenticated(s.handleCreateBot))
 	mux.HandleFunc("POST /v1/broadcasts/create", s.authenticated(s.handleCreateBroadcast))
 	mux.HandleFunc("POST /v1/bots/delete", s.authenticated(s.handleDeleteBot))
@@ -346,29 +336,10 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/gif-catalog/create", s.authenticated(s.handleCreateGifCatalogEntry))
 	mux.HandleFunc("POST /v1/gif-catalog/set-enabled", s.authenticated(s.handleSetGifCatalogEnabled))
 	mux.HandleFunc("POST /v1/gif-catalog/set-sort-order", s.authenticated(s.handleSetGifCatalogSortOrder))
-	mux.HandleFunc("POST /v1/star-gift-catalog/create", s.authenticated(s.handleCreateStarGiftCatalogEntry))
-	mux.HandleFunc("POST /v1/star-gift-catalog/set-enabled", s.authenticated(s.handleSetStarGiftCatalogEnabled))
-	mux.HandleFunc("POST /v1/star-gift-catalog/set-sort-order", s.authenticated(s.handleSetStarGiftCatalogSortOrder))
 	mux.HandleFunc("POST /v1/gif-catalog/set-category", s.authenticated(s.handleSetGifCatalogCategory))
-	mux.HandleFunc("POST /v1/gif-catalog/auto-categorize", s.authenticated(s.handleAutoCategorizeGifCatalog))
-	mux.HandleFunc("POST /v1/gif-catalog/delete-uncategorized", s.authenticated(s.handleDeleteUncategorizedGifs))
 	mux.HandleFunc("POST /v1/gif-catalog/delete", s.authenticated(s.handleDeleteGifCatalogEntry))
-	mux.HandleFunc("POST /v1/storage/manual-purge", s.authenticated(s.handleManualPurgeStorage))
-	mux.HandleFunc("GET /v1/stickers/documents/{id}/animation", s.authenticated(s.handleStickerDocumentAnimation))
-	mux.HandleFunc("GET /v1/gif-catalog/documents/{id}/preview", s.authenticated(s.handleGifCatalogDocumentPreview))
-	mux.HandleFunc("GET /v1/private-media", s.authenticated(s.handlePrivateMediaFile))
-	mux.HandleFunc("POST /v1/system-notice", s.authenticated(s.handleSystemNotice))
-	mux.HandleFunc("GET /v1/star-gift-catalog/{gift_id}/animation", s.authenticated(s.handleStarGiftCatalogAnimation))
-	mux.HandleFunc("GET /v1/star-gift-catalog/{gift_id}/collectibles", s.authenticated(s.handleStarGiftCollectibles))
-	mux.HandleFunc("GET /v1/star-gift-catalog/{gift_id}/collectibles/{kind}/{attribute_id}/animation", s.authenticated(s.handleStarGiftCollectibleAnimation))
-	mux.HandleFunc("POST /v1/star-gift-catalog/publish-collectibles", s.authenticated(s.handlePublishStarGiftCollectibles))
-	mux.HandleFunc("POST /v1/star-gift-catalog/give", s.authenticated(s.handleGiveStarGift))
-	mux.HandleFunc("POST /v1/gift-packs/upload", s.authenticated(s.handleUploadGiftPack))
-	mux.HandleFunc("POST /v1/gift-packs/delete", s.authenticated(s.handleDeleteGiftPack))
-	mux.HandleFunc("GET /v1/gift-packs", s.authenticated(s.handleGiftPacks))
-	mux.HandleFunc("GET /v1/gift-packs/{pack_id}/animations/{slug}", s.authenticated(s.handleGiftPackAnimation))
-	mux.HandleFunc("POST /v1/gift-packs/import", s.authenticated(s.handleImportGiftPack))
-	mux.HandleFunc("GET /v1/emoji/{id}/animation", s.authenticated(s.handleEmojiAnimation))
+	mux.HandleFunc("GET /v1/gifts/{id}/collectibles", s.authenticated(s.handleStarGiftCollectibles))
+	mux.HandleFunc("GET /v1/gifts/{id}/collectibles/{kind}/{attribute_id}/animation", s.authenticated(s.handleStarGiftCollectibleAnimation))
 	mux.HandleFunc("GET /v1/moderation/cases", s.authenticated(s.handleModerationCases))
 	mux.HandleFunc("GET /v1/moderation/cases/{id}", s.authenticated(s.handleModerationCase))
 	mux.HandleFunc("GET /v1/moderation/reports/{id}", s.authenticated(s.handleModerationReport))
@@ -435,28 +406,6 @@ func (s *Server) routes() http.Handler {
 	return mux
 }
 
-func (s *Server) handleAccountAvatar(w http.ResponseWriter, r *http.Request) {
-	userID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil || userID <= 0 {
-		http.NotFound(w, r)
-		return
-	}
-	data, mimeType, found, err := s.svc.AccountAvatar(r.Context(), userID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if !found {
-		http.NotFound(w, r)
-		return
-	}
-	w.Header().Set("Content-Type", mimeType)
-	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-	w.Header().Set("Cache-Control", "private, max-age=300")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
-}
-
 func (s *Server) handleSetAccountFrozen(w http.ResponseWriter, r *http.Request) {
 	var req admin.SetAccountFrozenRequest
 	if !decodeJSON(w, r, &req) {
@@ -466,13 +415,130 @@ func (s *Server) handleSetAccountFrozen(w http.ResponseWriter, r *http.Request) 
 	writeCommandResult(w, result, err)
 }
 
+func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
+	var req admin.DeleteAccountRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	result, err := s.svc.DeleteAccount(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+
 func (s *Server) handleGrantPremium(w http.ResponseWriter, r *http.Request) {
 	var req admin.GrantPremiumRequest
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	s.applyVerificationPrincipal(r, &req.CommandMeta)
 	result, err := s.svc.GrantPremium(r.Context(), req)
 	writeCommandResult(w, result, err)
+}
+
+type premiumRefundService interface {
+	RefundPremium(ctx context.Context, req admin.RefundPremiumRequest) (admin.CommandResult, error)
+}
+
+type premiumReadService interface {
+	PremiumEntitlements(ctx context.Context, userID int64, limit int) ([]domain.PremiumEntitlement, error)
+	PremiumPayment(ctx context.Context, paymentIntentID int64) (domain.PremiumPaymentDetails, bool, error)
+}
+
+type premiumPlanService interface {
+	PremiumPlans(ctx context.Context) ([]domain.PremiumPlan, error)
+	UpsertPremiumPlan(ctx context.Context, req admin.UpsertPremiumPlanRequest) (admin.CommandResult, error)
+}
+
+func (s *Server) handleRefundPremium(w http.ResponseWriter, r *http.Request) {
+	var req admin.RefundPremiumRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	s.applyVerificationPrincipal(r, &req.CommandMeta)
+	service, ok := s.svc.(premiumRefundService)
+	if !ok {
+		writeCommandResult(w, admin.CommandResult{}, fmt.Errorf("premium refund is not configured"))
+		return
+	}
+	result, err := service.RefundPremium(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+
+func (s *Server) handlePremiumEntitlements(w http.ResponseWriter, r *http.Request) {
+	userID, ok := moderationPathID(w, r, "id")
+	if !ok {
+		return
+	}
+	service, ok := s.svc.(premiumReadService)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "premium reads are not configured")
+		return
+	}
+	limit := 50
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed <= 0 || parsed > 100 {
+			writeError(w, http.StatusBadRequest, "invalid limit")
+			return
+		}
+		limit = parsed
+	}
+	items, err := service.PremiumEntitlements(r.Context(), userID, limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entitlements": items})
+}
+
+func (s *Server) handlePremiumPlans(w http.ResponseWriter, r *http.Request) {
+	service, ok := s.svc.(premiumPlanService)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "premium plan management is not configured")
+		return
+	}
+	plans, err := service.PremiumPlans(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"plans": plans})
+}
+
+func (s *Server) handleUpsertPremiumPlan(w http.ResponseWriter, r *http.Request) {
+	var req admin.UpsertPremiumPlanRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	s.applyVerificationPrincipal(r, &req.CommandMeta)
+	service, ok := s.svc.(premiumPlanService)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "premium plan management is not configured")
+		return
+	}
+	result, err := service.UpsertPremiumPlan(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+
+func (s *Server) handlePremiumPayment(w http.ResponseWriter, r *http.Request) {
+	paymentIntentID, ok := moderationPathID(w, r, "id")
+	if !ok {
+		return
+	}
+	service, ok := s.svc.(premiumReadService)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "premium reads are not configured")
+		return
+	}
+	details, found, err := service.PremiumPayment(r.Context(), paymentIntentID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, "premium payment not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, details)
 }
 
 func (s *Server) handleGrantStars(w http.ResponseWriter, r *http.Request) {
@@ -484,30 +550,26 @@ func (s *Server) handleGrantStars(w http.ResponseWriter, r *http.Request) {
 	writeCommandResult(w, result, err)
 }
 
-func (s *Server) handleUpsertPremiumPlan(w http.ResponseWriter, r *http.Request) {
-	var req admin.UpsertPremiumPlanRequest
+func (s *Server) handleGrantStarsAll(w http.ResponseWriter, r *http.Request) {
+	var req admin.GrantStarsAllRequest
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	result, err := s.svc.UpsertPremiumPlan(r.Context(), req)
+	result, err := s.svc.GrantStarsAll(r.Context(), req)
 	writeCommandResult(w, result, err)
 }
 
-func (s *Server) handleRefundPremium(w http.ResponseWriter, r *http.Request) {
-	var req admin.RefundPremiumRequest
+func (s *Server) handleDebitStars(w http.ResponseWriter, r *http.Request) {
+	var req admin.DebitStarsRequest
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	result, err := s.svc.RefundPremium(r.Context(), req)
-	writeCommandResult(w, result, err)
-}
-
-func (s *Server) handleUpdateDonationChain(w http.ResponseWriter, r *http.Request) {
-	var req admin.UpdateDonationChainRequest
-	if !decodeJSON(w, r, &req) {
+	svc, ok := s.svc.(starsDebitService)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "stars debit is not configured")
 		return
 	}
-	result, err := s.svc.UpdateDonationChain(r.Context(), req)
+	result, err := svc.DebitStars(r.Context(), req)
 	writeCommandResult(w, result, err)
 }
 
@@ -679,6 +741,24 @@ func (s *Server) handleSetPhone(w http.ResponseWriter, r *http.Request) {
 	writeCommandResult(w, result, err)
 }
 
+func (s *Server) handleResolveUserByPhone(w http.ResponseWriter, r *http.Request) {
+	var req admin.ResolveUserByPhoneRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	svc, ok := s.svc.(userByPhoneResolver)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "user lookup is not configured")
+		return
+	}
+	user, found, err := svc.ResolveUserByPhone(r.Context(), req.Phone)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"found": found, "user_id": user.ID})
+}
+
 func (s *Server) handleSetLoginEmail(w http.ResponseWriter, r *http.Request) {
 	var req admin.SetLoginEmailRequest
 	if !decodeJSON(w, r, &req) {
@@ -690,25 +770,13 @@ func (s *Server) handleSetLoginEmail(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSetAccountAvatar(w http.ResponseWriter, r *http.Request) {
 	var req admin.SetAccountAvatarRequest
-	if !s.decodeAvatarUpload(w, r, &req.FileName, &req.Data, admin.MaxAccountAvatarBytes) {
+	if !s.decodeAvatarUpload(w, r, &req.FileName, &req.Data) {
 		return
 	}
 	if !decodeMultipartMetadata(w, r, &req) {
 		return
 	}
 	result, err := s.svc.SetAccountAvatar(r.Context(), req)
-	writeCommandResult(w, result, err)
-}
-
-func (s *Server) handleSetAccountAvatarVideo(w http.ResponseWriter, r *http.Request) {
-	var req admin.SetAccountAvatarVideoRequest
-	if !s.decodeAvatarUpload(w, r, &req.FileName, &req.Data, admin.MaxAccountAvatarVideoBytes) {
-		return
-	}
-	if !decodeMultipartMetadata(w, r, &req) {
-		return
-	}
-	result, err := s.svc.SetAccountAvatarVideo(r.Context(), req)
 	writeCommandResult(w, result, err)
 }
 
@@ -736,7 +804,7 @@ func (s *Server) handleChannelAvatar(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSetChannelAvatar(w http.ResponseWriter, r *http.Request) {
 	var req admin.SetChannelAvatarRequest
-	if !s.decodeAvatarUpload(w, r, &req.FileName, &req.Data, admin.MaxAccountAvatarBytes) {
+	if !s.decodeAvatarUpload(w, r, &req.FileName, &req.Data) {
 		return
 	}
 	if !decodeMultipartMetadata(w, r, &req) {
@@ -746,12 +814,8 @@ func (s *Server) handleSetChannelAvatar(w http.ResponseWriter, r *http.Request) 
 	writeCommandResult(w, result, err)
 }
 
-// decodeAvatarUpload parses a multipart avatar-upload form shared by the
-// account and channel avatar endpoints, reading the uploaded file into data.
-// maxBytes is the caller's own ceiling (MaxAccountAvatarBytes for a static
-// image, the larger MaxAccountAvatarVideoBytes for a video avatar).
-func (s *Server) decodeAvatarUpload(w http.ResponseWriter, r *http.Request, fileName *string, data *[]byte, maxBytes int64) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+(1<<20))
+func (s *Server) decodeAvatarUpload(w http.ResponseWriter, r *http.Request, fileName *string, data *[]byte) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, admin.MaxAccountAvatarBytes+(1<<20))
 	if err := r.ParseMultipartForm(1 << 20); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid multipart form: "+err.Error())
 		return false
@@ -765,8 +829,8 @@ func (s *Server) decodeAvatarUpload(w http.ResponseWriter, r *http.Request, file
 		return false
 	}
 	defer file.Close()
-	raw, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
-	if err != nil || len(raw) == 0 || int64(len(raw)) > maxBytes {
+	raw, err := io.ReadAll(io.LimitReader(file, admin.MaxAccountAvatarBytes+1))
+	if err != nil || len(raw) == 0 || int64(len(raw)) > admin.MaxAccountAvatarBytes {
 		writeError(w, http.StatusBadRequest, "avatar file is empty or too large")
 		return false
 	}
@@ -775,8 +839,6 @@ func (s *Server) decodeAvatarUpload(w http.ResponseWriter, r *http.Request, file
 	return true
 }
 
-// decodeMultipartMetadata decodes the JSON "metadata" form field of a
-// multipart upload into dst, rejecting unknown fields.
 func decodeMultipartMetadata(w http.ResponseWriter, r *http.Request, dst any) bool {
 	dec := json.NewDecoder(strings.NewReader(r.FormValue("metadata")))
 	dec.DisallowUnknownFields()
@@ -855,7 +917,14 @@ func (s *Server) handleCreateBroadcast(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	result, err := s.svc.CreateBroadcast(r.Context(), req)
+	service, ok := s.svc.(interface {
+		CreateBroadcast(context.Context, admin.CreateBroadcastRequest) (admin.CommandResult, error)
+	})
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "broadcasts are not configured")
+		return
+	}
+	result, err := service.CreateBroadcast(r.Context(), req)
 	writeCommandResult(w, result, err)
 }
 
@@ -968,8 +1037,7 @@ func (s *Server) handleCreateStickerSet(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "sticker file is empty or too large")
 		return
 	}
-	req.FileName = header.Filename
-	req.Data = data
+	req.FileName, req.Data = header.Filename, data
 	result, err := s.svc.CreateStickerSet(r.Context(), req)
 	writeCommandResult(w, result, err)
 }
@@ -1002,8 +1070,7 @@ func (s *Server) handleAddStickerToSet(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "sticker file is empty or too large")
 		return
 	}
-	req.FileName = header.Filename
-	req.Data = data
+	req.FileName, req.Data = header.Filename, data
 	result, err := s.svc.AddStickerToSet(r.Context(), req)
 	writeCommandResult(w, result, err)
 }
@@ -1014,155 +1081,6 @@ func (s *Server) handleRemoveStickerFromSet(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	result, err := s.svc.RemoveStickerFromSet(r.Context(), req)
-	writeCommandResult(w, result, err)
-}
-
-func (s *Server) handleCreateGifCatalogEntry(w http.ResponseWriter, r *http.Request) {
-	defer r.Body.Close()
-	r.Body = http.MaxBytesReader(w, r.Body, domain.MaxGifCatalogUploadSize+(1<<20))
-	if err := r.ParseMultipartForm(1 << 20); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid multipart form: "+err.Error())
-		return
-	}
-	if r.MultipartForm != nil {
-		defer r.MultipartForm.RemoveAll()
-	}
-	var req admin.CreateGifCatalogEntryRequest
-	dec := json.NewDecoder(strings.NewReader(r.FormValue("metadata")))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid metadata: "+err.Error())
-		return
-	}
-	file, header, err := r.FormFile("file")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "gif file is required")
-		return
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, domain.MaxGifCatalogUploadSize+1))
-	if err != nil || len(data) == 0 || int64(len(data)) > domain.MaxGifCatalogUploadSize {
-		writeError(w, http.StatusBadRequest, "gif file is empty or too large")
-		return
-	}
-	req.FileName = header.Filename
-	req.Data = data
-	result, err := s.svc.CreateGifCatalogEntry(r.Context(), req)
-	writeCommandResult(w, result, err)
-}
-
-func (s *Server) handleSetGifCatalogEnabled(w http.ResponseWriter, r *http.Request) {
-	var req admin.SetGifCatalogEnabledRequest
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	result, err := s.svc.SetGifCatalogEnabled(r.Context(), req)
-	writeCommandResult(w, result, err)
-}
-
-func (s *Server) handleSetGifCatalogSortOrder(w http.ResponseWriter, r *http.Request) {
-	var req admin.SetGifCatalogSortOrderRequest
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	result, err := s.svc.SetGifCatalogSortOrder(r.Context(), req)
-	writeCommandResult(w, result, err)
-}
-
-func (s *Server) handleCreateStarGiftCatalogEntry(w http.ResponseWriter, r *http.Request) {
-	defer r.Body.Close()
-	r.Body = http.MaxBytesReader(w, r.Body, domain.MaxStarGiftLottieBytes+(1<<20))
-	if err := r.ParseMultipartForm(1 << 20); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid multipart form: "+err.Error())
-		return
-	}
-	if r.MultipartForm != nil {
-		defer r.MultipartForm.RemoveAll()
-	}
-	var req admin.CreateStarGiftCatalogEntryRequest
-	dec := json.NewDecoder(strings.NewReader(r.FormValue("metadata")))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid metadata: "+err.Error())
-		return
-	}
-	file, header, err := r.FormFile("file")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "animation file is required")
-		return
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, domain.MaxStarGiftLottieBytes+1))
-	if err != nil || len(data) == 0 || int64(len(data)) > domain.MaxStarGiftLottieBytes {
-		writeError(w, http.StatusBadRequest, "animation file is empty or too large")
-		return
-	}
-	req.FileName = header.Filename
-	req.Data = data
-	result, err := s.svc.CreateStarGiftCatalogEntry(r.Context(), req)
-	writeCommandResult(w, result, err)
-}
-
-func (s *Server) handleSetStarGiftCatalogEnabled(w http.ResponseWriter, r *http.Request) {
-	var req admin.SetStarGiftCatalogEnabledRequest
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	result, err := s.svc.SetStarGiftCatalogEnabled(r.Context(), req)
-	writeCommandResult(w, result, err)
-}
-
-func (s *Server) handleSetStarGiftCatalogSortOrder(w http.ResponseWriter, r *http.Request) {
-	var req admin.SetStarGiftCatalogSortOrderRequest
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	result, err := s.svc.SetStarGiftCatalogSortOrder(r.Context(), req)
-	writeCommandResult(w, result, err)
-}
-
-func (s *Server) handleSetGifCatalogCategory(w http.ResponseWriter, r *http.Request) {
-	var req admin.SetGifCatalogCategoryRequest
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	result, err := s.svc.SetGifCatalogCategory(r.Context(), req)
-	writeCommandResult(w, result, err)
-}
-
-func (s *Server) handleAutoCategorizeGifCatalog(w http.ResponseWriter, r *http.Request) {
-	var req admin.AutoCategorizeGifCatalogRequest
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	result, err := s.svc.AutoCategorizeGifCatalog(r.Context(), req)
-	writeCommandResult(w, result, err)
-}
-
-func (s *Server) handleDeleteUncategorizedGifs(w http.ResponseWriter, r *http.Request) {
-	var req admin.DeleteUncategorizedGifsRequest
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	result, err := s.svc.DeleteUncategorizedGifs(r.Context(), req)
-	writeCommandResult(w, result, err)
-}
-
-func (s *Server) handleManualPurgeStorage(w http.ResponseWriter, r *http.Request) {
-	var req admin.ManualPurgeStorageRequest
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	result, err := s.svc.ManualPurgeStorage(r.Context(), req)
-	writeCommandResult(w, result, err)
-}
-
-func (s *Server) handleDeleteGifCatalogEntry(w http.ResponseWriter, r *http.Request) {
-	var req admin.DeleteGifCatalogEntryRequest
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	result, err := s.svc.DeleteGifCatalogEntry(r.Context(), req)
 	writeCommandResult(w, result, err)
 }
 
@@ -1187,46 +1105,115 @@ func (s *Server) handleStickerDocumentAnimation(w http.ResponseWriter, r *http.R
 	_, _ = w.Write(raw)
 }
 
-type systemNoticeRequest struct {
-	UserID   int64  `json:"user_id"`
-	Message  string `json:"message"`
-	RandomID int64  `json:"random_id"`
+func (s *Server) handleImportStarGift(w http.ResponseWriter, r *http.Request) {
+	defer r.Body.Close()
+	r.Body = http.MaxBytesReader(w, r.Body, 5<<20)
+	if err := r.ParseMultipartForm(1 << 20); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid multipart form: "+err.Error())
+		return
+	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
+	var req admin.ImportStarGiftRequest
+	dec := json.NewDecoder(strings.NewReader(r.FormValue("metadata")))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid metadata: "+err.Error())
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "animation file is required")
+		return
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, (4<<20)+1))
+	if err != nil || len(data) == 0 || len(data) > 4<<20 {
+		writeError(w, http.StatusBadRequest, "animation file is empty or too large")
+		return
+	}
+	req.FileName = header.Filename
+	req.Data = data
+	result, err := s.svc.ImportStarGift(r.Context(), req)
+	writeCommandResult(w, result, err)
 }
 
-// handleSystemNotice sends one message from the official system account to
-// one user (not a campaign).
-func (s *Server) handleSystemNotice(w http.ResponseWriter, r *http.Request) {
-	var req systemNoticeRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil || req.UserID <= 0 || strings.TrimSpace(req.Message) == "" {
-		writeError(w, http.StatusBadRequest, "user_id and message are required")
+func (s *Server) handleImportGiftPack(w http.ResponseWriter, r *http.Request) {
+	defer r.Body.Close()
+	r.Body = http.MaxBytesReader(w, r.Body, 33<<20)
+	if err := r.ParseMultipartForm(1 << 20); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid multipart form: "+err.Error())
 		return
 	}
-	if err := s.svc.SendSystemNotice(r.Context(), req.UserID, req.Message, req.RandomID); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
+	var req admin.ImportGiftPackRequest
+	dec := json.NewDecoder(strings.NewReader(r.FormValue("metadata")))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid metadata: "+err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"sent": true})
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "gift pack zip is required")
+		return
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, (32<<20)+1))
+	if err != nil || len(data) == 0 || len(data) > 32<<20 {
+		writeError(w, http.StatusBadRequest, "gift pack zip is empty or too large")
+		return
+	}
+	req.FileName, req.Data = header.Filename, data
+	result, err := s.svc.ImportGiftPack(r.Context(), req)
+	writeCommandResult(w, result, err)
 }
 
-// handlePrivateMediaFile streams one photo/document file by storage key for
-// the console's private-content viewer. The bytes go out as an opaque blob:
-// the panel decides what type it may be shown as.
-func (s *Server) handlePrivateMediaFile(w http.ResponseWriter, r *http.Request) {
-	raw, found, err := s.svc.PrivateMediaFile(r.Context(), r.URL.Query().Get("key"))
-	if errors.Is(err, admin.ErrPrivateMediaTooLarge) {
-		writeError(w, http.StatusRequestEntityTooLarge, err.Error())
+func (s *Server) handleOfficialStarGifts(w http.ResponseWriter, r *http.Request) {
+	items, err := s.svc.OfficialStarGifts(r.Context())
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, officialgifts.ErrUnavailable) {
+			status = http.StatusServiceUnavailable
+		}
+		writeError(w, status, err.Error())
 		return
 	}
+	result := make([]map[string]any, 0, len(items))
+	for _, item := range items {
+		result = append(result, officialStarGiftListItem(item))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"gifts": result})
+}
+
+func officialStarGiftListItem(item officialgifts.GiftSummary) map[string]any {
+	return map[string]any{
+		"source_gift_id": strconv.FormatInt(item.ID, 10), "title": item.Title,
+		"stars": strconv.FormatInt(item.Stars, 10), "convert_stars": strconv.FormatInt(item.ConvertStars, 10),
+		"upgrade_stars":      strconv.FormatInt(item.UpgradeStars, 10),
+		"availability_total": item.AvailabilityTotal, "upgrade_variants": item.UpgradeVariants,
+		"limited": item.Limited, "sold_out": item.SoldOut,
+		"model_count": item.ModelCount, "pattern_count": item.PatternCount, "backdrop_count": item.BackdropCount,
+		"crafted_model_count": item.CraftedModelCount, "can_upgrade": item.CanUpgrade(), "can_craft": item.CanCraft(),
+		"document_id": strconv.FormatInt(item.DocumentID, 10), "animation_validated": item.AnimationValidated,
+	}
+}
+
+func (s *Server) handleOfficialStarGiftAnimation(w http.ResponseWriter, r *http.Request) {
+	raw, found, err := s.svc.OfficialStarGiftAnimation(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if !found {
-		writeError(w, http.StatusNotFound, "file not found")
+		writeError(w, http.StatusNotFound, "official gift animation not found")
 		return
 	}
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "private, max-age=60")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(raw)
 }
@@ -1410,38 +1397,86 @@ func (s *Server) handleGifCatalogPreview(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if !found {
-		writeError(w, http.StatusNotFound, "gif document not found")
+		writeError(w, http.StatusNotFound, "gif preview not found")
 		return
 	}
 	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", "private, max-age=300")
+	w.Header().Set("Cache-Control", "private, max-age=60")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(raw)
 }
 
-func (s *Server) handleStarGiftCatalogAnimation(w http.ResponseWriter, r *http.Request) {
-	giftID, err := strconv.ParseInt(r.PathValue("gift_id"), 10, 64)
-	if err != nil || giftID <= 0 {
-		writeError(w, http.StatusBadRequest, "invalid gift id")
+func (s *Server) handleCreateGifCatalogEntry(w http.ResponseWriter, r *http.Request) {
+	defer r.Body.Close()
+	r.Body = http.MaxBytesReader(w, r.Body, domain.MaxGifCatalogUploadSize+(2<<20))
+	if err := r.ParseMultipartForm(1 << 20); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid multipart form: "+err.Error())
 		return
 	}
-	raw, found, err := s.svc.StarGiftCatalogAnimation(r.Context(), giftID)
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
+	var req admin.CreateGifCatalogEntryRequest
+	dec := json.NewDecoder(strings.NewReader(r.FormValue("metadata")))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid metadata: "+err.Error())
+		return
+	}
+	file, header, err := r.FormFile("file")
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusBadRequest, "gif file is required")
 		return
 	}
-	if !found {
-		writeError(w, http.StatusNotFound, "star gift not found")
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, domain.MaxGifCatalogUploadSize+1))
+	if err != nil || len(data) == 0 || len(data) > domain.MaxGifCatalogUploadSize {
+		writeError(w, http.StatusBadRequest, "gif file is empty or too large")
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "private, max-age=300")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(raw)
+	req.FileName, req.Data = header.Filename, data
+	result, err := s.svc.CreateGifCatalogEntry(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+
+func (s *Server) handleSetGifCatalogEnabled(w http.ResponseWriter, r *http.Request) {
+	var req admin.SetGifCatalogEnabledRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	result, err := s.svc.SetGifCatalogEnabled(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+
+func (s *Server) handleSetGifCatalogSortOrder(w http.ResponseWriter, r *http.Request) {
+	var req admin.SetGifCatalogSortOrderRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	result, err := s.svc.SetGifCatalogSortOrder(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+
+func (s *Server) handleSetGifCatalogCategory(w http.ResponseWriter, r *http.Request) {
+	var req admin.SetGifCatalogCategoryRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	result, err := s.svc.SetGifCatalogCategory(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+
+func (s *Server) handleDeleteGifCatalogEntry(w http.ResponseWriter, r *http.Request) {
+	var req admin.DeleteGifCatalogEntryRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	result, err := s.svc.DeleteGifCatalogEntry(r.Context(), req)
+	writeCommandResult(w, result, err)
 }
 
 func (s *Server) handleStarGiftCollectibles(w http.ResponseWriter, r *http.Request) {
-	giftID, err := strconv.ParseInt(r.PathValue("gift_id"), 10, 64)
+	giftID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || giftID <= 0 {
 		writeError(w, http.StatusBadRequest, "invalid gift id")
 		return
@@ -1497,7 +1532,7 @@ func collectiblePreviewResponse(preview domain.StarGiftUpgradePreview) map[strin
 }
 
 func (s *Server) handleStarGiftCollectibleAnimation(w http.ResponseWriter, r *http.Request) {
-	giftID, err := strconv.ParseInt(r.PathValue("gift_id"), 10, 64)
+	giftID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	attributeID, attrErr := strconv.ParseInt(r.PathValue("attribute_id"), 10, 64)
 	kind := domain.StarGiftCollectibleAttributeKind(r.PathValue("kind"))
 	if err != nil || giftID <= 0 || attrErr != nil || attributeID <= 0 ||
@@ -1512,188 +1547,6 @@ func (s *Server) handleStarGiftCollectibleAnimation(w http.ResponseWriter, r *ht
 	}
 	if !found {
 		writeError(w, http.StatusNotFound, "collectible animation not found")
-		return
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "private, max-age=60")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(raw)
-}
-
-func (s *Server) handlePublishStarGiftCollectibles(w http.ResponseWriter, r *http.Request) {
-	defer r.Body.Close()
-	r.Body = http.MaxBytesReader(w, r.Body, 64<<20)
-	if err := r.ParseMultipartForm(8 << 20); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid collectible multipart form: "+err.Error())
-		return
-	}
-	if r.MultipartForm != nil {
-		defer r.MultipartForm.RemoveAll()
-	}
-	var req admin.PublishStarGiftCollectiblesRequest
-	dec := json.NewDecoder(strings.NewReader(r.FormValue("metadata")))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid metadata: "+err.Error())
-		return
-	}
-	if len(req.Models)+len(req.Patterns) > 128 {
-		writeError(w, http.StatusBadRequest, "too many collectible animation files")
-		return
-	}
-	seen := make(map[string]struct{}, len(req.Models)+len(req.Patterns))
-	load := func(upload *admin.StarGiftCollectibleAnimationUpload) error {
-		upload.FileKey = strings.TrimSpace(upload.FileKey)
-		if upload.FileKey == "" {
-			return fmt.Errorf("animation file key is required")
-		}
-		if _, ok := seen[upload.FileKey]; ok {
-			return fmt.Errorf("duplicate animation file key %q", upload.FileKey)
-		}
-		seen[upload.FileKey] = struct{}{}
-		file, header, err := r.FormFile(upload.FileKey)
-		if err != nil {
-			return fmt.Errorf("animation file %q is required", upload.FileKey)
-		}
-		defer file.Close()
-		data, err := io.ReadAll(io.LimitReader(file, (4<<20)+1))
-		if err != nil || len(data) == 0 || len(data) > 4<<20 {
-			return fmt.Errorf("animation file %q is empty or too large", upload.FileKey)
-		}
-		upload.FileName = header.Filename
-		upload.Data = data
-		return nil
-	}
-	for i := range req.Models {
-		if err := load(&req.Models[i]); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-	}
-	for i := range req.Patterns {
-		if err := load(&req.Patterns[i]); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-	}
-	result, err := s.svc.PublishStarGiftCollectibles(r.Context(), req)
-	writeCommandResult(w, result, err)
-}
-
-// maxGiftPackZipBytes bounds one uploaded pack archive: several gifts' worth
-// of .tgs/.json assets plus pack.json, well above what a legitimate pack
-// needs (each individual asset is separately capped much lower, both by
-// giftpack.AssetResolver and by PrepareAnimation itself).
-const maxGiftPackZipBytes = 32 << 20
-
-// handleUploadGiftPack stores an uploaded pack archive on the operator's
-// shelf. Importing from it is a separate call.
-func (s *Server) handleUploadGiftPack(w http.ResponseWriter, r *http.Request) {
-	defer r.Body.Close()
-	r.Body = http.MaxBytesReader(w, r.Body, maxGiftPackZipBytes+(1<<20))
-	if err := r.ParseMultipartForm(1 << 20); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid multipart form: "+err.Error())
-		return
-	}
-	if r.MultipartForm != nil {
-		defer r.MultipartForm.RemoveAll()
-	}
-	var req admin.UploadGiftPackRequest
-	dec := json.NewDecoder(strings.NewReader(r.FormValue("metadata")))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid metadata: "+err.Error())
-		return
-	}
-	file, header, err := r.FormFile("file")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "pack zip file is required")
-		return
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, maxGiftPackZipBytes+1))
-	if err != nil || len(data) == 0 || len(data) > maxGiftPackZipBytes {
-		writeError(w, http.StatusBadRequest, "pack zip is empty or too large")
-		return
-	}
-	req.PackZip = data
-	if req.FileName == "" && header != nil {
-		req.FileName = header.Filename
-	}
-	result, err := s.svc.UploadGiftPack(r.Context(), req)
-	writeCommandResult(w, result, err)
-}
-
-func (s *Server) handleDeleteGiftPack(w http.ResponseWriter, r *http.Request) {
-	var req admin.DeleteGiftPackRequest
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	result, err := s.svc.DeleteGiftPack(r.Context(), req)
-	writeCommandResult(w, result, err)
-}
-
-func (s *Server) handleImportGiftPack(w http.ResponseWriter, r *http.Request) {
-	var req admin.ImportGiftPackRequest
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	result, err := s.svc.ImportGiftPack(r.Context(), req)
-	writeCommandResult(w, result, err)
-}
-
-func (s *Server) handleGiftPacks(w http.ResponseWriter, r *http.Request) {
-	packs, err := s.svc.GiftPacks(r.Context())
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if packs == nil {
-		packs = []giftpack.PackSummary{}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"packs": packs})
-}
-
-func (s *Server) handleGiftPackAnimation(w http.ResponseWriter, r *http.Request) {
-	raw, found, err := s.svc.GiftPackAnimation(r.Context(), r.PathValue("pack_id"), r.PathValue("slug"))
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if !found {
-		writeError(w, http.StatusNotFound, "gift pack animation not found")
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	// A pack re-uploaded under the same name replaces the old one in place,
-	// so this URL's content is not immutable and must not be cached.
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(raw)
-}
-
-func (s *Server) handleGiveStarGift(w http.ResponseWriter, r *http.Request) {
-	var req admin.GiveStarGiftRequest
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	result, err := s.svc.GiveStarGift(r.Context(), req)
-	writeCommandResult(w, result, err)
-}
-
-func (s *Server) handleEmojiAnimation(w http.ResponseWriter, r *http.Request) {
-	documentID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil || documentID <= 0 {
-		writeError(w, http.StatusBadRequest, "invalid document id")
-		return
-	}
-	raw, found, err := s.svc.EmojiAnimation(r.Context(), documentID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if !found {
-		writeError(w, http.StatusNotFound, "emoji animation not found")
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -2028,6 +1881,24 @@ func (s *Server) handleDeleteCollectibleUsername(w http.ResponseWriter, r *http.
 	writeCommandResult(w, result, err)
 }
 
+func (s *Server) handleRecomputeAccountRating(w http.ResponseWriter, r *http.Request) {
+	var req admin.RecomputeAccountRatingRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	result, err := s.svc.RecomputeAccountRating(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+
+func (s *Server) handleAdjustAccountRating(w http.ResponseWriter, r *http.Request) {
+	var req admin.AdjustAccountRatingRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	result, err := s.svc.AdjustAccountRating(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+
 func (s *Server) handleCollectibleUsernames(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
 	filter := domain.CollectibleUsernameFilter{
@@ -2091,6 +1962,271 @@ func (s *Server) handleCollectibleUsername(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]any{
 		"asset": collectibleUsernameResponse(asset), "transfers": log,
 	})
+}
+
+func (s *Server) collectiblePhonesService(w http.ResponseWriter) (collectiblePhoneService, bool) {
+	svc, ok := s.svc.(collectiblePhoneService)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "collectible phones are not configured")
+	}
+	return svc, ok
+}
+
+func (s *Server) handleMintCollectiblePhone(w http.ResponseWriter, r *http.Request) {
+	var req admin.MintCollectiblePhoneRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	svc, ok := s.collectiblePhonesService(w)
+	if !ok {
+		return
+	}
+	result, err := svc.MintCollectiblePhone(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+func (s *Server) handleUpdateCollectiblePhonePrice(w http.ResponseWriter, r *http.Request) {
+	var req admin.UpdateCollectiblePhonePriceRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	svc, ok := s.collectiblePhonesService(w)
+	if !ok {
+		return
+	}
+	result, err := svc.UpdateCollectiblePhonePrice(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+func (s *Server) handleTransferCollectiblePhone(w http.ResponseWriter, r *http.Request) {
+	var req admin.TransferCollectiblePhoneRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	svc, ok := s.collectiblePhonesService(w)
+	if !ok {
+		return
+	}
+	result, err := svc.TransferCollectiblePhone(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+func (s *Server) handleRevokeCollectiblePhone(w http.ResponseWriter, r *http.Request) {
+	var req admin.RevokeCollectiblePhoneRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	svc, ok := s.collectiblePhonesService(w)
+	if !ok {
+		return
+	}
+	result, err := svc.RevokeCollectiblePhone(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+func (s *Server) handleDeleteCollectiblePhone(w http.ResponseWriter, r *http.Request) {
+	var req admin.DeleteCollectiblePhoneRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	svc, ok := s.collectiblePhonesService(w)
+	if !ok {
+		return
+	}
+	result, err := svc.DeleteCollectiblePhone(r.Context(), req)
+	writeCommandResult(w, result, err)
+}
+
+func (s *Server) handleCollectiblePhones(w http.ResponseWriter, r *http.Request) {
+	svc, ok := s.collectiblePhonesService(w)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	f := domain.CollectiblePhoneFilter{Status: domain.CollectibleUsernameStatus(strings.TrimSpace(q.Get("status"))), Tier: domain.CollectiblePhoneTier(strings.TrimSpace(q.Get("tier"))), Query: q.Get("q")}
+	if f.Status != "" && !f.Status.Valid() {
+		writeError(w, http.StatusBadRequest, "invalid status")
+		return
+	}
+	if f.Tier != "" && !f.Tier.Valid() {
+		writeError(w, http.StatusBadRequest, "invalid tier")
+		return
+	}
+	var parseOK bool
+	f.OwnerUserID, parseOK = optionalQueryInt64(w, q, "owner_user_id")
+	if !parseOK {
+		return
+	}
+	f.BeforeID, parseOK = optionalQueryInt64(w, q, "before_id")
+	if !parseOK {
+		return
+	}
+	f.Limit, parseOK = optionalQueryInt(w, q, "limit")
+	if !parseOK {
+		return
+	}
+	items, err := svc.CollectiblePhones(r.Context(), f)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	assets := make([]map[string]any, 0, len(items))
+	for _, a := range items {
+		assets = append(assets, collectiblePhoneResponse(a))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"assets": assets})
+}
+
+func (s *Server) handleCollectiblePhone(w http.ResponseWriter, r *http.Request) {
+	svc, ok := s.collectiblePhonesService(w)
+	if !ok {
+		return
+	}
+	id, ok := moderationPathID(w, r, "id")
+	if !ok {
+		return
+	}
+	a, err := svc.CollectiblePhoneByID(r.Context(), id)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, domain.ErrCollectiblePhoneNotFound) {
+			status = http.StatusNotFound
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	limit, ok := optionalQueryInt(w, r.URL.Query(), "limit")
+	if !ok {
+		return
+	}
+	items, err := svc.CollectiblePhoneTransfers(r.Context(), id, limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	log := make([]map[string]any, 0, len(items))
+	for _, v := range items {
+		log = append(log, collectiblePhoneTransferResponse(v))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"asset": collectiblePhoneResponse(a), "transfers": log})
+}
+
+func collectiblePhoneResponse(a domain.CollectiblePhone) map[string]any {
+	out := map[string]any{"id": strconv.FormatInt(a.ID, 10), "phone": a.Phone, "tier": string(a.Tier), "status": string(a.Status), "owner_user_id": strconv.FormatInt(a.OwnerUserID, 10), "purchase_date": a.Info().PurchaseDate, "currency": a.Currency, "amount": strconv.FormatInt(a.Amount, 10), "crypto_currency": a.CryptoCurrency, "crypto_amount": strconv.FormatInt(a.CryptoAmount, 10), "url": a.URL, "original_owner_user_id": strconv.FormatInt(a.OriginalOwnerUserID, 10), "transfer_count": a.TransferCount, "version": strconv.FormatInt(a.Version, 10)}
+	if !a.CreatedAt.IsZero() {
+		out["created_at"] = a.CreatedAt.UTC().Format(time.RFC3339)
+	}
+	if !a.UpdatedAt.IsZero() {
+		out["updated_at"] = a.UpdatedAt.UTC().Format(time.RFC3339)
+	}
+	return out
+}
+func collectiblePhoneTransferResponse(v domain.CollectiblePhoneTransfer) map[string]any {
+	out := map[string]any{"id": strconv.FormatInt(v.ID, 10), "collectible_id": strconv.FormatInt(v.CollectibleID, 10), "kind": string(v.Kind), "from_user_id": strconv.FormatInt(v.FromUserID, 10), "to_user_id": strconv.FormatInt(v.ToUserID, 10), "currency": v.Currency, "amount": strconv.FormatInt(v.Amount, 10), "actor": v.Actor, "reason": v.Reason, "command_key": v.CommandKey}
+	if !v.CreatedAt.IsZero() {
+		out["created_at"] = v.CreatedAt.UTC().Format(time.RFC3339)
+	}
+	return out
+}
+
+func (s *Server) handleAccountRatings(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	minLevel, ok := optionalQueryInt(w, query, "min_level")
+	if !ok {
+		return
+	}
+	userID, ok := optionalQueryInt64(w, query, "user_id")
+	if !ok {
+		return
+	}
+	beforeID, ok := optionalQueryInt64(w, query, "before_id")
+	if !ok {
+		return
+	}
+	limit, ok := optionalQueryInt(w, query, "limit")
+	if !ok {
+		return
+	}
+	items, err := s.svc.AccountRatings(r.Context(), domain.AccountRatingFilter{
+		MinLevel: minLevel, UserID: userID, BeforeID: beforeID, Limit: limit,
+	})
+	if err != nil {
+		writeAccountRatingError(w, err)
+		return
+	}
+	ratings := make([]map[string]any, 0, len(items))
+	for _, item := range items {
+		ratings = append(ratings, accountRatingResponse(item))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ratings": ratings})
+}
+
+func (s *Server) handleAccountRating(w http.ResponseWriter, r *http.Request) {
+	userID, ok := moderationPathID(w, r, "id")
+	if !ok {
+		return
+	}
+	rating, err := s.svc.AccountRating(r.Context(), userID)
+	if err != nil {
+		writeAccountRatingError(w, err)
+		return
+	}
+	limit, ok := optionalQueryInt(w, r.URL.Query(), "limit")
+	if !ok {
+		return
+	}
+	events, err := s.svc.AccountRatingEvents(r.Context(), userID, limit)
+	if err != nil {
+		writeAccountRatingError(w, err)
+		return
+	}
+	ledger := make([]map[string]any, 0, len(events))
+	for _, item := range events {
+		ledger = append(ledger, accountRatingEventResponse(item))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"rating": accountRatingResponse(rating), "events": ledger,
+	})
+}
+
+func (s *Server) handleAdminCommands(w http.ResponseWriter, r *http.Request) {
+	limit, ok := optionalQueryInt(w, r.URL.Query(), "limit")
+	if !ok {
+		return
+	}
+	actor := strings.TrimSpace(r.URL.Query().Get("actor"))
+	items, err := s.svc.ListRecentAdminCommands(r.Context(), limit, actor)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	commands := make([]map[string]any, 0, len(items))
+	for _, cmd := range items {
+		commands = append(commands, adminCommandResponse(cmd))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"commands": commands})
+}
+
+func adminCommandResponse(cmd domain.AdminCommand) map[string]any {
+	out := map[string]any{
+		"command_id": cmd.CommandID,
+		"actor":      cmd.Actor,
+		"action":     cmd.Action,
+		"dry_run":    cmd.DryRun,
+		"status":     string(cmd.Status),
+	}
+	if cmd.TargetUserID != 0 {
+		out["target_user_id"] = cmd.TargetUserID
+	}
+	if cmd.Reason != "" {
+		out["reason"] = cmd.Reason
+	}
+	if cmd.Error != "" {
+		out["error"] = cmd.Error
+	}
+	if !cmd.CreatedAt.IsZero() {
+		out["created_at"] = cmd.CreatedAt.UTC().Format(time.RFC3339)
+	}
+	if cmd.CompletedAt != nil {
+		out["completed_at"] = cmd.CompletedAt.UTC().Format(time.RFC3339)
+	}
+	return out
 }
 
 // collectibleOwnerFilter reads the optional owner filter. At most one of the two
@@ -2195,6 +2331,50 @@ func collectibleUsernameTransferResponse(item domain.CollectibleUsernameTransfer
 
 // accountRatingResponse renders one composite rating. The score and every
 // component stay decimal strings for the same exactness reason as the asset ids.
+func accountRatingResponse(rating domain.AccountRating) map[string]any {
+	out := map[string]any{
+		"user_id":             strconv.FormatInt(rating.UserID, 10),
+		"level":               rating.Level,
+		"stars":               strconv.FormatInt(rating.Stars, 10),
+		"current_level_stars": strconv.FormatInt(rating.CurrentLevelStars, 10),
+		"has_next_level":      rating.HasNextLevel,
+		"stars_component":     strconv.FormatInt(rating.StarsComponent, 10),
+		"activity_component":  strconv.FormatInt(rating.ActivityComponent, 10),
+		"penalty_component":   strconv.FormatInt(rating.PenaltyComponent, 10),
+		"manual_component":    strconv.FormatInt(rating.ManualComponent, 10),
+		"pending_stars":       strconv.FormatInt(rating.PendingStars, 10),
+		"version":             strconv.FormatInt(rating.Version, 10),
+	}
+	if rating.HasNextLevel {
+		out["next_level_stars"] = strconv.FormatInt(rating.NextLevelStars, 10)
+	}
+	if !rating.PendingDate.IsZero() {
+		out["pending_date"] = rating.PendingDate.UTC().Format(time.RFC3339)
+	}
+	if !rating.ComputedAt.IsZero() {
+		out["computed_at"] = rating.ComputedAt.UTC().Format(time.RFC3339)
+	}
+	if !rating.UpdatedAt.IsZero() {
+		out["updated_at"] = rating.UpdatedAt.UTC().Format(time.RFC3339)
+	}
+	return out
+}
+
+func accountRatingEventResponse(event domain.AccountRatingEvent) map[string]any {
+	out := map[string]any{
+		"id":          strconv.FormatInt(event.ID, 10),
+		"user_id":     strconv.FormatInt(event.UserID, 10),
+		"kind":        string(event.Kind),
+		"amount":      strconv.FormatInt(event.Amount, 10),
+		"reason":      event.Reason,
+		"actor":       event.Actor,
+		"command_key": event.CommandKey,
+	}
+	if !event.CreatedAt.IsZero() {
+		out["created_at"] = event.CreatedAt.UTC().Format(time.RFC3339)
+	}
+	return out
+}
 
 // writeCollectibleUsernameError maps a collectible-username failure onto its
 // stable admin code and the matching HTTP status, the way writeModerationError
@@ -2211,6 +2391,18 @@ func writeCollectibleUsernameError(w http.ResponseWriter, err error) {
 		status = http.StatusConflict
 	case admin.CodeUsernameInvalid, admin.CodeUsernameNotCollectible,
 		admin.CodeCollectibleCurrencyInvalid, admin.CodeCollectibleStateInvalid:
+		status = http.StatusBadRequest
+	}
+	writeCodedError(w, status, code, err.Error())
+}
+
+func writeAccountRatingError(w http.ResponseWriter, err error) {
+	code := admin.AccountRatingErrorCode(err)
+	status := http.StatusInternalServerError
+	switch code {
+	case admin.CodeRatingNotFound:
+		status = http.StatusNotFound
+	case admin.CodeRatingAdjustmentInvalid, admin.CodeRatingWeightsInvalid:
 		status = http.StatusBadRequest
 	}
 	writeCodedError(w, status, code, err.Error())
@@ -2240,7 +2432,7 @@ func writeCommandResult(w http.ResponseWriter, result admin.CommandResult, err e
 	if err != nil {
 		status = http.StatusBadRequest
 		if result.CommandID == "" {
-			result = admin.CommandResult{Status: "failed", Message: "command failed", Error: err.Error()}
+			result = admin.CommandResult{Status: "failed", Message: "command failed", Error: err.Error(), Code: admin.ErrorCode(err)}
 		}
 	}
 	writeJSON(w, status, result)

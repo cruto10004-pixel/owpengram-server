@@ -141,6 +141,14 @@ func (s *Service) Catalog(ctx context.Context) ([]domain.StarGift, error) {
 	return append([]domain.StarGift(nil), s.gifts...), nil
 }
 
+// CatalogAll reads a fresh catalog including disabled gifts for admin imports.
+func (s *Service) CatalogAll(ctx context.Context) ([]domain.StarGift, error) {
+	if s == nil || s.store == nil {
+		return nil, fmt.Errorf("star gift store is not configured")
+	}
+	return s.store.CatalogAll(ctx)
+}
+
 func (s *Service) CatalogHash(ctx context.Context) (int, error) {
 	if err := s.ensureCatalog(ctx); err != nil {
 		return 0, err
@@ -231,7 +239,7 @@ func (s *Service) materializeCatalogWrite(ctx context.Context, write *domain.Sta
 		Attributes: []domain.DocumentAttribute{
 			{Kind: domain.DocAttrImageSize, W: 512, H: 512},
 			{Kind: domain.DocAttrSticker, Alt: "🎁"},
-			{Kind: domain.DocAttrFilename, FileName: "gift.tgs"},
+			{Kind: domain.DocAttrFilename, FileName: "AnimatedSticker.tgs"},
 		},
 	}
 	write.Blob = domain.FileBlob{
@@ -241,14 +249,6 @@ func (s *Service) materializeCatalogWrite(ctx context.Context, write *domain.Sta
 		Size:        int64(len(write.Animation.TGS)),
 		SHA256:      append([]byte(nil), write.Animation.SHA256...),
 		MimeType:    "application/x-tgsticker",
-	}
-	thumb, thumbBlob, ok, err := s.documentRasterThumb(ctx, documentID, animationLottieJSON(write.Animation))
-	if err != nil {
-		return err
-	}
-	if ok {
-		write.Document.Thumbs = []domain.PhotoSize{thumb}
-		write.ThumbBlob = thumbBlob
 	}
 	return nil
 }
@@ -412,14 +412,6 @@ func (s *Service) materializeCollectibleAttributes(ctx context.Context, attribut
 			LocationKey: fmt.Sprintf("doc:%d", documentID), Backend: domain.MediaBackend(s.blobs.Name()),
 			ObjectKey: objectKey, Size: int64(len(animation.TGS)),
 			SHA256: append([]byte(nil), animation.SHA256...), MimeType: "application/x-tgsticker",
-		}
-		thumb, thumbBlob, ok, err := s.documentRasterThumb(ctx, documentID, animationLottieJSON(*animation))
-		if err != nil {
-			return err
-		}
-		if ok {
-			attributes[i].Document.Thumbs = append(attributes[i].Document.Thumbs, thumb)
-			attributes[i].ThumbBlob = thumbBlob
 		}
 	}
 	return nil

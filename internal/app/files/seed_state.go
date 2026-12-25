@@ -16,21 +16,12 @@ import (
 
 const (
 	seedEffectsStateKey        = "files.effects"
-	// v3 picks up the rendered "m" thumbs added next to .tgs files whose export
-	// listed no raster thumb (see seedRasterFallbackThumb).
-	seedEffectsStateVersion    = "effects-v3-raster-thumbs"
+	seedEffectsStateVersion    = "effects-v2"
 	seedStickerPreviewStateKey = "files.sticker_previews"
 	// v2 explicitly rebuilds sticker documents written before duplicate seed imports
 	// became monotonic. Those databases may contain an effects-generated transparent
 	// 1x1 preview where the sticker catalog has a real static thumbnail.
-	// v3: see seedEffectsStateVersion.
-	seedStickerPreviewStateVersion = "sticker-previews-v3-raster-thumbs"
-	// Bumping the version re-imports the reaction documents once.
-	// v1: their "m" thumbs are the animations' own first frames (rendered next
-	// to the files) instead of the static_icon, whose emoji fills the whole
-	// canvas and so came out larger than the animation it replaces.
-	seedReactionsStateKey          = "files.reactions"
-	seedReactionsStateVersion      = "reactions-v1-frame-thumbs"
+	seedStickerPreviewStateVersion = "sticker-previews-v2-monotonic"
 	seedAppearanceStateKey         = "files.appearance"
 	seedAppearanceStateVersion     = "appearance-v1"
 )

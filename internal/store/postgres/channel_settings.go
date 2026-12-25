@@ -501,10 +501,9 @@ func (s *ChannelStore) SetChannelEmojiStatusAdmin(ctx context.Context, channelID
 	return channel, nil
 }
 
-// SetChannelPhotoAdmin force-sets a channel's avatar with no permission
-// checks and no "changed photo" service message — unlike SetChannelPhoto,
-// which requires an acting admin member and broadcasts to the channel's
-// timeline. Mirrors SetChannelColorAdmin/SetChannelEmojiStatusAdmin's shape.
+// SetChannelPhotoAdmin changes only the authoritative channel base photo. An
+// operator is not a channel participant, so this path must not manufacture a
+// service message or consume channel PTS.
 func (s *ChannelStore) SetChannelPhotoAdmin(ctx context.Context, channelID int64, photo domain.Photo) (domain.Channel, error) {
 	if channelID == 0 || photo.ID == 0 {
 		return domain.Channel{}, domain.ErrChannelInvalid

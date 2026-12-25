@@ -1,3 +1,5 @@
+//go:build ignore
+
 // Command owpengram-ctl is the whole owpengram server as one foreground
 // program: it runs the admin panel and owpengram-server, starts the embedded
 // PostgreSQL when that is what was chosen, and keeps them running until it is

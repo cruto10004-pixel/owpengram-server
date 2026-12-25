@@ -29,12 +29,6 @@ type BlobBackend interface {
 	// total file size (limit<=0 reads to the end), avoiding reading a whole large file into memory
 	// per chunk (getFile requests many chunks ⇒ otherwise O(N²) amplification).
 	GetRange(ctx context.Context, objectKey string, offset, limit int64) (data []byte, total int64, err error)
-	// Delete removes the object at objectKey. Callers (storage retention GC)
-	// must first confirm no remaining file_blobs row on this backend still
-	// references objectKey -- content-addressed storage means the same
-	// object can be shared by multiple documents/photos. Deleting an
-	// already-absent object is not an error.
-	Delete(ctx context.Context, objectKey string) error
 }
 
 // UploadPartBackend stores the temporary part bytes of upload.saveFilePart/saveBigFilePart.
@@ -217,16 +211,6 @@ func (l *LocalFS) GetRange(_ context.Context, objectKey string, offset, limit in
 		return nil, 0, err
 	}
 	return buf[:read], total, nil
-}
-
-// Delete removes the on-disk object for objectKey. Missing objects are not
-// an error (idempotent, safe to retry). Callers must have already confirmed
-// no other file_blobs row on this backend still references objectKey.
-func (l *LocalFS) Delete(_ context.Context, objectKey string) error {
-	if err := os.Remove(l.pathFor(objectKey)); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("delete blob: %w", err)
-	}
-	return nil
 }
 
 func (l *LocalFS) openBlobFile(objectKey string) (*sharedBlobFile, error) {

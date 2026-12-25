@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/owpengram/owpengram-td/clock"
+	"github.com/iamxvbaba/td/clock"
 	"go.uber.org/zap/zaptest"
 
 	appchannels "telesrv/internal/app/channels"
@@ -105,6 +105,7 @@ func newCompletePeerCacheMessageService() *appmessages.Service {
 		appmessages.WithPhotoProvider(peerCacheTestPhotos{}),
 		appmessages.WithPrivacyEvaluator(peerCacheTestPrivacy{}),
 		appmessages.WithAccountFreezeProvider(peerCacheTestFreezes{}),
+		appmessages.WithCollectiblePhoneProvider(peerCacheTestPhones{}),
 	)
 }
 
@@ -124,6 +125,12 @@ type peerCacheTestFreezes struct{}
 
 func (peerCacheTestFreezes) AccountFreezes(context.Context, []int64) (map[int64]domain.AccountFreeze, error) {
 	return map[int64]domain.AccountFreeze{}, nil
+}
+
+type peerCacheTestPhones struct{}
+
+func (peerCacheTestPhones) OwnedCollectiblePhones(context.Context, []int64) (map[int64]domain.CollectiblePhone, error) {
+	return map[int64]domain.CollectiblePhone{}, nil
 }
 
 func TestViewerPeerCacheChannelsForIDsUsesBatchAndCachesMissing(t *testing.T) {

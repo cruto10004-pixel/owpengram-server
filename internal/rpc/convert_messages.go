@@ -3,7 +3,7 @@ package rpc
 import (
 	"time"
 
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/tg"
 
 	"telesrv/internal/domain"
 )
@@ -161,24 +161,23 @@ func tgMessageServiceAction(msg domain.Message) tg.MessageActionClass {
 		return &tg.MessageActionSuggestProfilePhoto{Photo: tgPhoto(*m.ServiceAction.Photo)}
 	case domain.MessageServiceActionPinMessage:
 		return &tg.MessageActionPinMessage{}
-	case domain.MessageServiceActionStarGift:
-		return tgMessageActionStarGift(m.ServiceAction.StarGift)
-	case domain.MessageServiceActionStarGiftUnique:
-		return tgMessageActionStarGiftUniqueForViewer(m.ServiceAction.StarGiftUnique, msg.OwnerUserID)
-	case domain.MessageServiceActionStarGiftOffer:
-		action := m.ServiceAction.StarGiftOffer
-		if action == nil {
+	case domain.MessageServiceActionPayment:
+		payment := m.ServiceAction.Payment
+		if payment == nil || payment.ChargeID == "" {
 			return &tg.MessageActionEmpty{}
 		}
-		return &tg.MessageActionStarGiftPurchaseOffer{Accepted: action.Accepted, Declined: action.Declined,
-			Gift: tgUniqueStarGift(action.Gift), Price: tgStarGiftAmount(action.Price), ExpiresAt: action.ExpiresAt}
-	case domain.MessageServiceActionStarGiftOfferDeclined:
-		action := m.ServiceAction.StarGiftOfferDeclined
-		if action == nil {
-			return &tg.MessageActionEmpty{}
+		// messageActionPaymentSentMe is the bot's copy of a settled invoice.
+		// Charge.ID is what the Bot API calls telegram_payment_charge_id and
+		// refundStarPayment has to be given.
+		return &tg.MessageActionPaymentSentMe{
+			Currency:    payment.Currency,
+			TotalAmount: payment.TotalAmount,
+			Payload:     []byte(payment.Payload),
+			Charge: tg.PaymentCharge{
+				ID:               payment.ChargeID,
+				ProviderChargeID: payment.ProviderChargeID,
+			},
 		}
-		return &tg.MessageActionStarGiftPurchaseOfferDeclined{Expired: action.Expired,
-			Gift: tgUniqueStarGift(action.Gift), Price: tgStarGiftAmount(action.Price)}
 	case domain.MessageServiceActionSetChatTheme:
 		return &tg.MessageActionSetChatTheme{
 			Theme: &tg.ChatTheme{Emoticon: m.ServiceAction.ChatThemeEmoticon},
@@ -379,7 +378,9 @@ func tgMessageActionStarGiftUnique(action *domain.MessageStarGiftUniqueAction) t
 		FromOffer: action.FromOffer, Craft: action.Craft,
 		Gift: tgUniqueStarGift(action.Gift),
 	}
-	// Channel-owned gifts can't export or craft; keep those markers off.
+	// Channel-owned gifts cannot execute payments.getStarGiftWithdrawalUrl.
+	// Keep that impossible action off service messages and admin-log/history
+	// projections just as we already do for channel Craft readiness below.
 	if action.Gift.Owner.Type == domain.PeerTypeUser && action.CanExportAt > 0 {
 		out.SetCanExportAt(action.CanExportAt)
 	}
@@ -398,6 +399,9 @@ func tgMessageActionStarGiftUnique(action *domain.MessageStarGiftUniqueAction) t
 	if action.DropOriginalDetailsStars > 0 {
 		out.SetDropOriginalDetailsStars(action.DropOriginalDetailsStars)
 	}
+	// Channel Craft is not executable yet. Gate on the authoritative gift owner
+	// as a final wire boundary so historical JSON/admin-log actions or a future
+	// constructor cannot accidentally expose Android's Craft entry marker.
 	if action.Gift.Owner.Type == domain.PeerTypeUser && action.CanCraftAt > 0 {
 		out.SetCanCraftAt(action.CanCraftAt)
 	}
@@ -413,32 +417,13 @@ func tgMessageActionStarGiftUnique(action *domain.MessageStarGiftUniqueAction) t
 	return out
 }
 
-// tgMessageActionStarGiftUniqueForViewer keeps owner-only lifecycle controls
-// off the sender's mirror copy of the service message; otherwise the sender
-// is offered transfer/resale/craft on a gift they don't own and the request
-// fails with PEER_ID_INVALID.
-//
-// It also fills in from_id for the owner's own copy, which the upgrade
-// message otherwise leaves unset (see starGiftUpgradeUniqueAction: the
-// message is authored by the owner, and TDesktop's wording -- verified
-// against lng_action_gift_upgraded_mine, "You turned the gift from {user}
-// ..." -- resolves an absent from_id to the chat's other peer for your own
-// message, landing on the original giver either way). DrKLO Android has no
-// equivalent fallback: it reads from_id when present, and otherwise falls
-// back to the message's own author, which for the owner's copy is the owner
-// themselves -- so the header pill reads "From <you>" instead of the giver.
-// Setting from_id explicitly here fixes Android without touching TDesktop's
-// wording, since it already resolves to this same person.
+// tgMessageActionStarGiftUniqueForViewer keeps owner-only lifecycle controls off
+// the sender's mirror service message. Without this projection the sender sees
+// actions such as "remove original details" and submits a slug that correctly
+// belongs to the recipient, which then fails with PEER_ID_INVALID.
 func tgMessageActionStarGiftUniqueForViewer(action *domain.MessageStarGiftUniqueAction, viewerUserID int64) tg.MessageActionClass {
-	if action == nil || viewerUserID <= 0 || action.Gift.Owner.Type != domain.PeerTypeUser {
-		return tgMessageActionStarGiftUnique(action)
-	}
-	if action.Gift.Owner.ID == viewerUserID {
-		if action.FromUserID == 0 && action.Gift.KeepOriginalDetails && action.Gift.OriginalFromUserID != 0 && !action.Gift.OriginalNameHidden {
-			projected := *action
-			projected.FromUserID = action.Gift.OriginalFromUserID
-			return tgMessageActionStarGiftUnique(&projected)
-		}
+	if action == nil || viewerUserID <= 0 || action.Gift.Owner.Type != domain.PeerTypeUser ||
+		action.Gift.Owner.ID == viewerUserID {
 		return tgMessageActionStarGiftUnique(action)
 	}
 	projected := *action

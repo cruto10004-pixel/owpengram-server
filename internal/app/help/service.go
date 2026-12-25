@@ -155,11 +155,13 @@ func WithMapboxToken(token string) Option {
 	}
 }
 
-// WithEmailSignupEnable 下发 email_signup_enabled，供已适配的客户端在登录/注册入口
-// 用邮箱输入替代手机号输入（见 domain.EncodeEmailPhone）。
-func WithEmailSignupEnable(enabled bool) Option {
+// WithPremiumBotUsername publishes the local Premium storefront to clients.
+func WithPremiumBotUsername(username string) Option {
 	return func(s *Service) {
-		s.emailSignupEnable = enabled
+		username = strings.TrimPrefix(strings.TrimSpace(username), "@")
+		if domain.ValidBotUsername(username) {
+			s.premiumBot = username
+		}
 	}
 }
 
@@ -287,8 +289,9 @@ func defaultAppConfigHashForPremiumBot(mapboxToken, premiumBotUsername string, w
 	if !domain.ValidBotUsername(premiumBotUsername) {
 		premiumBotUsername = domain.PremiumBotUser().Username
 	}
-	if maxUploadFileBytes > 0 {
-		h += 1 + int(crc32.ChecksumIEEE([]byte(strconv.FormatInt(maxUploadFileBytes, 10)))&0x3fffffff)
+	hash := defaultAppConfigHash
+	if premiumBotUsername != domain.PremiumBotUser().Username {
+		hash += 1 + int(crc32.ChecksumIEEE([]byte(premiumBotUsername))&0x1fffffff)
 	}
 	// The JSON gains wallet_available, so a client holding the old hash has to be
 	// told to refetch instead of receiving appConfigNotModified.
@@ -302,9 +305,9 @@ func defaultAppConfigHashForPremiumBot(mapboxToken, premiumBotUsername string, w
 		hash += 5 + int(crc32.ChecksumIEEE([]byte(mode))&0x1fffffff)
 	}
 	if mapboxToken == "" {
-		return h
+		return hash
 	}
-	return h + 1 + int(crc32.ChecksumIEEE([]byte(mapboxToken))&0x3fffffff)
+	return hash + 1 + int(crc32.ChecksumIEEE([]byte(mapboxToken))&0x1fffffff)
 }
 
 // GetAppConfig returns the cached global app config plus an authenticated,
@@ -366,7 +369,7 @@ func (s *Service) accountAppConfig(ctx context.Context, userID int64, base domai
 
 func (s *Service) loadAppConfig(ctx context.Context) domain.AppConfig {
 	if s == nil {
-		return defaultAppConfig("", false, nil, 0)
+		return defaultAppConfig("")
 	}
 	defaultCfg := defaultAppConfigWithPremiumBot(s.mapboxToken, s.premiumBot, s.walletEnabled, s.newsFeed)
 	if s.walletEnabled && s.walletInternalTransfers {

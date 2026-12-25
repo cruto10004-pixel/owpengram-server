@@ -2,6 +2,7 @@ package domain
 
 import (
 	"strings"
+	"sync/atomic"
 
 	"telesrv/internal/branding"
 )
@@ -12,39 +13,22 @@ const (
 	// OfficialSystemPhone is a reserved service identity, not an ordinary E.164
 	// login number. Auth must recognize and reject it before account lookup.
 	OfficialSystemPhone = "42777"
-	// OfficialSystemUserPhotoID/AccessHash 是该账号头像 photo 的固定 id，
-	// 与 files.Service.SeedOfficialSystemAvatar 种子写入的行保持一致，
-	// 确保跨重启后 OfficialSystemUser() 引用的 photo id 稳定不变。
-	OfficialSystemUserPhotoID         int64 = 7770000001
-	OfficialSystemUserPhotoAccessHash int64 = 5837219004471160321
 
 	// BotFatherUserID is the built-in BotFather account, with the same ID as the official @BotFather.
 	BotFatherUserID int64 = 93372553
 	// BotFatherAccessHash is fixed; it is double-written with the seed row in migration 0090 and the two must stay consistent.
 	BotFatherAccessHash int64 = 7421896403922962293
-	// BotFatherUserPhotoID/AccessHash 是 BotFather 头像 photo 的固定 id，
-	// 与 files.Service.SeedBotFatherAvatar 种子写入的行保持一致。
-	BotFatherUserPhotoID         int64 = 933725530001
-	BotFatherUserPhotoAccessHash int64 = 3198475620194837201
 
 	// StickersBotUserID is the built-in @Stickers account. It is a server-internal service bot
 	// that does not go through an external Bot API process.
 	StickersBotUserID int64 = 1063110917
 	// StickersBotAccessHash is fixed; it is double-written with the postgres seed row and the two must stay consistent.
 	StickersBotAccessHash int64 = 5213187021149032991
-	// StickersBotUserPhotoID/AccessHash 是 @Stickers 头像 photo 的固定 id，
-	// 与 files.Service.SeedStickersBotAvatar 种子写入的行保持一致。
-	StickersBotUserPhotoID         int64 = 10631109170001
-	StickersBotUserPhotoAccessHash int64 = 4636293356791048892
 
 	// ChatBotUserID is the built-in @ChatBot account. It forwards private-chat text to the server AI provider chain.
 	ChatBotUserID int64 = 1250000007
 	// ChatBotAccessHash is fixed; it is double-written with the postgres seed row and the two must stay consistent.
 	ChatBotAccessHash int64 = 6332902371644871201
-	// ChatBotUserPhotoID/AccessHash 是 @ChatBot 头像 photo 的固定 id，
-	// 与 files.Service.SeedChatBotAvatar 种子写入的行保持一致。
-	ChatBotUserPhotoID         int64 = 12500000070001
-	ChatBotUserPhotoAccessHash int64 = 8748578814399338333
 
 	// VerifyBotUserID is the built-in @verifybot: it collects official platform
 	// verification applications and reports decisions back to the applicant. The
@@ -54,44 +38,28 @@ const (
 	// VerifyBotAccessHash is fixed and double-written with the seed row in
 	// migration 0153; the two must never drift.
 	VerifyBotAccessHash int64 = 7802113947355620887
-	// VerifyBotUserPhotoID/AccessHash are the fixed id of @verifybot's avatar
-	// photo, matching the row files.Service.SeedVerifyBotAvatar seeds.
-	VerifyBotUserPhotoID         int64 = 12500000110001
-	VerifyBotUserPhotoAccessHash int64 = 975869468725402752
 
-	// VerifierBotUserID is the built-in @marksbot: the first THIRD-PARTY
+	// VerifierBotUserID is the built-in @verifierbot: the first THIRD-PARTY
 	// verifier of a deployment (core.telegram.org/api/bots/verification). It
 	// collects applications for its own icon+description mark and reports the
 	// operator's decision back to the applicant. The id is reserved and stable, so
 	// a restart never re-creates the account under a different identity.
 	//
 	// It is not a second route to the platform checkmark: that badge is granted by
-	// the operator alone and collected by VerifyBotUserID above. Named "Marks Bot"
-	// rather than anything containing "Verif*" specifically so it can never be
-	// misread as a second copy of @verifybot -- the two front doors must stay
-	// visually distinct at a glance, not just distinct in the underlying mechanism.
+	// the operator alone and collected by VerifyBotUserID above.
 	VerifierBotUserID int64 = 1250000013
 	// VerifierBotAccessHash is fixed and double-written with the seed row in
 	// migration 0156; the two must never drift.
 	VerifierBotAccessHash int64 = 6913402578811563729
-	// VerifierBotDefaultIconDocumentID is the custom-emoji document (a ✅ from the
-	// default "Topics" emoji set, data/sticker-seed/telegram_emoji_export) reused
-	// as @marksbot's out-of-the-box icon, so the reference verifier has something
-	// to grant immediately after first boot instead of an empty catalogue. It is
-	// bundled media that the ordinary sticker-seed import already writes on every
-	// startup -- not a document minted specifically for this feature -- so it
-	// resolves the same way any other seeded custom emoji does.
-	VerifierBotDefaultIconDocumentID int64 = 5237699328843200968
 
-	// GifBotUserID is the built-in @gif inline bot: it answers
-	// messages.getInlineBotResults synchronously (no MTProto session, no Bot API
-	// process -- see rpc.ServiceBotInlineResults) with the admin-curated GIF
-	// catalog, the same role Telegram's own @gif plays for the client's GIF
-	// picker "trending"/search panel. The id is reserved and stable, so a
-	// restart never re-creates the account under a different identity.
-	GifBotUserID int64 = 1250000015
-	// GifBotAccessHash is fixed and double-written with the seed row in this
-	// feature's migration; the two must never drift.
+	// PremiumBotUserID is the stable identity of the built-in @premiumbot.
+	PremiumBotUserID     int64 = 1250000015
+	PremiumBotAccessHash int64 = 5841763291047652381
+
+	// GifBotUserID is intentionally distinct from PremiumBotUserID. The
+	// upstream dev implementation reused 1250000015; that would overwrite the
+	// retained Premium storefront in this project.
+	GifBotUserID     int64 = 1250000017
 	GifBotAccessHash int64 = 7233282977235616768
 
 	// GiftRelayerUserID is the stable @relayer profile used to host an exported
@@ -108,28 +76,27 @@ const (
 	GiftClaimTestBotAccessHash int64 = 3284157906273045387
 )
 
-// officialSystemUserPhotoDCID/Stripped 由 files.Service.SeedOfficialSystemAvatar
-// 在启动时通过 SetOfficialSystemUserAvatar 写入一次；写入前 OfficialSystemUser()
-// 不带头像（PhotoID==0），与其它未设置头像的账号行为一致。
-var (
-	officialSystemUserPhotoDCID     int
-	officialSystemUserPhotoStripped []byte
-)
+var configuredPremiumBotUserID atomic.Int64
+var configuredPremiumBotUsername atomic.Value
 
-// SetOfficialSystemUserAvatar 记录官方系统账号头像所在的 DC 与内联缩略图字节。
-// 只应在启动阶段、头像 seed 完成后调用一次。
-func SetOfficialSystemUserAvatar(dcID int, stripped []byte) {
-	officialSystemUserPhotoDCID = dcID
-	officialSystemUserPhotoStripped = stripped
+// ConfigurePremiumBotUserID installs the deployment's reserved Premium bot ID
+// before stores and RPC services are constructed.
+func ConfigurePremiumBotUserID(id int64) bool {
+	if !ValidPremiumBotUserID(id) {
+		return false
+	}
+	configuredPremiumBotUserID.Store(id)
+	return true
 }
 
-// officialSystemUserDisplayName overrides OfficialSystemUser's FirstName --
-// empty means "use branding.ProductName()" (the compile-time default), set
-// once at startup from the operator's Server Settings -> Server identity
-// name, if any. Deliberately only the display name, not Username: the
-// account's @username is a stable, addressable identifier other things may
-// already reference, unlike the display name shown in chat headers.
-var officialSystemUserDisplayName string
+func ConfigurePremiumBotUsername(username string) bool {
+	username = strings.TrimPrefix(strings.TrimSpace(username), "@")
+	if !ValidBotUsername(username) {
+		return false
+	}
+	configuredPremiumBotUsername.Store(username)
+	return true
+}
 
 func ValidPremiumBotUserID(id int64) bool {
 	if id <= 0 {
@@ -171,7 +138,7 @@ var officialSystemUserDisplayName atomic.Value
 // Passing "" means fall back to branding.ProductName() — the same
 // "unset → default" contract as the avatar override.
 func SetOfficialSystemUserDisplayName(name string) {
-	officialSystemUserDisplayName = strings.TrimSpace(name)
+	officialSystemUserDisplayName.Store(strings.TrimSpace(name))
 }
 
 // officialSystemDisplayName returns the official system account's currently effective display name: the operator's
@@ -180,28 +147,23 @@ func SetOfficialSystemUserDisplayName(name string) {
 // welcome message's {{server_name}} placeholder (see login_welcome_template.go),
 // keeping the two consistent.
 func officialSystemDisplayName() string {
-	if officialSystemUserDisplayName != "" {
-		return officialSystemUserDisplayName
+	if name, ok := officialSystemUserDisplayName.Load().(string); ok && name != "" {
+		return name
 	}
 	return branding.ProductName()
 }
 
 // OfficialSystemUser returns the official system account built in for phase one.
 func OfficialSystemUser() User {
-	u := User{
+	return User{
 		ID:         OfficialSystemUserID,
 		AccessHash: 6599886787491911851,
-		Phone:      "42777",
+		Phone:      OfficialSystemPhone,
 		FirstName:  officialSystemDisplayName(),
+		Username:   branding.ProductUsername(),
 		Verified:   true,
 		Support:    true,
 	}
-	if officialSystemUserPhotoDCID != 0 {
-		u.PhotoID = OfficialSystemUserPhotoID
-		u.PhotoDCID = officialSystemUserPhotoDCID
-		u.PhotoStripped = officialSystemUserPhotoStripped
-	}
-	return u
 }
 
 // ChatBotDescription and StickersBotDescription are the shared branded seed
@@ -218,7 +180,7 @@ func StickersBotDescription() string {
 
 // BotFatherUser returns the built-in BotFather account. Its username not ending in bot is a seed exception (matching the official behavior).
 func BotFatherUser() User {
-	u := User{
+	return User{
 		ID:             BotFatherUserID,
 		AccessHash:     BotFatherAccessHash,
 		FirstName:      "BotFather",
@@ -227,17 +189,11 @@ func BotFatherUser() User {
 		Bot:            true,
 		BotInfoVersion: 1,
 	}
-	if botFatherPhotoDCID != 0 {
-		u.PhotoID = BotFatherUserPhotoID
-		u.PhotoDCID = botFatherPhotoDCID
-		u.PhotoStripped = botFatherPhotoStripped
-	}
-	return u
 }
 
 // StickersBotUser returns the built-in @Stickers account. Its username not ending in bot is a seed exception (matching the official behavior).
 func StickersBotUser() User {
-	u := User{
+	return User{
 		ID:             StickersBotUserID,
 		AccessHash:     StickersBotAccessHash,
 		FirstName:      "Stickers",
@@ -247,17 +203,11 @@ func StickersBotUser() User {
 		Bot:            true,
 		BotInfoVersion: 2,
 	}
-	if stickersBotPhotoDCID != 0 {
-		u.PhotoID = StickersBotUserPhotoID
-		u.PhotoDCID = stickersBotPhotoDCID
-		u.PhotoStripped = stickersBotPhotoStripped
-	}
-	return u
 }
 
 // ChatBotUser returns the built-in @ChatBot account.
 func ChatBotUser() User {
-	u := User{
+	return User{
 		ID:             ChatBotUserID,
 		AccessHash:     ChatBotAccessHash,
 		FirstName:      "ChatBot",
@@ -267,18 +217,12 @@ func ChatBotUser() User {
 		Bot:            true,
 		BotInfoVersion: 1,
 	}
-	if chatBotPhotoDCID != 0 {
-		u.PhotoID = ChatBotUserPhotoID
-		u.PhotoDCID = chatBotPhotoDCID
-		u.PhotoStripped = chatBotPhotoStripped
-	}
-	return u
 }
 
 // VerifyBotUser returns the built-in @verifybot account. It is verified itself,
 // so the applicant sees the same badge on the account that grants it.
 func VerifyBotUser() User {
-	u := User{
+	return User{
 		ID:             VerifyBotUserID,
 		AccessHash:     VerifyBotAccessHash,
 		FirstName:      "Verify Bot",
@@ -287,73 +231,50 @@ func VerifyBotUser() User {
 		Bot:            true,
 		BotInfoVersion: 1,
 	}
-	if verifyBotPhotoDCID != 0 {
-		u.PhotoID = VerifyBotUserPhotoID
-		u.PhotoDCID = verifyBotPhotoDCID
-		u.PhotoStripped = verifyBotPhotoStripped
-	}
-	return u
 }
 
-// VerifierBotUser returns the built-in @marksbot account.
+// VerifierBotUser returns the built-in @verifierbot account.
 //
-// Verified is true: this deployment carries the platform checkmark on its own
-// service bots (see e.g. VerifyBotUser, BotFatherUser), and @marksbot is one of
-// them -- a legitimate first-party account, just one that happens to also grant
-// a *different*, third-party mark to other peers. The checkmark here says
-// "this account is who it claims to be", not "this account's grants are
-// official"; that distinction is what @marksbot's own messages explain to every
-// applicant, and it does not depend on this bot's own badge being off. What
-// makes the account a verifier at all is the operator-granted
-// BotVerifierSettings row, not this seed -- the two remain fully independent.
+// Verified is false on purpose: the official checkmark is the platform's own
+// mechanism, and a third-party verifier wearing it would blur exactly the
+// distinction this bot has to explain to every applicant. What makes the account a
+// verifier is the operator-granted BotVerifierSettings row, not this seed.
 func VerifierBotUser() User {
 	return User{
 		ID:             VerifierBotUserID,
 		AccessHash:     VerifierBotAccessHash,
-		FirstName:      "Marks Bot",
-		Username:       "marksbot",
+		FirstName:      "Verifier Bot",
+		Username:       "verifierbot",
+		Verified:       false,
+		Bot:            true,
+		BotInfoVersion: 1,
+	}
+}
+
+// PremiumBotUser returns the built-in Premium storefront and payment peer.
+func PremiumBotUser() User {
+	return User{
+		ID:             PremiumBotConfiguredUserID(),
+		AccessHash:     PremiumBotAccessHash,
+		FirstName:      "Premium Bot",
+		Username:       PremiumBotConfiguredUsername(),
 		Verified:       true,
 		Bot:            true,
 		BotInfoVersion: 1,
 	}
 }
 
-// GifBotUser returns the built-in @gif account.
+// GifBotUser returns the built-in inline-only @gif catalog bot.
 func GifBotUser() User {
-	u := User{
+	return User{
 		ID:             GifBotUserID,
 		AccessHash:     GifBotAccessHash,
-		FirstName:      "GIFs",
+		FirstName:      "GIF",
 		Username:       "gif",
 		Verified:       true,
 		Bot:            true,
 		BotInfoVersion: 1,
 	}
-	if gifBotPhotoDCID != 0 {
-		u.PhotoID = GifBotUserPhotoID
-		u.PhotoDCID = gifBotPhotoDCID
-		u.PhotoStripped = gifBotPhotoStripped
-	}
-	return u
-}
-
-// PremiumBotUser returns the built-in Premium storefront and payment peer.
-func PremiumBotUser() User {
-	u := User{
-		ID:             PremiumBotUserID,
-		AccessHash:     PremiumBotAccessHash,
-		FirstName:      "Premium Bot",
-		Username:       "premiumbot",
-		Verified:       true,
-		Bot:            true,
-		BotInfoVersion: 1,
-	}
-	if premiumBotPhotoDCID != 0 {
-		u.PhotoID = PremiumBotUserPhotoID
-		u.PhotoDCID = premiumBotPhotoDCID
-		u.PhotoStripped = premiumBotPhotoStripped
-	}
-	return u
 }
 
 func GiftRelayerUser() User {
@@ -382,6 +303,9 @@ func GiftClaimTestBotUser() User {
 // SystemUserByID returns a built-in system account; ok=false for a non-system account.
 // Every hard-coded injection point for 777000 goes through this function, so adding a built-in account only touches here.
 func SystemUserByID(id int64) (User, bool) {
+	if id == PremiumBotConfiguredUserID() {
+		return PremiumBotUser(), true
+	}
 	switch id {
 	case OfficialSystemUserID:
 		return OfficialSystemUser(), true
@@ -425,6 +349,7 @@ func SystemUserIDs() []int64 {
 		ChatBotUserID,
 		VerifyBotUserID,
 		VerifierBotUserID,
+		PremiumBotConfiguredUserID(),
 		GifBotUserID,
 		GiftRelayerUserID,
 		GiftClaimBotUserID,
@@ -432,16 +357,10 @@ func SystemUserIDs() []int64 {
 	}
 }
 
-// SystemUserByUsername resolves a case-insensitive exact username match
-// against every built-in account, e.g. for username-lookup paths that
-// otherwise enforce a minimum length shorter than some reserved system
-// handles need (@gif is 3 characters -- shorter than
-// MinCollectibleUsernameLength's 4-character floor for an ordinary lookup).
+// SystemUserByUsername resolves reserved short handles such as @gif that do
+// not satisfy the ordinary 4/5-character account creation rules.
 func SystemUserByUsername(username string) (User, bool) {
-	username = NormalizeUsername(username)
-	if username == "" {
-		return User{}, false
-	}
+	username = strings.TrimPrefix(strings.TrimSpace(username), "@")
 	for _, id := range SystemUserIDs() {
 		u, ok := SystemUserByID(id)
 		if ok && strings.EqualFold(u.Username, username) {

@@ -158,8 +158,7 @@ func (s *Service) DeleteStickerSet(ctx context.Context, actorUserID int64, ref d
 }
 
 // AdminSetStickerSetArchived toggles a set's archived flag with no ownership
-// check, so admins can hide/show any pack — including seed-imported system
-// and regular packs, which have no creator_user_id to match against.
+// check, so admins can hide or show seed-imported and user-created packs.
 func (s *Service) AdminSetStickerSetArchived(ctx context.Context, setID int64, archived bool) (bool, error) {
 	set, found, err := s.media.GetStickerSetByID(ctx, setID)
 	if err != nil {
@@ -179,8 +178,9 @@ func (s *Service) AdminSetStickerSetArchived(ctx context.Context, setID int64, a
 	return true, nil
 }
 
-// AdminSetStickerSetSortOrder sets a set's display sort order with no
-// ownership check; see AdminSetStickerSetArchived for why that's needed here.
+// AdminSetStickerSetSortOrder updates catalog ordering with no ownership
+// check. It only changes sticker_sets metadata and does not affect message
+// history, document rows, or PTS state.
 func (s *Service) AdminSetStickerSetSortOrder(ctx context.Context, setID int64, order int) (bool, error) {
 	set, found, err := s.media.GetStickerSetByID(ctx, setID)
 	if err != nil {
@@ -200,8 +200,7 @@ func (s *Service) AdminSetStickerSetSortOrder(ctx context.Context, setID int64, 
 	return true, nil
 }
 
-// AdminRenameStickerSet renames a set with no ownership check; see
-// AdminSetStickerSetArchived for why that's needed here.
+// AdminRenameStickerSet renames a set with no ownership check.
 func (s *Service) AdminRenameStickerSet(ctx context.Context, setID int64, title string) (domain.StickerSet, error) {
 	title = strings.TrimSpace(title)
 	if err := validateStickerSetTitle(title); err != nil {
@@ -223,12 +222,9 @@ func (s *Service) AdminRenameStickerSet(ctx context.Context, setID int64, title 
 	return set, nil
 }
 
-// AdminDeleteStickerSet deletes (soft-delete) a set with no ownership check;
-// see AdminSetStickerSetArchived for why that's needed here. Safe to bypass
-// ownership for: sticker_sets has no incoming foreign keys, so there's no
-// cascade to worry about. Seed-imported sets will reappear on next restart
-// if their source files are still under data/sticker-seed — this only
-// removes the DB row.
+// AdminDeleteStickerSet soft-deletes a set with no ownership check. Seed
+// imports can recreate static packs on restart if their source files are still
+// present; this method only removes the DB-visible pack row.
 func (s *Service) AdminDeleteStickerSet(ctx context.Context, setID int64) (domain.StickerSetKind, error) {
 	set, found, err := s.media.GetStickerSetByID(ctx, setID)
 	if err != nil {

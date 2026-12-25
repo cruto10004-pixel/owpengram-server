@@ -3,8 +3,8 @@ package rpc
 import (
 	"context"
 
-	"github.com/owpengram/owpengram-td/tg"
-	"github.com/owpengram/owpengram-td/tlprofile"
+	"github.com/iamxvbaba/td/tg"
+	"github.com/iamxvbaba/td/tlprofile"
 )
 
 // Passive stubs for entry points outside group-call scope (to prevent crashes on tap). Unlisted

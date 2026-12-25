@@ -239,12 +239,6 @@ func (s *MediaStore) PutFileBlob(ctx context.Context, blob domain.FileBlob) erro
 	})
 }
 
-// DeleteFileBlobRow deletes exactly one file_blobs row by its exact
-// location_key -- see the store.MediaStore interface doc comment.
-func (s *MediaStore) DeleteFileBlobRow(ctx context.Context, locationKey string) error {
-	return s.q.DeleteFileBlobRow(ctx, locationKey)
-}
-
 func (s *MediaStore) GetFileBlob(ctx context.Context, locationKey string) (domain.FileBlob, bool, error) {
 	row, err := s.q.GetFileBlob(ctx, locationKey)
 	if err != nil {
@@ -489,7 +483,6 @@ func putDocumentParams(doc domain.Document) (sqlcgen.PutDocumentParams, error) {
 		DcID:           int32(doc.DCID),
 		AttributesJson: attrs,
 		ThumbsJson:     thumbs,
-		OwnerUserID:    doc.OwnerUserID,
 	}, nil
 }
 
@@ -849,7 +842,6 @@ func documentFromRow(row sqlcgen.GetDocumentRow) (domain.Document, error) {
 		DCID:          int(row.DcID),
 		Attributes:    attrs,
 		Thumbs:        thumbs,
-		OwnerUserID:   row.OwnerUserID,
 	}, nil
 }
 
@@ -868,7 +860,6 @@ func (s *MediaStore) PutPhoto(ctx context.Context, photo domain.Photo) error {
 		DcID:          int32(photo.DCID),
 		HasStickers:   photo.HasStickers,
 		SizesJson:     sizes,
-		OwnerUserID:   photo.OwnerUserID,
 	})
 }
 
@@ -880,7 +871,7 @@ func (s *MediaStore) GetPhoto(ctx context.Context, id int64) (domain.Photo, bool
 		}
 		return domain.Photo{}, false, err
 	}
-	photo, err := photoFromFields(row.ID, row.AccessHash, row.FileReference, int(row.Date), int(row.DcID), row.HasStickers, row.SizesJson, row.OwnerUserID)
+	photo, err := photoFromFields(row.ID, row.AccessHash, row.FileReference, int(row.Date), int(row.DcID), row.HasStickers, row.SizesJson)
 	if err != nil {
 		return domain.Photo{}, false, err
 	}
@@ -909,7 +900,7 @@ func (s *MediaStore) GetPhotos(ctx context.Context, ids []int64) ([]domain.Photo
 		return nil, nil
 	}
 	rows, err := s.db.Query(ctx, `
-SELECT id, access_hash, file_reference, date, dc_id, has_stickers, sizes::text, owner_user_id
+SELECT id, access_hash, file_reference, date, dc_id, has_stickers, sizes::text
 FROM photos
 WHERE id = ANY($1::bigint[])
 `, unique)
@@ -950,15 +941,14 @@ func scanPhotoRow(row photoScanner) (domain.Photo, error) {
 		dcID          int32
 		hasStickers   bool
 		sizesJSON     string
-		ownerUserID   int64
 	)
-	if err := row.Scan(&id, &accessHash, &fileReference, &date, &dcID, &hasStickers, &sizesJSON, &ownerUserID); err != nil {
+	if err := row.Scan(&id, &accessHash, &fileReference, &date, &dcID, &hasStickers, &sizesJSON); err != nil {
 		return domain.Photo{}, err
 	}
-	return photoFromFields(id, accessHash, fileReference, int(date), int(dcID), hasStickers, sizesJSON, ownerUserID)
+	return photoFromFields(id, accessHash, fileReference, int(date), int(dcID), hasStickers, sizesJSON)
 }
 
-func photoFromFields(id, accessHash int64, fileReference []byte, date, dcID int, hasStickers bool, sizesJSON string, ownerUserID int64) (domain.Photo, error) {
+func photoFromFields(id, accessHash int64, fileReference []byte, date, dcID int, hasStickers bool, sizesJSON string) (domain.Photo, error) {
 	sizes, err := decodePhotoSizes(sizesJSON)
 	if err != nil {
 		return domain.Photo{}, err
@@ -971,7 +961,6 @@ func photoFromFields(id, accessHash int64, fileReference []byte, date, dcID int,
 		DCID:          dcID,
 		HasStickers:   hasStickers,
 		Sizes:         sizes,
-		OwnerUserID:   ownerUserID,
 	}, nil
 }
 
@@ -1036,7 +1025,7 @@ func (s *MediaStore) CreateStickerSet(ctx context.Context, set domain.StickerSet
 				return err
 			}
 		}
-		return addStickerSetMediaReferencesTx(ctx, qtx, set.ID, docs)
+		return nil
 	})
 	if err != nil {
 		if stickerSetShortNameConflict(err) {
@@ -1065,13 +1054,7 @@ func (s *MediaStore) UpdateStickerSet(ctx context.Context, set domain.StickerSet
 				return err
 			}
 		}
-		// Re-register from scratch: drops references for any document no
-		// longer in the set (candidate for storage GC once orphaned long
-		// enough) and refreshes the rest.
-		if err := removeMediaReferencesByKeyTx(ctx, tx, domain.MediaRefKindStickerSet, stickerSetRefKey(set.ID)); err != nil {
-			return err
-		}
-		return addStickerSetMediaReferencesTx(ctx, qtx, set.ID, docs)
+		return nil
 	})
 	if err != nil {
 		return err
@@ -1096,10 +1079,8 @@ WHERE id = $1
 		if tag.RowsAffected() == 0 {
 			return domain.ErrStickerSetInvalid
 		}
-		if _, err := tx.Exec(ctx, `DELETE FROM user_sticker_sets WHERE sticker_set_id = $1`, setID); err != nil {
-			return err
-		}
-		return removeMediaReferencesByKeyTx(ctx, tx, domain.MediaRefKindStickerSet, stickerSetRefKey(setID))
+		_, err = tx.Exec(ctx, `DELETE FROM user_sticker_sets WHERE sticker_set_id = $1`, setID)
+		return err
 	})
 }
 
@@ -1116,38 +1097,9 @@ WHERE id = $1
 		if tag.RowsAffected() == 0 {
 			return domain.ErrStickerSetInvalid
 		}
-		if _, err := tx.Exec(ctx, `DELETE FROM user_sticker_sets WHERE sticker_set_id = $1`, setID); err != nil {
-			return err
-		}
-		return removeMediaReferencesByKeyTx(ctx, tx, domain.MediaRefKindStickerSet, stickerSetRefKey(setID))
+		_, err = tx.Exec(ctx, `DELETE FROM user_sticker_sets WHERE sticker_set_id = $1`, setID)
+		return err
 	})
-}
-
-func stickerSetRefKey(setID int64) string {
-	return fmt.Sprintf("stickerset:%d", setID)
-}
-
-// addStickerSetMediaReferencesTx registers every document belonging to a
-// sticker set as referenced (storage GC), clearing orphaned_at on each.
-func addStickerSetMediaReferencesTx(ctx context.Context, qtx *sqlcgen.Queries, setID int64, docs []domain.Document) error {
-	refKey := stickerSetRefKey(setID)
-	for _, doc := range docs {
-		if doc.ID == 0 {
-			continue
-		}
-		if err := qtx.InsertMediaReference(ctx, sqlcgen.InsertMediaReferenceParams{
-			MediaKind: string(domain.MediaKindDocument),
-			MediaID:   doc.ID,
-			RefKind:   string(domain.MediaRefKindStickerSet),
-			RefKey:    refKey,
-		}); err != nil {
-			return fmt.Errorf("register sticker set media reference: %w", err)
-		}
-		if err := qtx.ClearDocumentOrphan(ctx, doc.ID); err != nil {
-			return fmt.Errorf("clear sticker document orphan: %w", err)
-		}
-	}
-	return nil
 }
 
 func insertStickerSet(ctx context.Context, db sqlcgen.DBTX, set domain.StickerSet) error {
@@ -1584,29 +1536,15 @@ func (s *MediaStore) AddProfilePhotoKind(ctx context.Context, ownerType domain.P
 	if err != nil {
 		return err
 	}
-	if _, err := s.db.Exec(ctx, `
+	_, err = s.db.Exec(ctx, `
 INSERT INTO profile_photos (owner_peer_type, owner_peer_id, kind, photo_id, date, active, sort_order)
 VALUES ($1, $2, $3, $4, $5, true, $6)
 ON CONFLICT (owner_peer_type, owner_peer_id, kind, photo_id) DO UPDATE SET
   date = EXCLUDED.date,
   active = true,
   sort_order = EXCLUDED.sort_order
-`, string(ownerType), ownerID, string(kind), photoID, date, next+1); err != nil {
-		return err
-	}
-	if err := s.q.InsertMediaReference(ctx, sqlcgen.InsertMediaReferenceParams{
-		MediaKind: string(domain.MediaKindPhoto),
-		MediaID:   photoID,
-		RefKind:   string(domain.MediaRefKindProfilePhoto),
-		RefKey:    profilePhotoRefKey(ownerType, ownerID, kind, photoID),
-	}); err != nil {
-		return fmt.Errorf("register profile photo reference: %w", err)
-	}
-	return s.q.ClearPhotoOrphan(ctx, photoID)
-}
-
-func profilePhotoRefKey(ownerType domain.PeerType, ownerID int64, kind domain.ProfilePhotoKind, photoID int64) string {
-	return fmt.Sprintf("%s:%d:kind:%s:photo:%d", ownerType, ownerID, kind, photoID)
+`, string(ownerType), ownerID, string(kind), photoID, date, next+1)
+	return err
 }
 
 func (s *MediaStore) CurrentProfilePhotoKind(ctx context.Context, ownerType domain.PeerType, ownerID int64, kind domain.ProfilePhotoKind) (int64, bool, error) {
@@ -1737,7 +1675,7 @@ func (s *MediaStore) ListProfilePhotoDetailsKind(ctx context.Context, ownerType 
 	var err error
 	if offset < 0 && maxID > 0 {
 		rows, err = s.db.Query(ctx, `
-SELECT ph.id, ph.access_hash, ph.file_reference, ph.date, ph.dc_id, ph.has_stickers, ph.sizes::text AS sizes_json, ph.owner_user_id
+SELECT ph.id, ph.access_hash, ph.file_reference, ph.date, ph.dc_id, ph.has_stickers, ph.sizes::text AS sizes_json
 FROM profile_photos pp
 JOIN photos ph ON ph.id = pp.photo_id
 WHERE pp.owner_peer_type = $1
@@ -1753,7 +1691,7 @@ LIMIT $5
 			offset = 0
 		}
 		rows, err = s.db.Query(ctx, `
-SELECT ph.id, ph.access_hash, ph.file_reference, ph.date, ph.dc_id, ph.has_stickers, ph.sizes::text AS sizes_json, ph.owner_user_id
+SELECT ph.id, ph.access_hash, ph.file_reference, ph.date, ph.dc_id, ph.has_stickers, ph.sizes::text AS sizes_json
 FROM profile_photos pp
 JOIN photos ph ON ph.id = pp.photo_id
 WHERE pp.owner_peer_type = $1
@@ -1830,19 +1768,6 @@ RETURNING photo_id
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	for _, id := range deleted {
-		if err := s.q.RemoveMediaReference(ctx, sqlcgen.RemoveMediaReferenceParams{
-			MediaKind: string(domain.MediaKindPhoto),
-			MediaID:   id,
-			RefKind:   string(domain.MediaRefKindProfilePhoto),
-			RefKey:    profilePhotoRefKey(ownerType, ownerID, kind, id),
-		}); err != nil {
-			return nil, fmt.Errorf("remove profile photo reference: %w", err)
-		}
-		if err := s.q.OrphanPhotoIfUnreferenced(ctx, id); err != nil {
-			return nil, fmt.Errorf("orphan check profile photo: %w", err)
-		}
-	}
 	return deleted, nil
 }
 
@@ -1873,6 +1798,24 @@ WHERE owner_peer_type = $1
 `, string(ownerType), ownerID, string(kind)).Scan(&maxOrder)
 	return maxOrder, err
 }
+
+// WithTx runs fn inside a database transaction with a transaction-scoped
+// MediaStore. If fn returns nil the transaction is committed; otherwise it
+// is rolled back. A transaction-scoped advisory lock serialises concurrent
+// bot-avatar seeding across instances; being xact-scoped it is released
+// automatically on commit OR rollback, so a failed seed cannot leak the lock
+// on its pooled connection.
+func (s *MediaStore) WithTx(ctx context.Context, fn func(ctx context.Context, txMedia store.MediaStore) error) error {
+	return withTx(ctx, s.db, "media.WithTx", func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, botAvatarsLockKey); err != nil {
+			return fmt.Errorf("acquire bot avatar lock: %w", err)
+		}
+		txStore := &MediaStore{db: tx, q: s.q.WithTx(tx), documents: newDocumentMetaCache(documentMetaCacheCapacity)}
+		return fn(ctx, txStore)
+	})
+}
+
+const botAvatarsLockKey = int64(0x626f746176617461) // "botavata"
 
 func normalizeProfilePhotoKind(kind domain.ProfilePhotoKind) domain.ProfilePhotoKind {
 	if kind == domain.ProfilePhotoKindFallback {

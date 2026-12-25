@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/owpengram/owpengram-td/clock"
+	"github.com/iamxvbaba/td/clock"
 
 	"telesrv/internal/domain"
 	"telesrv/internal/store"

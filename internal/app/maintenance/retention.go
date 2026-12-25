@@ -172,10 +172,6 @@ type RetentionWorker struct {
 	orphanAuthKeys              OrphanAuthKeyRetentionStore
 	activeAuthKeys              ActiveRawAuthKeyProvider
 	activeAuthKeyHeartbeat      ActiveAuthKeyHeartbeatStore
-	orphanedMedia               OrphanedMediaRetentionStore
-	hardMedia                   HardMediaRetentionStore
-	eviction                    StorageEvictionStore
-	evictionEnabled             bool
 	logger                      *zap.Logger
 	retention                   time.Duration
 	botAPIRetention             time.Duration
@@ -184,8 +180,6 @@ type RetentionWorker struct {
 	authDeliveryReportRetention time.Duration
 	outboxPoisonRetention       time.Duration
 	outboxPoisonInterval        time.Duration
-	orphanedMediaMaxAge         time.Duration
-	hardMediaMaxAge             time.Duration
 	interval                    time.Duration
 	batch                       int
 }
@@ -354,15 +348,6 @@ func (w *RetentionWorker) Run(ctx context.Context) {
 		heartbeatC = heartbeatTicker.C
 		defer heartbeatTicker.Stop()
 	}
-	var (
-		mediaTicker *time.Ticker
-		mediaC      <-chan time.Time
-	)
-	if interval := w.mediaRetentionInterval(); interval > 0 {
-		mediaTicker = time.NewTicker(interval)
-		mediaC = mediaTicker.C
-		defer mediaTicker.Stop()
-	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -373,8 +358,6 @@ func (w *RetentionWorker) Run(ctx context.Context) {
 			w.runOutboxPoisonOnce(ctx)
 		case <-heartbeatC:
 			w.heartbeatActiveAuthKeys(ctx)
-		case <-mediaC:
-			w.runMediaRetentionOnce(ctx)
 		}
 	}
 }
@@ -382,107 +365,6 @@ func (w *RetentionWorker) Run(ctx context.Context) {
 func (w *RetentionWorker) runOnce(ctx context.Context) {
 	w.runOutboxPoisonOnce(ctx)
 	w.runRetentionOnce(ctx)
-	w.runMediaRetentionOnce(ctx)
-}
-
-// mediaRetentionInterval derives how often the storage media sweep
-// (orphan/hard) runs, independent of the shared housekeeping w.interval.
-// A short TELESRV_STORAGE_RETENTION_MAX_AGE (e.g. 30m) configured under a
-// much longer TELESRV_RETENTION_INTERVAL (default 1h) would otherwise let
-// media sit for up to age+interval past its cutoff before actually being
-// swept -- capping the sweep cadence at the retention age itself bounds
-// that worst case to at most 2x the configured age instead.
-func (w *RetentionWorker) mediaRetentionInterval() time.Duration {
-	var maxAge time.Duration
-	if w.orphanedMedia != nil && w.orphanedMediaMaxAge > 0 {
-		maxAge = w.orphanedMediaMaxAge
-	}
-	if w.hardMedia != nil && w.hardMediaMaxAge > 0 && (maxAge == 0 || w.hardMediaMaxAge < maxAge) {
-		maxAge = w.hardMediaMaxAge
-	}
-	evictionActive := w.eviction != nil && w.evictionEnabled
-	if maxAge <= 0 {
-		if !evictionActive {
-			return 0
-		}
-		// Eviction is reactive to total bytes, not a fixed age, and is
-		// independent of TELESRV_STORAGE_RETENTION_MODE -- it can be the only
-		// thing enabled. Fall back to the shared housekeeping interval so it
-		// still gets its own ticker instead of never running.
-		maxAge = w.interval
-		if maxAge <= 0 {
-			maxAge = time.Hour
-		}
-	}
-	interval := w.interval
-	if interval <= 0 || maxAge < interval {
-		interval = maxAge
-	}
-	if interval < minMediaRetentionInterval {
-		interval = minMediaRetentionInterval
-	}
-	return interval
-}
-
-// StorageEvictionStore actively reclaims space once total physical blob bytes
-// exceed TELESRV_STORAGE_MAX_TOTAL_BYTES: the oldest documents/photos
-// (interleaved by created_at across both tables, regardless of category or
-// age) are purged -- reusing the exact same blob-purge + retention-purge
-// notice primitive as HardMediaRetentionStore -- until back under budget.
-// Independent of TELESRV_STORAGE_RETENTION_MODE.
-type StorageEvictionStore interface {
-	EvictOldestMediaOverBudget(ctx context.Context, limit int) (int, error)
-}
-
-// WithStorageEviction enables the active eviction sweep
-// (TELESRV_STORAGE_EVICTION_ENABLE). It shares the same ticker as the
-// orphan/hard media sweeps (see mediaRetentionInterval) and is independent of
-// TELESRV_STORAGE_RETENTION_MODE -- it can run even when that is "off".
-func (w *RetentionWorker) WithStorageEviction(store StorageEvictionStore, enabled bool) *RetentionWorker {
-	w.eviction = store
-	w.evictionEnabled = enabled
-	return w
-}
-
-func (w *RetentionWorker) runMediaRetentionOnce(ctx context.Context) {
-	if w.orphanedMedia != nil && w.orphanedMediaMaxAge > 0 {
-		// Only ever touches documents/photos already marked orphaned (no live
-		// message/profile-photo/sticker-set reference remains) -- media still
-		// visible in a conversation is never a candidate, regardless of age.
-		// The store itself derives each category's effective cutoff from
-		// "now" (per-category retention age overrides, global age as
-		// fallback) -- this worker only owns when the sweep runs, not the
-		// per-category cutoff math.
-		mediaDeleted, err := w.orphanedMedia.DeleteOrphanedOlderThan(ctx, time.Now(), w.batch)
-		if err != nil {
-			w.logger.Warn("orphaned media storage retention sweep failed", zap.Error(err))
-		} else if mediaDeleted > 0 {
-			w.logger.Info("orphaned media storage retention sweep complete", zap.Int("deleted", mediaDeleted))
-		}
-	}
-	if w.hardMedia != nil && w.hardMediaMaxAge > 0 {
-		// "Hard" mode: purges blob bytes for documents/photos older than the
-		// effective per-category age (falling back to hardMediaMaxAge)
-		// regardless of whether a live reference remains -- the store is
-		// required to keep the document/photo metadata row intact, only
-		// removing file_blobs rows/bytes, so a message still renders its
-		// media placeholder (LOCATION_INVALID on download) instead of
-		// breaking outright.
-		hardDeleted, err := w.hardMedia.DeleteBlobBytesForMediaOlderThan(ctx, time.Now(), w.batch)
-		if err != nil {
-			w.logger.Warn("hard media storage retention sweep failed", zap.Error(err))
-		} else if hardDeleted > 0 {
-			w.logger.Info("hard media storage retention sweep complete", zap.Int("deleted", hardDeleted))
-		}
-	}
-	if w.eviction != nil && w.evictionEnabled {
-		evicted, err := w.eviction.EvictOldestMediaOverBudget(ctx, w.batch)
-		if err != nil {
-			w.logger.Warn("active storage eviction sweep failed", zap.Error(err))
-		} else if evicted > 0 {
-			w.logger.Info("active storage eviction sweep complete", zap.Int("evicted", evicted))
-		}
-	}
 }
 
 func (w *RetentionWorker) runOutboxPoisonOnce(ctx context.Context) {

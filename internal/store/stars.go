@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"time"
 
 	"telesrv/internal/domain"
 )
@@ -48,13 +47,6 @@ type PaidMessageChargeStore interface {
 // StarsPurchaseStore owns fiat self-topup, friend-gift and giveaway-launch
 // aggregates. Successful settlement commits the affected ledger/message box
 // atomically; exact form retries return the original receipt.
-//
-// No implementation exists yet -- the fiat Stars checkout flow (invoice
-// forms, provider payment, the bilateral gift receipt) is a separate,
-// not-yet-ported feature. app/stars.Service works fine without one: every
-// method that needs it checks for nil and returns
-// domain.ErrStarsPurchaseFormInvalid, so the base ledger (grant/credit/debit/
-// history) is fully usable on its own in the meantime.
 type StarsPurchaseStore interface {
 	IssueStarsPurchaseForm(context.Context, domain.StarsPurchaseForm) (domain.StarsPurchaseForm, error)
 	PurchaseStars(context.Context, domain.StarsPurchaseRequest) (domain.StarsPurchaseResult, error)

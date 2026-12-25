@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/owpengram/owpengram-td/clock"
+	"github.com/iamxvbaba/td/clock"
 	"go.uber.org/zap"
 
 	simbindapp "telesrv/internal/app/simbind"

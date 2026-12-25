@@ -14,16 +14,10 @@ import (
 	"telesrv/internal/store/postgres/sqlcgen"
 )
 
-// BroadcastStore persists system broadcast campaigns (see
-// deploy/migrations/20260714003131_system_broadcasts.up.sql, extended by
-// deploy/migrations/20260901000024_broadcast_lease_delivery_and_entities.up.sql
-// with entities, incremental "all"-mode materialization and lease-based
-// delivery claims).
 type BroadcastStore struct {
 	db sqlcgen.DBTX
 }
 
-// NewBroadcastStore builds the store on a pgx pool or transaction.
 func NewBroadcastStore(db sqlcgen.DBTX) *BroadcastStore {
 	return &BroadcastStore{db: db}
 }
@@ -36,8 +30,6 @@ WHERE NOT is_bot
   AND deleted_at IS NULL
   AND id <> ALL($1::bigint[])`
 
-// PreviewBroadcastRecipients counts (and, for "selected", validates) the
-// intended recipient set without creating anything.
 func (s *BroadcastStore) PreviewBroadcastRecipients(ctx context.Context, mode domain.BroadcastTargetMode, selectedUserIDs []int64) (int64, error) {
 	switch mode {
 	case domain.BroadcastTargetAll:
@@ -76,14 +68,6 @@ WHERE id = ANY($1::bigint[])
 	return count, nil
 }
 
-// CreateBroadcast inserts the broadcast row. For "all" mode it only
-// snapshots the current max eligible user id and target count -- recipient
-// rows are inserted incrementally by MaterializeBroadcastRecipients, not
-// here. For "selected" mode, whose recipient list is already bounded by
-// domain.MaxBroadcastSelectedRecipients, every recipient row is inserted in
-// the same transaction as the broadcast itself, deduplicating via
-// ON CONFLICT DO NOTHING against the (broadcast_id, user_id) unique
-// constraint (a hand-built selected list could otherwise carry a repeat).
 func (s *BroadcastStore) CreateBroadcast(ctx context.Context, message string, entities []domain.MessageEntity, mode domain.BroadcastTargetMode, selectedUserIDs []int64, createdBy string) (domain.Broadcast, error) {
 	entitiesJSON, err := encodeMessageEntities(entities)
 	if err != nil {
@@ -109,7 +93,7 @@ INSERT INTO broadcasts (
 RETURNING `+broadcastColumns,
 				message, string(entitiesJSON), maxUserID, count, createdBy,
 			)
-			if err := scanBroadcastRow(row, &out); err != nil {
+			if err := scanBroadcast(row, &out); err != nil {
 				return fmt.Errorf("insert all-user broadcast: %w", err)
 			}
 		case domain.BroadcastTargetSelected:
@@ -125,14 +109,13 @@ INSERT INTO broadcasts (
 RETURNING `+broadcastColumns,
 				message, string(entitiesJSON), count, createdBy,
 			)
-			if err := scanBroadcastRow(row, &out); err != nil {
+			if err := scanBroadcast(row, &out); err != nil {
 				return fmt.Errorf("insert selected broadcast: %w", err)
 			}
 			if _, err := tx.Exec(ctx, `
 INSERT INTO broadcast_recipients (broadcast_id, user_id)
 SELECT $1, user_id
-FROM unnest($2::bigint[]) AS selected(user_id)
-ON CONFLICT (broadcast_id, user_id) DO NOTHING`, out.ID, selectedUserIDs); err != nil {
+FROM unnest($2::bigint[]) AS selected(user_id)`, out.ID, selectedUserIDs); err != nil {
 				return fmt.Errorf("insert selected broadcast recipients: %w", err)
 			}
 		default:
@@ -146,10 +129,8 @@ ON CONFLICT (broadcast_id, user_id) DO NOTHING`, out.ID, selectedUserIDs); err !
 	return out, nil
 }
 
-// MaterializeBroadcastRecipients advances one all-user campaign with a
-// single bounded keyset INSERT, picking whichever "all"-mode campaign still
-// has enumeration left (oldest first) under FOR UPDATE SKIP LOCKED, so
-// concurrent worker cycles never step on each other's progress.
+// MaterializeBroadcastRecipients advances one all-user campaign with a single
+// bounded keyset INSERT. Account ids never cross the Go boundary.
 func (s *BroadcastStore) MaterializeBroadcastRecipients(ctx context.Context, limit int) (int, error) {
 	if limit <= 0 || limit > 1000 {
 		limit = 100
@@ -208,9 +189,6 @@ SELECT count(*)::int FROM materialized`, domain.SystemUserIDs(), limit).Scan(&in
 	return inserted, nil
 }
 
-// ClaimBroadcastRecipients atomically leases up to limit eligible rows
-// (pending, or processing under an expired lease) to leaseToken, joining
-// each claim with its broadcast's message and entities.
 func (s *BroadcastStore) ClaimBroadcastRecipients(ctx context.Context, leaseToken string, limit int, lease time.Duration) ([]store.BroadcastRecipientClaim, error) {
 	if strings.TrimSpace(leaseToken) == "" || len(leaseToken) > 64 {
 		return nil, domain.ErrBroadcastInvalid
@@ -242,9 +220,8 @@ WITH candidates AS (
   WHERE r.id = c.id
   RETURNING r.id, r.broadcast_id, r.user_id, r.attempts
 )
-SELECT c.id, c.broadcast_id, c.user_id, c.attempts, b.message, b.entities::text
+SELECT c.id, c.broadcast_id, c.user_id, c.attempts
 FROM claimed c
-JOIN broadcasts b ON b.id = c.broadcast_id
 ORDER BY c.id`, limit, leaseToken, leaseSeconds)
 	if err != nil {
 		return nil, fmt.Errorf("claim broadcast recipients: %w", err)
@@ -253,16 +230,10 @@ ORDER BY c.id`, limit, leaseToken, leaseSeconds)
 	out := make([]store.BroadcastRecipientClaim, 0, limit)
 	for rows.Next() {
 		var item store.BroadcastRecipientClaim
-		var entitiesJSON string
 		item.LeaseToken = leaseToken
-		if err := rows.Scan(&item.RecipientID, &item.BroadcastID, &item.UserID, &item.Attempts, &item.Message, &entitiesJSON); err != nil {
+		if err := rows.Scan(&item.RecipientID, &item.BroadcastID, &item.UserID, &item.Attempts); err != nil {
 			return nil, fmt.Errorf("scan broadcast recipient claim: %w", err)
 		}
-		entities, err := decodeMessageEntities(entitiesJSON)
-		if err != nil {
-			return nil, fmt.Errorf("decode broadcast recipient claim entities: %w", err)
-		}
-		item.Entities = entities
 		out = append(out, item)
 	}
 	if err := rows.Err(); err != nil {
@@ -271,34 +242,6 @@ ORDER BY c.id`, limit, leaseToken, leaseSeconds)
 	return out, nil
 }
 
-// CompleteBroadcastRecipient closes a claimed row as delivered and advances
-// its broadcast's sent_count in the same transaction.
-func (s *BroadcastStore) CompleteBroadcastRecipient(ctx context.Context, claim store.BroadcastRecipientClaim, privateMessageID int64, messageBoxID int, pts int) error {
-	return withTx(ctx, s.db, "complete broadcast recipient", func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `
-UPDATE broadcast_recipients
-SET status = 'sent', lease_token = '', lease_until = NULL,
-    last_error = '', private_message_id = $3, message_box_id = $4,
-    pts = $5, sent_at = now(), updated_at = now()
-WHERE id = $1 AND status = 'processing' AND lease_token = $2`,
-			claim.RecipientID, claim.LeaseToken, privateMessageID, messageBoxID, pts)
-		if err != nil {
-			return fmt.Errorf("complete broadcast recipient: %w", err)
-		}
-		if tag.RowsAffected() != 1 {
-			return domain.ErrBroadcastLeaseLost
-		}
-		if _, err := tx.Exec(ctx, `
-UPDATE broadcasts SET sent_count = sent_count + 1 WHERE id = $1`, claim.BroadcastID); err != nil {
-			return fmt.Errorf("advance broadcast sent count: %w", err)
-		}
-		return nil
-	})
-}
-
-// ReleaseBroadcastRecipient returns a claimed row to 'pending' with backoff,
-// or to the terminal 'failed' once domain.MaxBroadcastRecipientAttempts is
-// reached, advancing failed_count in that terminal case.
 func (s *BroadcastStore) ReleaseBroadcastRecipient(ctx context.Context, claim store.BroadcastRecipientClaim, cause string) error {
 	if len(cause) > 500 {
 		cause = cause[:500]
@@ -334,7 +277,7 @@ const broadcastColumns = `
 id, message, entities::text, target_mode, target_count, materialized_count,
 sent_count, failed_count, enumeration_done, created_by, created_at`
 
-func scanBroadcastRow(row interface{ Scan(...any) error }, item *domain.Broadcast) error {
+func scanBroadcast(row interface{ Scan(...any) error }, item *domain.Broadcast) error {
 	var entitiesJSON string
 	if err := row.Scan(&item.ID, &item.Message, &entitiesJSON, &item.TargetMode, &item.TargetCount, &item.MaterializedCount,
 		&item.SentCount, &item.FailedCount, &item.EnumerationDone, &item.CreatedBy, &item.CreatedAt); err != nil {
@@ -348,7 +291,6 @@ func scanBroadcastRow(row interface{ Scan(...any) error }, item *domain.Broadcas
 	return nil
 }
 
-// ListBroadcasts pages broadcasts newest-first.
 func (s *BroadcastStore) ListBroadcasts(ctx context.Context, beforeID int64, limit int) ([]domain.Broadcast, bool, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
@@ -365,7 +307,7 @@ LIMIT $2`, beforeID, limit+1)
 	out := make([]domain.Broadcast, 0, limit+1)
 	for rows.Next() {
 		var item domain.Broadcast
-		if err := scanBroadcastRow(rows, &item); err != nil {
+		if err := scanBroadcast(rows, &item); err != nil {
 			return nil, false, fmt.Errorf("scan broadcast: %w", err)
 		}
 		out = append(out, item)
@@ -378,19 +320,4 @@ LIMIT $2`, beforeID, limit+1)
 		out = out[:limit]
 	}
 	return out, hasMore, nil
-}
-
-// BroadcastByID returns one broadcast.
-func (s *BroadcastStore) BroadcastByID(ctx context.Context, id int64) (domain.Broadcast, bool, error) {
-	var item domain.Broadcast
-	err := scanBroadcastRow(s.db.QueryRow(ctx, `SELECT `+broadcastColumns+`
-FROM broadcasts
-WHERE id = $1`, id), &item)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return domain.Broadcast{}, false, nil
-		}
-		return domain.Broadcast{}, false, fmt.Errorf("get broadcast: %w", err)
-	}
-	return item, true, nil
 }

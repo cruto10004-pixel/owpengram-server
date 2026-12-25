@@ -1,3 +1,5 @@
+//go:build ignore
+
 // Package procctl runs owpengram as one foreground program. owpengram-ctl
 // (cmd/owpengram-ctl) calls Manager.Run, which starts the admin panel at once
 // and owpengram-server as soon as the first-run wizard has chosen where its

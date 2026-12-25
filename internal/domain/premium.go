@@ -3,6 +3,7 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -40,7 +41,9 @@ type PremiumEntitlementSource string
 const (
 	PremiumEntitlementPurchase PremiumEntitlementSource = "purchase"
 	PremiumEntitlementGift     PremiumEntitlementSource = "gift"
+	PremiumEntitlementGiftCode PremiumEntitlementSource = "gift_code"
 	PremiumEntitlementAdmin    PremiumEntitlementSource = "admin"
+	PremiumEntitlementPromo    PremiumEntitlementSource = "promo"
 )
 
 type PremiumEntitlementStatus string
@@ -55,32 +58,71 @@ const (
 type PremiumPaymentStatus string
 
 const (
-	PremiumPaymentPending  PremiumPaymentStatus = "pending"
-	PremiumPaymentPaid     PremiumPaymentStatus = "paid"
-	PremiumPaymentExpired  PremiumPaymentStatus = "expired"
-	PremiumPaymentRefunded PremiumPaymentStatus = "refunded"
+	PremiumPaymentPending    PremiumPaymentStatus = "pending"
+	PremiumPaymentProcessing PremiumPaymentStatus = "processing"
+	PremiumPaymentPaid       PremiumPaymentStatus = "paid"
+	PremiumPaymentFailed     PremiumPaymentStatus = "failed"
+	PremiumPaymentRefunded   PremiumPaymentStatus = "refunded"
+	PremiumPaymentExpired    PremiumPaymentStatus = "expired"
 )
 
 // PremiumPlan is the authoritative server-side price and duration snapshot.
 // Version is copied into every payment intent, so a catalog edit can never
 // change the amount or duration of an already issued form.
 type PremiumPlan struct {
-	Months       int
-	DurationDays int
-	AmountStars  int64
-	Enabled      bool
-	SortOrder    int
-	Label        string
-	ManagedBy    string
-	Version      int64
-	UpdatedAt    int
+	Months        int
+	DurationDays  int
+	AmountStars   int64
+	FiatCurrency  string
+	FiatAmount    int64
+	StoreProduct  string
+	StoreQuantity int
+	Enabled       bool
+	SortOrder     int
+	Label         string
+	ManagedBy     string
+	Version       int64
+	UpdatedAt     int
 }
 
 func (p PremiumPlan) Valid() bool {
+	currency := p.EffectiveFiatCurrency()
+	fiatAmount := p.EffectiveFiatAmount()
 	return p.Months > 0 && p.Months <= MaxPremiumPlanMonths &&
 		p.DurationDays > 0 && p.DurationDays <= MaxPremiumPlanDurationDays &&
 		p.AmountStars > 0 && p.AmountStars <= MaxPremiumPlanAmountStars &&
-		p.Version > 0 && p.Label != ""
+		p.Version > 0 && p.Label != "" && validPremiumCurrency(currency) &&
+		fiatAmount > 0 && fiatAmount <= MaxPremiumPlanAmountStars &&
+		len(p.StoreProduct) <= 256 && p.StoreQuantity >= 0 &&
+		((p.StoreProduct == "" && p.StoreQuantity == 0) ||
+			(p.StoreProduct != "" && p.StoreQuantity > 0))
+}
+
+func (p PremiumPlan) EffectiveFiatCurrency() string {
+	currency := strings.ToUpper(strings.TrimSpace(p.FiatCurrency))
+	if currency == "" {
+		return PremiumDefaultFiatCurrency
+	}
+	return currency
+}
+
+func (p PremiumPlan) EffectiveFiatAmount() int64 {
+	if p.FiatAmount <= 0 {
+		return p.AmountStars
+	}
+	return p.FiatAmount
+}
+
+func validPremiumCurrency(currency string) bool {
+	if len(currency) != 3 {
+		return false
+	}
+	for _, r := range currency {
+		if r < 'A' || r > 'Z' {
+			return false
+		}
+	}
+	return true
 }
 
 const (
@@ -96,22 +138,36 @@ type PremiumPlanUpsertRequest struct {
 	Months          int
 	DurationDays    int
 	AmountStars     int64
+	FiatCurrency    string
+	FiatAmount      int64
+	StoreProduct    string
+	StoreQuantity   int
 	Enabled         bool
 	SortOrder       int
 	Label           string
 	ExpectedVersion int64
+	ActorUserID     int64
+	Date            int
+	Reason          string
+	CommandKey      string
 }
 
 func (r PremiumPlanUpsertRequest) Valid() bool {
 	return PremiumPlan{
-		Months:       r.Months,
-		DurationDays: r.DurationDays,
-		AmountStars:  r.AmountStars,
-		Enabled:      r.Enabled,
-		SortOrder:    r.SortOrder,
-		Label:        r.Label,
-		Version:      1,
-	}.Valid() && r.ExpectedVersion >= 0
+		Months:        r.Months,
+		DurationDays:  r.DurationDays,
+		AmountStars:   r.AmountStars,
+		FiatCurrency:  r.FiatCurrency,
+		FiatAmount:    r.FiatAmount,
+		StoreProduct:  r.StoreProduct,
+		StoreQuantity: r.StoreQuantity,
+		Enabled:       r.Enabled,
+		SortOrder:     r.SortOrder,
+		Label:         r.Label,
+		Version:       1,
+	}.Valid() &&
+		r.ExpectedVersion >= 0 && r.ActorUserID > 0 && r.Date > 0 &&
+		r.CommandKey != "" && len(r.CommandKey) <= 256 && len(r.Reason) <= 1024
 }
 
 type PremiumGiftMessage struct {
@@ -120,28 +176,21 @@ type PremiumGiftMessage struct {
 }
 
 func (m PremiumGiftMessage) Valid() bool {
-	return validGiftMessage(m.Text, m.Entities, MaxPremiumGiftMessageRunes, MaxPremiumGiftMessageEntities)
-}
-
-// validGiftMessage backs both PremiumGiftMessage.Valid and
-// StarGiftMessage.Valid: a short formatted note attached to a gift, in the
-// same restricted formatting subset Telegram's gift surfaces accept.
-func validGiftMessage(text string, entities []MessageEntity, maxRunes, maxEntities int) bool {
-	if !utf8.ValidString(text) ||
-		len([]rune(text)) > maxRunes ||
-		len(entities) > maxEntities {
+	if !utf8.ValidString(m.Text) ||
+		len([]rune(m.Text)) > MaxPremiumGiftMessageRunes ||
+		len(m.Entities) > MaxPremiumGiftMessageEntities {
 		return false
 	}
-	encoded := utf16.Encode([]rune(text))
+	encoded := utf16.Encode([]rune(m.Text))
 	units := len(encoded)
 	boundaries := make([]bool, units+1)
 	boundaries[0] = true
 	position := 0
-	for _, r := range text {
+	for _, r := range m.Text {
 		position += len(utf16.Encode([]rune{r}))
 		boundaries[position] = true
 	}
-	for _, entity := range entities {
+	for _, entity := range m.Entities {
 		if !PremiumGiftEntityTypeAllowed(entity.Type) {
 			return false
 		}
@@ -158,7 +207,8 @@ func validGiftMessage(text string, entities []MessageEntity, maxRunes, maxEntiti
 }
 
 // PremiumGiftEntityTypeAllowed mirrors the formatted-text subset accepted by
-// Telegram's gift surfaces (giftPremiumSubscription, sendStarGift).
+// Telegram's giftPremiumSubscription surface. Keeping it in the domain model
+// makes MTProto, Bot API and persisted invoice validation identical.
 func PremiumGiftEntityTypeAllowed(entityType MessageEntityType) bool {
 	switch entityType {
 	case MessageEntityBold, MessageEntityItalic, MessageEntityUnderline,
@@ -169,18 +219,22 @@ func PremiumGiftEntityTypeAllowed(entityType MessageEntityType) bool {
 	}
 }
 
-// PremiumInvoice is the resolved, server-priced checkout snapshot for a
-// purchase or gift; it never trusts a price supplied by the client.
+// PremiumInvoice is persisted as message media for invoices sent by
+// @premiumbot. It contains no client-controlled price.
 type PremiumInvoice struct {
-	Kind            PremiumPurchaseKind
-	RecipientUserID int64
-	Months          int
-	DurationDays    int
-	AmountStars     int64
-	PlanVersion     int64
-	Title           string
-	Description     string
-	Message         PremiumGiftMessage
+	Kind            PremiumPurchaseKind `json:"kind"`
+	RecipientUserID int64               `json:"recipient_user_id,omitempty"`
+	Months          int                 `json:"months"`
+	DurationDays    int                 `json:"duration_days"`
+	AmountStars     int64               `json:"amount_stars"`
+	PaymentCurrency string              `json:"payment_currency,omitempty"`
+	PaymentAmount   int64               `json:"payment_amount,omitempty"`
+	DebitStars      bool                `json:"debit_stars,omitempty"`
+	PlanVersion     int64               `json:"plan_version"`
+	Title           string              `json:"title"`
+	Description     string              `json:"description"`
+	StartParam      string              `json:"start_param,omitempty"`
+	Message         PremiumGiftMessage  `json:"message,omitempty"`
 }
 
 func (i PremiumInvoice) Valid() bool {
@@ -196,7 +250,29 @@ func (i PremiumInvoice) Valid() bool {
 	return i.Months > 0 && i.Months <= MaxPremiumPlanMonths &&
 		i.DurationDays > 0 && i.DurationDays <= MaxPremiumPlanDurationDays &&
 		i.AmountStars > 0 && i.AmountStars <= MaxPremiumPlanAmountStars &&
-		i.PlanVersion > 0 && i.Title != "" && i.Description != "" && i.Message.Valid()
+		i.PlanVersion > 0 && i.Title != "" && i.Description != "" &&
+		validPremiumCurrency(i.EffectivePaymentCurrency()) &&
+		i.EffectivePaymentAmount() > 0 &&
+		i.EffectivePaymentAmount() <= MaxPremiumPlanAmountStars &&
+		i.Message.Valid()
+}
+
+func (i PremiumInvoice) EffectivePaymentCurrency() string {
+	if currency := strings.ToUpper(strings.TrimSpace(i.PaymentCurrency)); currency != "" {
+		return currency
+	}
+	return PremiumCurrencyStars
+}
+
+func (i PremiumInvoice) EffectivePaymentAmount() int64 {
+	if i.PaymentAmount > 0 {
+		return i.PaymentAmount
+	}
+	return i.AmountStars
+}
+
+func (i PremiumInvoice) EffectiveDebitStars() bool {
+	return i.PaymentCurrency == "" || i.EffectivePaymentCurrency() == PremiumCurrencyStars || i.DebitStars
 }
 
 type PremiumPaymentForm struct {
@@ -208,6 +284,9 @@ type PremiumPaymentForm struct {
 	Months          int
 	DurationDays    int
 	AmountStars     int64
+	PaymentCurrency string
+	PaymentAmount   int64
+	DebitStars      bool
 	PlanVersion     int64
 	Message         PremiumGiftMessage
 	IssuedAt        int
@@ -222,7 +301,9 @@ func (f PremiumPaymentForm) Valid() bool {
 		f.Months <= 0 || f.Months > MaxPremiumPlanMonths ||
 		f.DurationDays <= 0 || f.DurationDays > MaxPremiumPlanDurationDays ||
 		f.AmountStars <= 0 || f.AmountStars > MaxPremiumPlanAmountStars ||
-		f.PlanVersion <= 0 || !f.Message.Valid() {
+		f.PlanVersion <= 0 || !validPremiumCurrency(f.EffectivePaymentCurrency()) ||
+		f.EffectivePaymentAmount() <= 0 ||
+		f.EffectivePaymentAmount() > MaxPremiumPlanAmountStars || !f.Message.Valid() {
 		return false
 	}
 	switch f.Kind {
@@ -235,15 +316,37 @@ func (f PremiumPaymentForm) Valid() bool {
 	}
 }
 
+func (f PremiumPaymentForm) EffectivePaymentCurrency() string {
+	if currency := strings.ToUpper(strings.TrimSpace(f.PaymentCurrency)); currency != "" {
+		return currency
+	}
+	return PremiumCurrencyStars
+}
+
+func (f PremiumPaymentForm) EffectivePaymentAmount() int64 {
+	if f.PaymentAmount > 0 {
+		return f.PaymentAmount
+	}
+	return f.AmountStars
+}
+
+func (f PremiumPaymentForm) EffectiveDebitStars() bool {
+	return f.PaymentCurrency == "" || f.EffectivePaymentCurrency() == PremiumCurrencyStars || f.DebitStars
+}
+
 type PremiumPurchaseRequest struct {
-	BuyerUserID     int64
-	FormID          int64
-	Kind            PremiumPurchaseKind
-	RecipientUserID int64
-	Months          int
-	PlanVersion     int64
-	Message         PremiumGiftMessage
-	Date            int
+	BuyerUserID      int64
+	FormID           int64
+	Kind             PremiumPurchaseKind
+	RecipientUserID  int64
+	Months           int
+	PlanVersion      int64
+	Message          PremiumGiftMessage
+	Date             int
+	CommandKey       string
+	OriginAuthKeyID  [8]byte
+	OriginSessionID  int64
+	RecipientBlocked bool
 }
 
 type PremiumEntitlement struct {
@@ -274,6 +377,9 @@ type PremiumPaymentIntent struct {
 	Months             int                  `json:"months"`
 	DurationDays       int                  `json:"duration_days"`
 	AmountStars        int64                `json:"amount_stars"`
+	Currency           string               `json:"currency"`
+	PaymentAmount      int64                `json:"payment_amount"`
+	DebitStars         bool                 `json:"debit_stars"`
 	PlanVersion        int64                `json:"plan_version"`
 	Message            PremiumGiftMessage   `json:"message"`
 	Status             PremiumPaymentStatus `json:"status"`
@@ -282,6 +388,8 @@ type PremiumPaymentIntent struct {
 	PaidAt             int                  `json:"paid_at,omitempty"`
 	RefundedAt         int                  `json:"refunded_at,omitempty"`
 	StarsTransactionID int64                `json:"stars_transaction_id,omitempty"`
+	SenderMessageID    int                  `json:"sender_message_id,omitempty"`
+	RecipientMessageID int                  `json:"recipient_message_id,omitempty"`
 	CreatedAt          int                  `json:"created_at"`
 	UpdatedAt          int                  `json:"updated_at"`
 }
@@ -297,17 +405,35 @@ type PremiumPurchaseResult struct {
 	Entitlement PremiumEntitlement
 	User        User
 	Balance     StarsBalance
+	Send        SendPrivateTextResult
 	Duplicate   bool
 }
 
-// PremiumRefundRequest reverses a paid, Stars-denominated purchase: the
-// buyer's Stars are credited back and the recipient's entitlement is marked
-// refunded. Reason is stored on the entitlement and shown in the buyer's
-// Stars transaction history.
+type PremiumAdminGrantRequest struct {
+	UserID       int64
+	ActorUserID  int64
+	Months       int
+	DurationDays int
+	Date         int
+	Reason       string
+	CommandKey   string
+}
+
+type PremiumAdminRevokeRequest struct {
+	UserID        int64
+	ActorUserID   int64
+	EntitlementID int64
+	Date          int
+	Reason        string
+	CommandKey    string
+}
+
 type PremiumRefundRequest struct {
 	PaymentIntentID int64
+	ActorUserID     int64
 	Date            int
 	Reason          string
+	CommandKey      string
 }
 
 // PremiumSubscriptionActiveError prevents the single-recipient Premium gift
@@ -336,6 +462,7 @@ var (
 	ErrPremiumInvoiceAlreadyPaid  = errors.New("premium: invoice already paid")
 	ErrPremiumPaymentNotFound     = errors.New("premium: payment not found")
 	ErrPremiumAlreadyRefunded     = errors.New("premium: payment already refunded")
+	ErrPremiumExternalRefund      = errors.New("premium: external payment must be refunded by its provider")
 )
 
 func PremiumPurchaseDescription(kind PremiumPurchaseKind, months int, recipientID int64) string {

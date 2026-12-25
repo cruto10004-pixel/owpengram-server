@@ -380,9 +380,7 @@ last_sale_date=$2,updated_at=now() WHERE gift_id=$1`, gift.ID, req.Date); err !=
 		return domain.StarGift{}, domain.SavedStarGift{}, domain.StarsBalance{}, err
 	}
 	charge := gift.Stars + upgradePrice
-	balance, err := s.debitLifecycleAmount(ctx, tx, req.BuyerUserID,
-		domain.StarGiftAmount{Currency: domain.StarGiftCurrencyStars, Amount: charge}, domain.StarsReasonGift,
-		req.To, req.Date, "Star gift")
+	balance, err := s.debitStarGiftPurchase(ctx, tx, req, charge)
 	if err != nil {
 		return domain.StarGift{}, domain.SavedStarGift{}, domain.StarsBalance{}, err
 	}
@@ -397,7 +395,7 @@ last_sale_date=$2,updated_at=now() WHERE gift_id=$1`, gift.ID, req.Date); err !=
 		convertStars = 0
 	}
 	saved := domain.SavedStarGift{Owner: req.To, FromUserID: req.BuyerUserID, GiftID: gift.ID, RevisionID: gift.RevisionID,
-		Date: req.Date, NameHidden: req.HideName, ConvertStars: gift.ConvertStars, PrepaidUpgradeStars: upgradePrice,
+		Date: req.Date, NameHidden: req.HideName, ConvertStars: convertStars, PrepaidUpgradeStars: upgradePrice,
 		PrepaidUpgradeHash: prepayHash, Message: req.Message,
 		MessageEntities: append([]domain.MessageEntity(nil), req.MessageEntities...), Unsaved: req.RecipientUnsaved}
 	return gift, saved, balance, nil

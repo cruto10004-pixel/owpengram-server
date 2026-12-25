@@ -33,9 +33,6 @@ func reserveUserPts(ctx context.Context, db sqlcgen.DBTX, userID int64, count in
 	if userID == 0 {
 		return 0, fmt.Errorf("user pts: missing user id")
 	}
-	// Single upsert instead of ensure-insert-then-update: this runs on every
-	// message send/update event, and the ensure step was a no-op round trip
-	// for every user past their first-ever pts allocation.
 	var pts int
 	if err := db.QueryRow(ctx, `
 INSERT INTO user_update_watermarks (user_id, contiguous_pts)

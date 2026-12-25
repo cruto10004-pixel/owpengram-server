@@ -1,8 +1,8 @@
+// Adapted from owpengram-server dev@55c3e84 under Apache-2.0; see NOTICE.md.
 package giftpack
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -21,7 +21,7 @@ type Preparer interface {
 // *stargifts.Service satisfies it as-is.
 type Service interface {
 	Preparer
-	Catalog(ctx context.Context) ([]domain.StarGift, error)
+	CatalogAll(ctx context.Context) ([]domain.StarGift, error)
 	CreateCatalogBundle(ctx context.Context, write domain.StarGiftCatalogBundleWrite) (domain.StarGiftCatalogBundleResult, error)
 }
 
@@ -30,22 +30,19 @@ type ImportOptions struct {
 	// DryRun stops just short of CreateCatalogBundle: every asset is still
 	// resolved and PrepareAnimation'd (so a bad file is still caught), and
 	// lifecycle validation still runs, but nothing is written to the store.
-	DryRun bool
+	DryRun    bool
+	Actor     string
+	CommandID string
 	// Now overrides the clock (tests only); defaults to time.Now.
 	Now func() time.Time
-	// Only restricts the import to these gift titles. Empty imports the
-	// whole pack; a title that isn't in the manifest is reported as
-	// "not_found" rather than silently doing nothing, so an operator who
-	// picked a gift from a stale preview finds out.
-	Only []string
 }
 
 // GiftImportOutcome reports what happened to one gift in the pack.
 type GiftImportOutcome struct {
 	Title  string `json:"title"`
-	Status string `json:"status"` // "created" | "would_create" | "skipped" | "failed"
+	Status string `json:"status"` // created | would_create | skipped | failed | not_attempted
 	Error  string `json:"error,omitempty"`
-	GiftID int64  `json:"gift_id,omitempty"`
+	GiftID string `json:"gift_id,omitempty"`
 }
 
 // ImportResult is the full outcome of one Import call, one entry per gift in
@@ -55,115 +52,92 @@ type ImportResult struct {
 	Gifts    []GiftImportOutcome `json:"gifts"`
 }
 
-// Import publishes every gift in manifest that isn't already present (by
-// title -- the same idempotency check the deleted internal/seed/giftdemo
-// used) through svc.CreateCatalogBundle. A gift whose manifest is malformed
-// or whose animation fails validation is reported as "failed" and does not
-// stop the rest of the pack from importing.
+// Import prevalidates the whole pack, then publishes each new gift with its
+// collectible pool atomically. A failed write stops the import; a new command
+// may resume it because already published titles are reported as skipped.
 func Import(ctx context.Context, svc Service, manifest Manifest, assets AssetResolver, opts ImportOptions) (ImportResult, error) {
 	now := time.Now
 	if opts.Now != nil {
 		now = opts.Now
 	}
-	existing, err := svc.Catalog(ctx)
+	at := int(now().Unix())
+	existing, err := svc.CatalogAll(ctx)
 	if err != nil {
 		return ImportResult{}, fmt.Errorf("read existing catalog: %w", err)
 	}
 	existingTitles := make(map[string]bool, len(existing))
 	for _, g := range existing {
-		existingTitles[g.Title] = true
-	}
-
-	var only map[string]bool
-	if len(opts.Only) > 0 {
-		only = make(map[string]bool, len(opts.Only))
-		for _, title := range opts.Only {
-			only[title] = true
-		}
+		existingTitles[strings.ToLower(strings.TrimSpace(g.Title))] = true
 	}
 
 	result := ImportResult{PackName: manifest.PackName}
-	for _, spec := range manifest.Gifts {
-		if only != nil && !only[spec.Title] {
-			continue
-		}
-		delete(only, spec.Title)
+	type preparedGift struct {
+		bundle domain.StarGiftCatalogBundleWrite
+		skip   bool
+	}
+	prepared := make([]preparedGift, len(manifest.Gifts))
+	// Validate every gift and asset before the first database write. A malformed
+	// later entry cannot leave an earlier entry published.
+	for i, spec := range manifest.Gifts {
 		outcome := GiftImportOutcome{Title: spec.Title}
-		if existingTitles[spec.Title] {
-			outcome.Status = "skipped"
-			result.Gifts = append(result.Gifts, outcome)
-			continue
-		}
 		bundle, err := buildBundle(svc, spec, assets)
 		if err != nil {
-			outcome.Status, outcome.Error = "failed", err.Error()
-			result.Gifts = append(result.Gifts, outcome)
-			continue
+			return ImportResult{}, fmt.Errorf("gift %q: %w", spec.Title, err)
 		}
-		bundle.Catalog.NormalizeLifecycleAuthoring(int(now().Unix()))
-		if err := bundle.Catalog.ValidateLifecycleAuthoring(int(now().Unix())); err != nil {
-			outcome.Status, outcome.Error = "failed", err.Error()
-			result.Gifts = append(result.Gifts, outcome)
-			continue
+		if bundle.Catalog.Animation.Width != 512 || bundle.Catalog.Animation.Height != 512 ||
+			len(bundle.Catalog.Animation.TGS) == 0 || len(bundle.Catalog.Animation.SHA256) != 32 {
+			return ImportResult{}, fmt.Errorf("gift %q: invalid base animation", spec.Title)
 		}
-		if opts.DryRun {
-			outcome.Status = "would_create"
-			result.Gifts = append(result.Gifts, outcome)
-			continue
+		if err := bundle.Catalog.ValidateLifecycleAuthoring(at); err != nil {
+			return ImportResult{}, fmt.Errorf("gift %q: %w", spec.Title, err)
 		}
-		created, err := createWithFreeSlugPrefix(ctx, svc, bundle)
-		if err != nil {
-			outcome.Status, outcome.Error = "failed", err.Error()
-			result.Gifts = append(result.Gifts, outcome)
-			continue
-		}
-		outcome.Status, outcome.GiftID = "created", created.Catalog.Gift.ID
-		result.Gifts = append(result.Gifts, outcome)
-	}
-	for _, title := range opts.Only {
-		if only[title] {
-			result.Gifts = append(result.Gifts, GiftImportOutcome{Title: title, Status: "not_found",
-				Error: "this pack has no gift with that title"})
-			delete(only, title)
-		}
-	}
-	return result, nil
-}
-
-// maxSlugPrefixAttempts bounds how many "-N" suffixes Import tries before
-// giving up on a gift whose slug prefix keeps colliding.
-const maxSlugPrefixAttempts = 50
-
-// createWithFreeSlugPrefix publishes bundle, moving its collectible slug
-// prefix to "<prefix>-2", "<prefix>-3", ... while another gift already owns
-// it. Re-importing a pack after disabling its old gifts creates new gift
-// identities with the pack's same prefixes; reusing one would mint slugs
-// that already exist and fail every upgrade. A "-N" suffix never collides
-// with the original prefix's own slugs, since a slug's number is always the
-// part after its last hyphen.
-func createWithFreeSlugPrefix(ctx context.Context, svc Service, bundle domain.StarGiftCatalogBundleWrite) (domain.StarGiftCatalogBundleResult, error) {
-	if bundle.Collectible == nil {
-		return svc.CreateCatalogBundle(ctx, bundle)
-	}
-	base := bundle.Collectible.SlugPrefix
-	for attempt := 1; ; attempt++ {
-		prefix := base
-		if attempt > 1 {
-			suffix := "-" + strconv.Itoa(attempt)
-			if len(base)+len(suffix) > 48 {
-				prefix = strings.TrimRight(base[:48-len(suffix)], "-") + suffix
-			} else {
-				prefix = base + suffix
+		bundle.Catalog.NormalizeLifecycleAuthoring(at)
+		bundle.Catalog.Actor, bundle.Catalog.CommandID = opts.Actor, opts.CommandID
+		if bundle.Collectible != nil {
+			bundle.Collectible.Actor, bundle.Collectible.CommandID = opts.Actor, opts.CommandID
+			validation := *bundle.Collectible
+			validation.GiftID = 1
+			if err := domain.ValidateStarGiftCollectibleDraft(validation); err != nil {
+				return ImportResult{}, fmt.Errorf("gift %q: %w", spec.Title, err)
 			}
 		}
-		collectible := *bundle.Collectible
-		collectible.SlugPrefix = prefix
-		bundle.Collectible = &collectible
-		created, err := svc.CreateCatalogBundle(ctx, bundle)
-		if !errors.Is(err, domain.ErrStarGiftCollectibleSlugTaken) || attempt >= maxSlugPrefixAttempts {
-			return created, err
+		prepared[i] = preparedGift{bundle: bundle, skip: existingTitles[strings.ToLower(strings.TrimSpace(spec.Title))]}
+		if prepared[i].skip {
+			outcome.Status = "skipped"
+		} else {
+			outcome.Status = "would_create"
+		}
+		result.Gifts = append(result.Gifts, outcome)
+	}
+	newCount := 0
+	for _, item := range prepared {
+		if !item.skip {
+			newCount++
 		}
 	}
+	if len(existing)+newCount > domain.MaxStarGiftCatalogSize {
+		return ImportResult{}, fmt.Errorf("gift pack exceeds catalog capacity of %d", domain.MaxStarGiftCatalogSize)
+	}
+	if opts.DryRun {
+		return result, nil
+	}
+	for i, item := range prepared {
+		if item.skip {
+			continue
+		}
+		created, err := svc.CreateCatalogBundle(ctx, item.bundle)
+		if err != nil {
+			result.Gifts[i].Status, result.Gifts[i].Error = "failed", err.Error()
+			for j := i + 1; j < len(result.Gifts); j++ {
+				if result.Gifts[j].Status == "would_create" {
+					result.Gifts[j].Status = "not_attempted"
+				}
+			}
+			return result, fmt.Errorf("gift %q: %w", manifest.Gifts[i].Title, err)
+		}
+		result.Gifts[i].Status, result.Gifts[i].GiftID = "created", strconv.FormatInt(created.Catalog.Gift.ID, 10)
+	}
+	return result, nil
 }
 
 func buildBundle(prep Preparer, spec GiftSpec, assets AssetResolver) (domain.StarGiftCatalogBundleWrite, error) {
@@ -219,7 +193,7 @@ func buildBundle(prep Preparer, spec GiftSpec, assets AssetResolver) (domain.Sta
 		Models:       models,
 		Patterns:     patterns,
 		Backdrops:    backdrops,
-		CommandID:    "giftpack:" + spec.Title,
+		CommandID:    "giftpack-preview",
 	}
 	return bundle, nil
 }

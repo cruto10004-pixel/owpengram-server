@@ -383,13 +383,14 @@ func (s *StarGiftLifecycleStore) UniqueStarGiftValueInfo(ctx context.Context, un
 	err := s.db.QueryRow(ctx, `
 SELECT sg.gift_date, cr.stars, u.value_currency, u.value_amount, u.last_sale_date,
        COALESCE(CASE WHEN u.last_sale_currency='XTR' THEN u.last_sale_amount END,0),
-       COALESCE((SELECT MIN(l.amount) FROM star_gift_listings l JOIN unique_star_gifts lu ON lu.id=l.unique_gift_id WHERE lu.gift_id=u.gift_id AND l.currency='XTR' AND NOT l.suspended),0),
+       COALESCE((SELECT MIN(l.amount) FROM star_gift_listings l JOIN unique_star_gifts lu ON lu.id=l.unique_gift_id WHERE lu.gift_id=u.gift_id AND l.currency='XTR' AND NOT l.suspended
+          AND l.amount <= $2 * (SELECT r.stars FROM star_gift_catalog_revisions r JOIN star_gift_catalog gc ON gc.active_revision_id=r.id WHERE gc.gift_id=lu.gift_id)),0),
        COALESCE((SELECT AVG(sa.amount)::bigint FROM star_gift_sales sa JOIN unique_star_gifts su ON su.id=sa.unique_gift_id WHERE su.gift_id=u.gift_id AND sa.currency='XTR'),0),
        (SELECT COUNT(*) FROM star_gift_listings l JOIN unique_star_gifts lu ON lu.id=l.unique_gift_id WHERE lu.gift_id=u.gift_id AND NOT l.suspended)
 FROM unique_star_gifts u
 JOIN peer_star_gifts sg ON sg.id=u.source_saved_gift_id
 JOIN star_gift_catalog_revisions cr ON cr.id=sg.catalog_revision_id
-WHERE u.id=$1`, uniqueGiftID).Scan(&out.InitialSaleDate, &out.InitialSaleStars, &configuredCurrency,
+WHERE u.id=$1`, uniqueGiftID, domain.StarGiftResaleFloorMultiple).Scan(&out.InitialSaleDate, &out.InitialSaleStars, &configuredCurrency,
 		&configuredValue, &out.LastSaleDate, &out.LastSalePrice, &out.FloorPrice, &out.AveragePrice, &out.ListedCount)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.StarGiftValueInfo{}, domain.ErrStarGiftNotFound
@@ -420,29 +421,6 @@ func (s *StarGiftLifecycleStore) SetStarGiftListing(ctx context.Context, req dom
 	}
 	var uniqueID int64
 	err := withTx(ctx, s.db, "set star gift listing", func(tx pgx.Tx) error {
-		// PurchaseResaleStarGift locks star_gift_listings/unique_star_gifts
-		// (found by slug) before peer_star_gifts (found by unique_gift_id) --
-		// the reverse of the order below, since it starts from the slug a
-		// buyer sees, not the owner's ref. Racing the two in a live checkout
-		// deadlocks Postgres (ABBA on the same unique gift's two rows), which
-		// aborts one side and reads to the client as a listing/delisting that
-		// randomly fails until retried. A cheap unlocked read of which unique
-		// gift this ref names, then an advisory lock on that id *before*
-		// either row lock, serializes both paths against each other instead:
-		// only one of them ever proceeds past this point for a given gift.
-		where, args := savedStarGiftRefWhere(req.Ref)
-		var precheckUniqueID int64
-		switch err := tx.QueryRow(ctx, `SELECT COALESCE(unique_gift_id,0) FROM peer_star_gifts WHERE `+where, args...).Scan(&precheckUniqueID); {
-		case errors.Is(err, pgx.ErrNoRows):
-			return domain.ErrStarGiftNotFound
-		case err != nil:
-			return err
-		}
-		if precheckUniqueID > 0 {
-			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, precheckUniqueID); err != nil {
-				return err
-			}
-		}
 		saved, err := lockSavedStarGiftForUpgrade(ctx, tx, req.Ref)
 		if err != nil {
 			return err
@@ -688,15 +666,6 @@ func (s *StarGiftLifecycleStore) PurchaseResaleStarGift(ctx context.Context, req
 	var sourceSaved domain.SavedStarGift
 	hooks := privateSendTxHooks{
 		before: func(ctx context.Context, tx pgx.Tx, send *domain.SendPrivateTextRequest) error {
-			// See the matching comment in SetStarGiftListing: this path locks
-			// star_gift_listings/unique_star_gifts before peer_star_gifts,
-			// the reverse of the seller's own listing/delisting/transfer
-			// paths. Taking the same advisory lock first, keyed by the
-			// unique gift id resolved (unlocked) above, serializes the two
-			// instead of letting them deadlock.
-			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, unique.ID); err != nil {
-				return err
-			}
 			var listingCurrency, sellerType string
 			var listingAmount, sellerID, uniqueID int64
 			var sellerFrozen bool
@@ -1759,8 +1728,9 @@ func savedStarGiftByUniqueID(ctx context.Context, db sqlcgen.DBTX, uniqueID int6
 func updateStarGiftResaleProjection(ctx context.Context, db sqlcgen.DBTX, giftID int64) error {
 	_, err := db.Exec(ctx, `UPDATE star_gift_catalog c SET
  availability_resale=(SELECT COUNT(*) FROM star_gift_listings l JOIN unique_star_gifts u ON u.id=l.unique_gift_id WHERE u.gift_id=c.gift_id AND NOT l.suspended),
- resell_min_stars=COALESCE((SELECT MIN(l.amount) FROM star_gift_listings l JOIN unique_star_gifts u ON u.id=l.unique_gift_id WHERE u.gift_id=c.gift_id AND l.currency='XTR' AND NOT l.suspended),0),
- updated_at=now() WHERE c.gift_id=$1`, giftID)
+ resell_min_stars=COALESCE((SELECT MIN(l.amount) FROM star_gift_listings l JOIN unique_star_gifts u ON u.id=l.unique_gift_id WHERE u.gift_id=c.gift_id AND l.currency='XTR' AND NOT l.suspended
+   AND l.amount <= $2 * (SELECT r.stars FROM star_gift_catalog_revisions r WHERE r.id=c.active_revision_id)),0),
+ updated_at=now() WHERE c.gift_id=$1`, giftID, domain.StarGiftResaleFloorMultiple)
 	return err
 }
 

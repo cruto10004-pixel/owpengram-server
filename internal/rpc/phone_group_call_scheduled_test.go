@@ -3,7 +3,7 @@ package rpc
 import (
 	"testing"
 
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/tg"
 )
 
 // TestScheduledGroupCallLifecycle covers the scheduled-call loop: create(schedule_date) ->

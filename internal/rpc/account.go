@@ -4,17 +4,18 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
-	"strconv"
 	"strings"
+	"time"
 
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/tg"
 	"go.uber.org/zap"
 
-	"github.com/owpengram/owpengram-td/tlprofile"
+	"github.com/iamxvbaba/td/tlprofile"
 	"telesrv/internal/branding"
 	ioscompat "telesrv/internal/compat/ios"
 	"telesrv/internal/compat/tdesktop"
 	"telesrv/internal/domain"
+	"telesrv/internal/geoip"
 )
 
 // registerAccount registers the account.* RPC handlers.
@@ -1659,6 +1660,13 @@ func (r *Router) onAccountCheckUsername(ctx context.Context, username string) (b
 	}
 	okUsername, err := svc.CheckUsername(ctx, userID, username)
 	if err != nil {
+		// account.checkUsername is a query: invalid or occupied usernames are
+		// answered with boolFalse instead of a hard RPC error. Clients poll it
+		// on every keystroke while editing a username and treat the error and
+		// the false result identically, so failing the RPC only adds log noise.
+		if errors.Is(err, domain.ErrUsernameInvalid) || errors.Is(err, domain.ErrUsernameOccupied) {
+			return false, nil
+		}
 		return false, usernameErr(err)
 	}
 	return okUsername, nil
@@ -1835,7 +1843,7 @@ func (r *Router) onAccountUpdateEmojiStatus(ctx context.Context, status tg.Emoji
 		if errors.Is(err, domain.ErrPremiumRequired) {
 			return false, tgerr400("PREMIUM_ACCOUNT_REQUIRED")
 		}
-		if errors.Is(err, domain.ErrEmojiStatusCollectibleInvalid) {
+		if errors.Is(err, domain.ErrStarGiftCollectibleInvalid) {
 			return false, tgerr400("COLLECTIBLE_INVALID")
 		}
 		return false, internalErr()
@@ -2042,11 +2050,35 @@ func (r *Router) onAccountGetDefaultEmojiStatuses(ctx context.Context, hash int6
 // owned unique gifts as complete emojiStatusCollectible values. The bounded
 // list order and hash are stable, so Android can safely reuse its cache.
 func (r *Router) onAccountGetCollectibleEmojiStatuses(ctx context.Context, hash int64) (tg.AccountEmojiStatusesClass, error) {
-	if _, _, err := r.currentUserID(ctx); err != nil {
+	userID, _, err := r.currentUserID(ctx)
+	if err != nil {
 		return nil, internalErr()
 	}
-	// telesrv has no Star Gifts, so no account ever owns a collectible to list.
-	return tdesktop.CollectibleEmojiStatuses(), nil
+	if r.deps.Gifts == nil {
+		return tdesktop.CollectibleEmojiStatuses(), nil
+	}
+	gifts, err := r.deps.Gifts.ListUniqueByOwner(ctx, domain.Peer{Type: domain.PeerTypeUser, ID: userID}, domain.MaxSavedStarGiftsLimit)
+	if err != nil {
+		return nil, internalErr()
+	}
+	ids := make([]int64, 0, len(gifts))
+	statuses := make([]tg.EmojiStatusClass, 0, len(gifts))
+	for _, gift := range gifts {
+		collectible, ok := domain.CollectibleEmojiStatus(gift)
+		if !ok {
+			continue
+		}
+		ids = append(ids, collectible.CollectibleID)
+		statuses = append(statuses, tgUserEmojiStatusValue(domain.UserEmojiStatus{
+			DocumentID:  collectible.DocumentID,
+			Collectible: collectible,
+		}))
+	}
+	catalogHash := mediaCatalogHash(ids)
+	if hash != 0 && hash == catalogHash {
+		return &tg.AccountEmojiStatusesNotModified{}, nil
+	}
+	return &tg.AccountEmojiStatuses{Hash: catalogHash, Statuses: statuses}, nil
 }
 
 func (r *Router) pushUsernameUpdate(ctx context.Context, u domain.User) *tg.User {

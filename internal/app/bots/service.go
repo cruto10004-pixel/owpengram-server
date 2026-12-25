@@ -45,59 +45,20 @@ type userStickerSetInstaller interface {
 	InstallUserStickerSet(ctx context.Context, userID int64, setID int64, kind domain.StickerSetKind, archived bool, installedDate int) error
 }
 
-// gifCatalogSource is the built-in @gif inline bot's read-only view of the
-// admin-curated GIF catalog (app/files.Service satisfies it as-is: it already
-// exposes GetDocuments for the sticker-set responder above).
-type gifCatalogSource interface {
-	ListGifCatalog(ctx context.Context, onlyEnabled bool) ([]domain.GifCatalogEntry, error)
-	GetDocuments(ctx context.Context, ids []int64) ([]domain.Document, error)
-}
-
 type aiChatGenerator interface {
 	GenerateTextStream(ctx context.Context, req domain.AITextGenerationRequest, emit func(domain.AIComposeText) error) (domain.AIComposeText, error)
 }
 
-// premiumSource is the built-in @premiumbot's read-only view of the Premium
-// catalog and a user's own entitlement history (app/premium.Service
-// satisfies it as-is). Wired post-construction via SetPremiumSource, not a
-// With* option, because premiumapp.Service is built after botsapp.Service in
-// cmd/telesrv/main.go and neither construction order is worth disturbing
-// just to pass this one dependency earlier.
-type premiumSource interface {
+// premiumStorefront is the deliberately narrow surface used by the built-in
+// @premiumbot. Price authority and entitlement state stay in app/premium.
+type premiumStorefront interface {
+	BotUserID() int64
+	BotUsername() string
 	Plans(ctx context.Context) ([]domain.PremiumPlan, error)
-	Entitlements(ctx context.Context, userID int64, limit int) ([]domain.PremiumEntitlement, error)
-}
-
-// starsClaimSource is the built-in @premiumbot's once-per-cooldown free
-// Stars claim (app/stars.Service satisfies it as-is via ClaimMonthly).
-// Wired post-construction via SetStarsSource for the same reason as
-// premiumSource above: app/stars.Service is also built after
-// app/bots.Service in cmd/telesrv/main.go.
-type starsClaimSource interface {
-	ClaimMonthly(ctx context.Context, userID, amount int64, cooldown time.Duration) (domain.StarsBalance, bool, time.Time, error)
-	// GuardClaim reports whether userID's device+IP fingerprint already
-	// claimed (or was granted) on a different account -- /claim answers
-	// with the withheld explanation instead of calling ClaimMonthly at all
-	// when this reports true. See app/stars.Service.GuardClaim.
-	GuardClaim(ctx context.Context, userID int64) (bool, error)
-}
-
-// donationsSource is the built-in @premiumbot's crypto-donation surface
-// (app/donations.Service satisfies it as-is): assign/fetch a user's
-// permanent deposit address, list which chains it's actually live on, and
-// show their own deposit history. Wired post-construction via
-// SetDonationsSource for the same reason as premiumSource/starsClaimSource
-// above -- donations.Service is also built after bots.Service in
-// cmd/telesrv/main.go.
-type donationsSource interface {
-	Ready() bool
-	AddressForUser(ctx context.Context, userID int64) (string, error)
-	EnabledChains(ctx context.Context) ([]domain.DonationChain, error)
-	ChainTokens(ctx context.Context, chainKey string) ([]domain.DonationToken, error)
-	UserDeposits(ctx context.Context, userID int64, limit int) ([]domain.DonationDeposit, error)
-	// StarPriceMicros is what one Star costs in micro-dollars, so /deposit
-	// quotes exactly the rate the watcher will credit at.
-	StarPriceMicros() int64
+	Plan(ctx context.Context, months int) (domain.PremiumPlan, error)
+	Balance(ctx context.Context, userID int64) (domain.StarsBalance, error)
+	ActiveEntitlements(ctx context.Context, userID int64, now int) ([]domain.PremiumEntitlement, error)
+	PurchaseHistory(ctx context.Context, userID int64, limit int) ([]domain.PremiumEntitlement, error)
 }
 
 // donationsSource is the built-in @premiumbot's crypto-donation surface
@@ -318,6 +279,24 @@ func WithAIChatGenerator(g aiChatGenerator) Option {
 	}
 }
 
+// WithPremium injects the Premium catalog/status service used by @premiumbot.
+func WithPremium(p premiumStorefront) Option {
+	return func(s *Service) {
+		if p != nil {
+			s.premium = p
+		}
+	}
+}
+
+// WithGifCatalog injects the curated catalog plus document resolver used by
+// the inline-only @gif responder.
+func WithGifCatalog(c interface {
+	ListGifCatalog(context.Context, bool) ([]domain.GifCatalogEntry, error)
+	GetDocuments(context.Context, []int64) ([]domain.Document, error)
+}) Option {
+	return func(s *Service) { s.gifCatalog = c }
+}
+
 // WithVerification injects the official verification service used by the
 // built-in @verifybot. Without it the bot still answers, but every command
 // reports that verification is unavailable rather than half-running the dialog.
@@ -338,15 +317,6 @@ func WithCustomVerification(v customVerifications) Option {
 		if v != nil {
 			s.customVerification = v
 		}
-	}
-}
-
-// WithHideThirdPartyVerification mirrors config.HideThirdPartyVerification:
-// while true, HandlesBot refuses VerifierBotUserID, so @marksbot never
-// receives or answers a message.
-func WithHideThirdPartyVerification(hidden bool) Option {
-	return func(s *Service) {
-		s.hideThirdPartyVerification = hidden
 	}
 }
 
@@ -487,6 +457,14 @@ func (s *Service) SetTextDraftPusher(p TextDraftPusher) {
 func (s *Service) SetAIChatGenerator(g aiChatGenerator) {
 	if s != nil {
 		s.aiChat = g
+	}
+}
+
+// SetPremium injects the Premium storefront after construction when startup
+// ordering requires the message service to be built first.
+func (s *Service) SetPremium(p premiumStorefront) {
+	if s != nil && p != nil {
+		s.premium = p
 	}
 }
 
@@ -762,15 +740,12 @@ func (s *Service) ExportBotToken(ctx context.Context, ownerUserID, botUserID int
 	return domain.FormatBotToken(botUserID, profile.TokenSecret), nil
 }
 
-// AdminExportBotToken returns a non-system bot's current token through the
-// admin path (no owner check), without rotating it. System bots (built-in,
-// seeded at reserved ids) have no exportable token.
+// AdminExportBotToken returns a non-system bot's current token without
+// rotating it or applying the owner check used by the Telegram RPC. The admin
+// layer is responsible for RBAC and for keeping the secret out of audit data.
 func (s *Service) AdminExportBotToken(ctx context.Context, botUserID int64) (string, error) {
-	if s == nil || s.bots == nil || botUserID <= 0 {
+	if s == nil || s.bots == nil || botUserID <= 0 || domain.IsSystemUserID(botUserID) || botUserID == domain.BotFatherUserID {
 		return "", domain.ErrBotNotFound
-	}
-	if domain.IsSystemUserID(botUserID) || botUserID == domain.BotFatherUserID {
-		return "", fmt.Errorf("system bots have no exportable token")
 	}
 	profile, found, err := s.botProfile(ctx, botUserID)
 	if err != nil {

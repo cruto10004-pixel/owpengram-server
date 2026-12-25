@@ -3,13 +3,13 @@ package rpc
 import (
 	"testing"
 
-	"github.com/owpengram/owpengram-td/clock"
+	"github.com/iamxvbaba/td/clock"
 	"go.uber.org/zap"
 )
 
 func TestRouterPublicAppLinkUsesConfiguredBaseAndLegacyDefault(t *testing.T) {
 	legacy := New(Config{}, Deps{}, zap.NewNop(), clock.System)
-	if got, want := legacy.publicAppLink("business-bot"), "owpg://business-bot"; got != want {
+	if got, want := legacy.publicAppLink("business-bot"), "telesrv://business-bot"; got != want {
 		t.Fatalf("legacy business bot link = %q, want %q", got, want)
 	}
 

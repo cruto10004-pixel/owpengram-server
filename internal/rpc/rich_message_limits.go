@@ -3,7 +3,7 @@ package rpc
 import (
 	"unicode/utf8"
 
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/tg"
 )
 
 const (

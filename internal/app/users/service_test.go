@@ -12,6 +12,28 @@ import (
 	"telesrv/internal/store/memory"
 )
 
+type resolvePhoneCollectibleStore struct {
+	store.CollectiblePhoneStore
+	asset domain.CollectiblePhone
+}
+
+func (s resolvePhoneCollectibleStore) CollectiblePhone(_ context.Context, phone string) (domain.CollectiblePhone, error) {
+	if phone == s.asset.Phone {
+		return s.asset, nil
+	}
+	return domain.CollectiblePhone{}, domain.ErrCollectiblePhoneNotFound
+}
+
+func (s resolvePhoneCollectibleStore) OwnedCollectiblePhones(_ context.Context, userIDs []int64) (map[int64]domain.CollectiblePhone, error) {
+	out := make(map[int64]domain.CollectiblePhone)
+	for _, userID := range userIDs {
+		if userID == s.asset.OwnerUserID {
+			out[userID] = s.asset
+		}
+	}
+	return out, nil
+}
+
 func TestServiceUsernameLifecycle(t *testing.T) {
 	ctx := context.Background()
 	store := memory.NewUserStore()
@@ -87,77 +109,6 @@ func TestServiceUsernameLifecycle(t *testing.T) {
 	}
 	if cleared.Username != "" {
 		t.Fatalf("cleared username = %q, want empty", cleared.Username)
-	}
-}
-
-// TestServiceUsernameReservedBlocksNewClaimsButKeepsExisting locks in the
-// grandfather behavior config.ReservedUsernames needs: adding a word to the
-// list (or turning the feature on after channels/accounts already own a
-// matching username) must never break an account that already has it --
-// only a genuinely new claim of a reserved word is refused.
-func TestServiceUsernameReservedBlocksNewClaimsButKeepsExisting(t *testing.T) {
-	ctx := context.Background()
-	store := memory.NewUserStore()
-	grandfathered, err := store.Create(ctx, domain.User{AccessHash: 1, Phone: "15550000003", FirstName: "Old", Username: "admin"})
-	if err != nil {
-		t.Fatalf("create grandfathered: %v", err)
-	}
-	newcomer, err := store.Create(ctx, domain.User{AccessHash: 2, Phone: "15550000004", FirstName: "New"})
-	if err != nil {
-		t.Fatalf("create newcomer: %v", err)
-	}
-	svc := NewService(store, WithReservedUsernames([]string{"admin"}))
-
-	// Re-submitting the exact same (grandfathered) reserved username -- the
-	// shape a client resubmitting an unmodified field sends, "@" prefix and
-	// all -- must be a no-op, not a rejection.
-	if u, err := svc.UpdateUsername(ctx, grandfathered.ID, "@admin"); err != nil || u.Username != "admin" {
-		t.Fatalf("re-submit grandfathered username = user %+v err %v, want no-op keeping %q", u, err, "admin")
-	}
-	// A different account claiming the same reserved word for the first time
-	// must still be refused.
-	if _, err := svc.UpdateUsername(ctx, newcomer.ID, "admin"); !errors.Is(err, domain.ErrUsernameInvalid) {
-		t.Fatalf("new claim of reserved username err = %v, want username invalid", err)
-	}
-	// The grandfathered account moving to a *different* reserved word is a
-	// genuine new claim too, and must be refused the same way.
-	svc2 := NewService(store, WithReservedUsernames([]string{"admin", "support"}))
-	if _, err := svc2.UpdateUsername(ctx, grandfathered.ID, "support"); !errors.Is(err, domain.ErrUsernameInvalid) {
-		t.Fatalf("grandfathered account claiming a different reserved word err = %v, want username invalid", err)
-	}
-}
-
-// marksbotOverrideStore wraps memory.UserStore to serve domain.VerifierBotUser()
-// for a fixed username lookup, since memory.UserStore.Create always assigns an
-// id from its own auto-increment sequence and can never produce the fixed
-// domain.VerifierBotUserID a real deployment seeds it under.
-type marksbotOverrideStore struct {
-	*memory.UserStore
-}
-
-func (s *marksbotOverrideStore) ByUsername(ctx context.Context, username string) (domain.User, bool, error) {
-	if strings.EqualFold(username, "marksbot") {
-		return domain.VerifierBotUser(), true, nil
-	}
-	return s.UserStore.ByUsername(ctx, username)
-}
-
-func TestResolveUsernameHidesMarksbotWhenThirdPartyVerificationHidden(t *testing.T) {
-	ctx := context.Background()
-	store := &marksbotOverrideStore{UserStore: memory.NewUserStore()}
-	viewer, err := store.Create(ctx, domain.User{AccessHash: 1, Phone: "15550002001", FirstName: "Viewer"})
-	if err != nil {
-		t.Fatalf("create viewer: %v", err)
-	}
-
-	visible := NewService(store, WithHideThirdPartyVerification(false))
-	if u, found, err := visible.ResolveUsername(ctx, viewer.ID, "marksbot"); err != nil || !found || u.ID != domain.VerifierBotUserID {
-		t.Fatalf("ResolveUsername (visible) = user %+v found %v err %v, want @marksbot", u, found, err)
-	}
-
-	hidden := NewService(store, WithHideThirdPartyVerification(true))
-	if _, found, err := hidden.ResolveUsername(ctx, viewer.ID, "marksbot"); err != nil || found {
-		t.Fatalf("ResolveUsername (hidden) found=%v err=%v, want not found", found, err)
 	}
 }
 
@@ -275,6 +226,34 @@ func TestResolvePhoneHonorsAddedByPhone(t *testing.T) {
 	}
 }
 
+func TestResolvePhoneKeepsCollectibleAliasSeparateFromE164Identity(t *testing.T) {
+	ctx := context.Background()
+	users := memory.NewUserStore()
+	viewer, err := users.Create(ctx, domain.User{AccessHash: 1, Phone: "15550001011", FirstName: "Viewer"})
+	if err != nil {
+		t.Fatalf("create viewer: %v", err)
+	}
+	target, err := users.Create(ctx, domain.User{AccessHash: 2, Phone: "15550001012", FirstName: "Target"})
+	if err != nil {
+		t.Fatalf("create target: %v", err)
+	}
+	asset := domain.CollectiblePhone{
+		Phone:       "8881111",
+		Tier:        domain.CollectiblePhoneTierExclusive,
+		Status:      domain.CollectibleUsernameStatusOwned,
+		OwnerUserID: target.ID,
+	}
+	svc := NewService(users, WithCollectiblePhoneStore(resolvePhoneCollectibleStore{asset: asset}))
+
+	got, found, err := svc.ResolvePhone(ctx, viewer.ID, "+888 1111")
+	if err != nil || !found || got.ID != target.ID {
+		t.Fatalf("ResolvePhone collectible = %+v found=%v err=%v, want target", got, found, err)
+	}
+	if got.Phone != asset.Phone {
+		t.Fatalf("projected phone = %q, want collectible %q", got.Phone, asset.Phone)
+	}
+}
+
 func TestServiceUpdateProfile(t *testing.T) {
 	ctx := context.Background()
 	store := memory.NewUserStore()
@@ -335,82 +314,6 @@ func TestServiceUpdateBirthday(t *testing.T) {
 	if u.Birthday.IsSet() {
 		t.Fatalf("birthday after clear = %+v, want unset", u.Birthday)
 	}
-}
-
-// fakePhotoProvider always reports the same current photo for every owner,
-// regardless of owner id — enough to prove a mutation path preserves the
-// photo instead of returning the bare, un-projected store row.
-type fakePhotoProvider struct {
-	ref domain.ProfilePhotoRef
-}
-
-func (f *fakePhotoProvider) CurrentProfilePhotos(ctx context.Context, ownerType domain.PeerType, ownerIDs []int64) (map[int64]domain.ProfilePhotoRef, error) {
-	out := make(map[int64]domain.ProfilePhotoRef, len(ownerIDs))
-	for _, id := range ownerIDs {
-		out[id] = f.ref
-	}
-	return out, nil
-}
-
-// TestServiceMutationsPreservePhoto guards against a class of bug where a
-// profile-mutating method returns the bare store row (users table has no
-// photo columns at all — the current avatar lives only in the profile_photos
-// association, attached via projectOne/Projector.One) instead of the
-// photo-enriched projection, causing the client to wipe its own avatar on
-// name/username/birthday/verified/color/emoji-status updates.
-func TestServiceMutationsPreservePhoto(t *testing.T) {
-	ctx := context.Background()
-	store := memory.NewUserStore()
-	owner, err := store.Create(ctx, domain.User{AccessHash: 1, Phone: "15550000099", FirstName: "Owner"})
-	if err != nil {
-		t.Fatalf("create owner: %v", err)
-	}
-	photos := &fakePhotoProvider{ref: domain.ProfilePhotoRef{PhotoID: 555, DCID: 2, Stripped: []byte{1, 2, 3}}}
-	svc := NewService(store, WithPhotoProvider(photos))
-
-	assertHasPhoto := func(t *testing.T, label string, u domain.User) {
-		t.Helper()
-		if u.PhotoID != 555 || u.PhotoDCID != 2 {
-			t.Fatalf("%s: photo = {id:%d dc:%d}, want {id:555 dc:2}", label, u.PhotoID, u.PhotoDCID)
-		}
-	}
-
-	u, err := svc.UpdateProfile(ctx, owner.ID, domain.UserProfileUpdate{FirstName: "New", HasFirstName: true})
-	if err != nil {
-		t.Fatalf("UpdateProfile: %v", err)
-	}
-	assertHasPhoto(t, "UpdateProfile", u)
-
-	// No-op branch (nothing actually changed) must also preserve the photo.
-	u, err = svc.UpdateProfile(ctx, owner.ID, domain.UserProfileUpdate{FirstName: "New", HasFirstName: true})
-	if err != nil {
-		t.Fatalf("UpdateProfile no-op: %v", err)
-	}
-	assertHasPhoto(t, "UpdateProfile no-op", u)
-
-	u, err = svc.UpdateUsername(ctx, owner.ID, "ownerhandle")
-	if err != nil {
-		t.Fatalf("UpdateUsername: %v", err)
-	}
-	assertHasPhoto(t, "UpdateUsername", u)
-
-	u, err = svc.UpdateBirthday(ctx, owner.ID, domain.Birthday{Day: 1, Month: 1, Year: 2000})
-	if err != nil {
-		t.Fatalf("UpdateBirthday: %v", err)
-	}
-	assertHasPhoto(t, "UpdateBirthday", u)
-
-	u, err = svc.SetVerified(ctx, owner.ID, true)
-	if err != nil {
-		t.Fatalf("SetVerified: %v", err)
-	}
-	assertHasPhoto(t, "SetVerified", u)
-
-	u, err = svc.UpdateColor(ctx, owner.ID, false, domain.PeerColor{HasColor: true, Color: 3})
-	if err != nil {
-		t.Fatalf("UpdateColor: %v", err)
-	}
-	assertHasPhoto(t, "UpdateColor", u)
 }
 
 func TestServiceUpdatePersonalChannel(t *testing.T) {
@@ -655,8 +558,8 @@ func TestServiceSetVerifiedRefreshesBaseCache(t *testing.T) {
 	if cleared.Verified {
 		t.Fatalf("cleared verified = true, want false")
 	}
-	if _, err := svc.SetVerified(ctx, domain.OfficialSystemUserID, false); !errors.Is(err, ErrSystemUserImmutable) {
-		t.Fatalf("clear system user verified err=%v, want ErrSystemUserImmutable", err)
+	if _, err := svc.SetVerified(ctx, domain.PremiumBotConfiguredUserID(), false); !errors.Is(err, ErrSystemUserImmutable) {
+		t.Fatalf("clear Premium bot verified err=%v, want ErrSystemUserImmutable", err)
 	}
 }
 

@@ -4,7 +4,7 @@ import (
 	"context"
 	"math"
 
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/tg"
 )
 
 type privateContactRequirement struct {

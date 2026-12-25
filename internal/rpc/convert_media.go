@@ -3,7 +3,7 @@ package rpc
 import (
 	"strings"
 
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/tg"
 
 	"telesrv/internal/domain"
 )
@@ -165,6 +165,31 @@ func tgMessageMedia(m *domain.MessageMedia) tg.MessageMediaClass {
 		}
 		out.SetStars(m.Giveaway.Stars)
 		return out
+	case domain.MessageMediaKindInvoice:
+		// A bot's own product sale and the built-in Premium bot share this media
+		// kind but not their validation rules, so each is checked on its own.
+		if m.ProductInvoice != nil {
+			if !m.ProductInvoice.Valid() {
+				return &tg.MessageMediaEmpty{}
+			}
+			return &tg.MessageMediaInvoice{
+				Title:       m.ProductInvoice.Title,
+				Description: m.ProductInvoice.Description,
+				Currency:    domain.PremiumCurrencyStars,
+				TotalAmount: m.ProductInvoice.AmountStars,
+				StartParam:  m.ProductInvoice.StartParam,
+			}
+		}
+		if m.Invoice == nil || !m.Invoice.Valid() {
+			return &tg.MessageMediaEmpty{}
+		}
+		return &tg.MessageMediaInvoice{
+			Title:       m.Invoice.Title,
+			Description: m.Invoice.Description,
+			Currency:    domain.PremiumCurrencyStars,
+			TotalAmount: m.Invoice.AmountStars,
+			StartParam:  m.Invoice.StartParam,
+		}
 	default:
 		return &tg.MessageMediaEmpty{}
 	}
@@ -543,7 +568,16 @@ func tgDocumentAttributes(mimeType string, attrs []domain.DocumentAttribute) []t
 			}
 			out = append(out, attr)
 		case domain.DocAttrFilename:
-			out = append(out, &tg.DocumentAttributeFilename{FileName: a.FileName})
+			// All official Telegram TGS documents carry the canonical
+			// "AnimatedSticker.tgs" filename; Telegram Web (webK) classifies a
+			// sticker as Lottie only when mime is x-tgsticker AND the filename
+			// matches exactly, so normalize it on the wire. Native clients
+			// (TDesktop/Android/iOS) key off mime type alone and are unaffected.
+			fileName := a.FileName
+			if mimeType == mimeApplicationXTGSticker && fileName != tgAnimatedStickerTGSFileName {
+				fileName = tgAnimatedStickerTGSFileName
+			}
+			out = append(out, &tg.DocumentAttributeFilename{FileName: fileName})
 		case domain.DocAttrCustomEmoji:
 			out = append(out, &tg.DocumentAttributeCustomEmoji{
 				Free:       a.Free,

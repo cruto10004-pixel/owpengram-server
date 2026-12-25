@@ -83,11 +83,19 @@ func (s *StarGiftStore) SeedCatalog(gifts []domain.StarGift) {
 }
 
 func (s *StarGiftStore) Catalog(_ context.Context) ([]domain.StarGift, error) {
+	return s.listCatalog(true), nil
+}
+
+func (s *StarGiftStore) CatalogAll(_ context.Context) ([]domain.StarGift, error) {
+	return s.listCatalog(false), nil
+}
+
+func (s *StarGiftStore) listCatalog(enabledOnly bool) []domain.StarGift {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make([]domain.StarGift, 0, len(s.catalog))
 	for id, gift := range s.catalog {
-		if s.enabled[id] {
+		if !enabledOnly || s.enabled[id] {
 			out = append(out, gift)
 		}
 	}
@@ -97,7 +105,7 @@ func (s *StarGiftStore) Catalog(_ context.Context) ([]domain.StarGift, error) {
 		}
 		return s.sortOrder[out[i].ID] < s.sortOrder[out[j].ID]
 	})
-	return out, nil
+	return out
 }
 
 func (s *StarGiftStore) CatalogGift(_ context.Context, giftID int64) (domain.StarGift, bool, error) {
@@ -195,9 +203,6 @@ func (s *StarGiftStore) CreateCatalogBundle(_ context.Context, write domain.Star
 		if err := domain.ValidateStarGiftCollectibleWrite(collectibleWrite); err != nil {
 			return domain.StarGiftCatalogBundleResult{}, err
 		}
-		if s.slugPrefixTakenLocked(collectibleWrite.SlugPrefix, write.Catalog.GiftID) {
-			return domain.StarGiftCatalogBundleResult{}, domain.ErrStarGiftCollectibleSlugTaken
-		}
 	}
 	entry, err := s.createCatalogRevisionLocked(write.Catalog)
 	if err != nil {
@@ -255,24 +260,9 @@ func (s *StarGiftStore) PublishCollectibleRevision(_ context.Context, write doma
 	return s.publishCollectibleRevisionLocked(write)
 }
 
-// slugPrefixTakenLocked reports whether another gift already publishes
-// collectibles under prefix (giftID 0 = a gift not created yet).
-func (s *StarGiftStore) slugPrefixTakenLocked(prefix string, giftID int64) bool {
-	prefix = strings.ToLower(strings.TrimSpace(prefix))
-	for owner, other := range s.collectibles {
-		if owner != giftID && other.SlugPrefix == prefix {
-			return true
-		}
-	}
-	return false
-}
-
 func (s *StarGiftStore) publishCollectibleRevisionLocked(write domain.StarGiftCollectibleWrite) (domain.StarGiftCollectibleRevision, error) {
 	if _, ok := s.catalog[write.GiftID]; !ok {
 		return domain.StarGiftCollectibleRevision{}, domain.ErrStarGiftNotFound
-	}
-	if s.slugPrefixTakenLocked(write.SlugPrefix, write.GiftID) {
-		return domain.StarGiftCollectibleRevision{}, domain.ErrStarGiftCollectibleSlugTaken
 	}
 	previous := s.collectibles[write.GiftID]
 	revision := domain.StarGiftCollectibleRevision{
@@ -709,10 +699,10 @@ func (s *StarGiftStore) ListByOwnerFiltered(_ context.Context, filter domain.Sav
 			if profileOrder {
 				if cursor.PinnedOrder > 0 {
 					if g.PinnedOrder > 0 && (g.PinnedOrder < cursor.PinnedOrder ||
-						g.PinnedOrder == cursor.PinnedOrder && g.ID >= cursor.ID) {
+						g.PinnedOrder == cursor.PinnedOrder && atOrBeforeProfileCursor(cursor, g)) {
 						continue
 					}
-				} else if g.PinnedOrder > 0 || g.ID >= cursor.ID {
+				} else if g.PinnedOrder > 0 || atOrBeforeProfileCursor(cursor, g) {
 					continue
 				}
 			} else if g.ID >= cursor.ID {
@@ -1109,10 +1099,6 @@ func cloneCollectibleAttribute(in domain.StarGiftCollectibleAttribute) domain.St
 	if in.Blob != nil {
 		blob := *in.Blob
 		out.Blob = &blob
-	}
-	if in.ThumbBlob != nil {
-		blob := *in.ThumbBlob
-		out.ThumbBlob = &blob
 	}
 	return out
 }

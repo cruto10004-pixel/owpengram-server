@@ -1,3 +1,5 @@
+//go:build ignore
+
 // Command blob-migrate copies every file_blobs row on one permanent backend
 // to another -- in practice s3 (a Docker MinIO an install is retiring) to
 // localfs (the disk-only setup a native, no-Docker install uses instead).

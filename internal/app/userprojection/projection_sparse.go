@@ -81,11 +81,12 @@ func (p *Projector) ForViewerUserIDs(ctx context.Context, userIDsByViewer map[in
 	}
 
 	var (
-		profileRefs  map[int64]domain.ProfilePhotoRef
-		fallbackRefs map[int64]domain.ProfilePhotoRef
-		contactBatch domain.ContactProjectionBatch
-		visibility   map[int64]map[int64]map[domain.PrivacyKey]bool
-		freezes      map[int64]domain.AccountFreeze
+		profileRefs       map[int64]domain.ProfilePhotoRef
+		fallbackRefs      map[int64]domain.ProfilePhotoRef
+		contactBatch      domain.ContactProjectionBatch
+		visibility        map[int64]map[int64]map[domain.PrivacyKey]bool
+		freezes           map[int64]domain.AccountFreeze
+		collectiblePhones map[int64]domain.CollectiblePhone
 	)
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() error {
@@ -108,6 +109,13 @@ func (p *Projector) ForViewerUserIDs(ctx context.Context, userIDsByViewer map[in
 		g.Go(func() error {
 			var err error
 			freezes, err = p.freezes.AccountFreezes(gctx, unionIDs)
+			return err
+		})
+	}
+	if p.phones != nil && len(unionIDs) > 0 {
+		g.Go(func() error {
+			var err error
+			collectiblePhones, err = p.phones.OwnedCollectiblePhones(gctx, unionIDs)
 			return err
 		})
 	}
@@ -139,6 +147,7 @@ func (p *Projector) ForViewerUserIDs(ctx context.Context, userIDsByViewer map[in
 			if viewerID != 0 && user.ID != viewerID && user.ID != domain.OfficialSystemUserID && !user.Bot {
 				contact, found := contactBatch.Contacts[viewerID][user.ID]
 				user = applyContactProjection(user, contact, found)
+				user = applyCollectiblePhone(user, collectiblePhones[user.ID])
 				var vis map[domain.PrivacyKey]bool
 				if visibility != nil {
 					vis = visibility[user.ID][viewerID]
@@ -149,6 +158,10 @@ func (p *Projector) ForViewerUserIDs(ctx context.Context, userIDsByViewer map[in
 					return nil, err
 				}
 			}
+			if viewerID == 0 || user.ID == viewerID || user.ID == domain.OfficialSystemUserID || user.Bot {
+				user = applyCollectiblePhone(user, collectiblePhones[user.ID])
+			}
+			user = reapplyExclusiveCollectiblePhone(user, collectiblePhones[user.ID])
 			user = applyAccountFreezeProjection(user, viewerID, freezes[user.ID])
 			projected[i] = user
 		}

@@ -2,7 +2,7 @@ package rpc
 
 import (
 	"context"
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/tg"
 	"go.uber.org/zap/zaptest"
 	"telesrv/internal/domain"
 	"testing"

@@ -1,7 +1,7 @@
 package rpc
 
 import (
-	"github.com/owpengram/owpengram-td/clock"
+	"github.com/iamxvbaba/td/clock"
 	"time"
 )
 

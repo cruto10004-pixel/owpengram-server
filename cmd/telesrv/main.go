@@ -45,7 +45,7 @@ import (
 	donationsapp "telesrv/internal/app/donations"
 	ephemeralapp "telesrv/internal/app/ephemeral"
 	filesapp "telesrv/internal/app/files"
-	"telesrv/internal/app/giftpack"
+	"telesrv/internal/app/files/botavatars"
 	groupcallsapp "telesrv/internal/app/groupcalls"
 	"telesrv/internal/app/help"
 	"telesrv/internal/app/langpack"
@@ -67,6 +67,7 @@ import (
 	"telesrv/internal/app/stargifts"
 	"telesrv/internal/app/stars"
 	storiesapp "telesrv/internal/app/stories"
+	"telesrv/internal/app/systemidentity"
 	telegramloginapp "telesrv/internal/app/telegramlogin"
 	themesapp "telesrv/internal/app/themes"
 	tonconnectapp "telesrv/internal/app/tonconnect"
@@ -89,6 +90,7 @@ import (
 	"telesrv/internal/identity"
 	"telesrv/internal/mtprotoedge"
 	obsmetrics "telesrv/internal/observability/metrics"
+	"telesrv/internal/officialgifts"
 	"telesrv/internal/otpdelivery"
 	otpsmtp "telesrv/internal/otpdelivery/smtp"
 	otpwebhook "telesrv/internal/otpdelivery/webhook"
@@ -103,6 +105,7 @@ import (
 	storepkg "telesrv/internal/store"
 	"telesrv/internal/store/memory"
 	"telesrv/internal/store/postgres"
+	"telesrv/internal/store/redisstore"
 	"telesrv/internal/telegramloginhttp"
 	"telesrv/internal/ton"
 	"telesrv/internal/ton/offline"
@@ -110,7 +113,6 @@ import (
 	"telesrv/internal/turnsrv"
 	"telesrv/internal/updatecdn"
 	"telesrv/internal/web"
-	"telesrv/internal/webclient"
 )
 
 func main() {
@@ -479,27 +481,6 @@ func goSchedulerBusySeconds() float64 {
 	return total - idle
 }
 
-// embeddedWebClient returns the web client built into the binary, or nil when
-// it is switched off, needs the WebSocket it connects over, or this binary was
-// built without one (a checkout that never ran owpengram-web-client's embed
-// build). Each case says so once at startup instead of leaving a 404 to explain.
-func embeddedWebClient(cfg config.Config, logger *zap.Logger) http.Handler {
-	switch {
-	case !cfg.WebClientEnable:
-		return nil
-	case !cfg.WebSocketEnable:
-		logger.Warn("web client not served: it connects over WebSocket, which is off (TELESRV_WEBSOCKET_ENABLE)")
-		return nil
-	}
-	handler := webclient.Handler()
-	if handler == nil {
-		logger.Info("web client not served: none built into this binary (see owpengram-web-client: node scripts/owpengram-web.mjs embed)")
-		return nil
-	}
-	logger.Info("web client served at the server's own address")
-	return handler
-}
-
 func mtprotoRuntimeGaugeSamples(snapshot mtprotoedge.RuntimeSnapshot) []obsmetrics.GaugeSample {
 	return []obsmetrics.GaugeSample{
 		{Name: "telesrv_mtproto_raw_connections", Value: float64(snapshot.RawConnections)},
@@ -531,8 +512,10 @@ func mtprotoRuntimeGaugeSamples(snapshot mtprotoedge.RuntimeSnapshot) []obsmetri
 		{Name: "telesrv_mtproto_inbound_frame_byte_limit", Value: float64(snapshot.InboundFrameMaxBytes)},
 		{Name: "telesrv_mtproto_outbound_tracked_bytes", Labels: []obsmetrics.Label{{Name: "kind", Value: "body"}}, Value: float64(snapshot.OutboundTrackedBytes)},
 		{Name: "telesrv_mtproto_outbound_tracked_bytes", Labels: []obsmetrics.Label{{Name: "kind", Value: "control"}}, Value: float64(snapshot.OutboundControlBytes)},
+		{Name: "telesrv_mtproto_outbound_tracked_bytes", Labels: []obsmetrics.Label{{Name: "kind", Value: "critical"}}, Value: float64(snapshot.OutboundCriticalBytes)},
 		{Name: "telesrv_mtproto_outbound_tracked_byte_limit", Labels: []obsmetrics.Label{{Name: "kind", Value: "body"}}, Value: float64(snapshot.OutboundTrackedMaxBytes)},
 		{Name: "telesrv_mtproto_outbound_tracked_byte_limit", Labels: []obsmetrics.Label{{Name: "kind", Value: "control"}}, Value: float64(snapshot.OutboundControlMaxBytes)},
+		{Name: "telesrv_mtproto_outbound_tracked_byte_limit", Labels: []obsmetrics.Label{{Name: "kind", Value: "critical"}}, Value: float64(snapshot.OutboundCriticalMaxBytes)},
 		{Name: "telesrv_mtproto_outbound_write_bytes", Value: float64(snapshot.OutboundWriteBytes)},
 		{Name: "telesrv_mtproto_outbound_write_byte_limit", Value: float64(snapshot.OutboundWriteMaxBytes)},
 		{Name: "telesrv_mtproto_rpc_execution_owners", Value: float64(snapshot.RPCExecutionOwners)},
@@ -995,7 +978,7 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 		telegramLoginHTTPHandler, err = telegramloginhttp.NewHandler(telegramloginhttp.Config{
 			Service: telegramLoginService, Tokens: telegramLoginIDTokens,
 			BotUsernames: postgres.NewUserStore(pool),
-			Limiter:      rateLimiter, AppName: cfg.PublicAppName,
+			Limiter:      redisstore.NewRateLimiter(rdb), AppName: cfg.PublicAppName,
 			Logger: logger.Named("telegram-login-http"), TrustedProxyCIDRs: cfg.TelegramLoginTrustedProxyCIDRs,
 			AllowHTTP: cfg.TelegramLoginAllowHTTP,
 		})
@@ -1031,11 +1014,22 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 	}
 	defer authKeySessionLayerStore.Close()
 	userStore := postgres.NewUserStore(pool)
+	// The configured product username belongs to the official 777000 identity.
+	// Claiming it is atomic with clearing an ordinary account that occupied the
+	// editable slot; protected identities and collectible names are not seized.
+	if claim, err := userStore.ClaimOfficialUsername(ctx, branding.ProductUsername()); err != nil {
+		logger.Warn("sync system account username", zap.Error(err))
+	} else if claim.DisplacedUserID != 0 {
+		logger.Warn("reclaimed system account username from ordinary user",
+			zap.String("username", claim.Official.Username),
+			zap.Int64("displaced_user_id", claim.DisplacedUserID))
+	}
 	authzStore := postgres.NewAuthorizationStore(pool)
 	adminStore := postgres.NewAdminStore(pool)
 	updateStateStore := postgres.NewUpdateStateStore(pool)
 	updateEventStore := postgres.NewUpdateEventStore(pool, postgres.WithUpdateEventLogger(logger.Named("store").Named("updates")))
 	phoneChangeStore := postgres.NewPhoneChangeStore(pool)
+	collectiblePhoneStore := postgres.NewCollectiblePhoneStore(pool)
 	readModelVersionBatchStore, err := storepkg.NewBatchedReadModelVersionStore(
 		postgres.NewReadModelVersionStore(pool),
 		storepkg.ReadModelVersionBatchConfig{
@@ -1052,9 +1046,8 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 		0,
 		cfg.ReadModelVersionCacheMaxEntries,
 	)
-	dialogListSnapshotCache := memory.NewDialogListSnapshotCache(cfg.DialogListSnapshotRedisTTL)
-	activeChannelIDsPageCache := memory.NewActiveChannelIDsPageCache(cfg.ActiveChannelIDsRedisTTL)
-	sweeper.Register(dialogListSnapshotCache, activeChannelIDsPageCache)
+	dialogListSnapshotCache := redisstore.NewDialogListSnapshotCache(rdb, cfg.DialogListSnapshotRedisTTL)
+	activeChannelIDsPageCache := redisstore.NewActiveChannelIDsPageCache(rdb, cfg.ActiveChannelIDsRedisTTL)
 	dispatchOutboxStore := postgres.NewDispatchOutboxStore(pool, postgres.WithLeaseTimeout(cfg.OutboxLeaseTimeout))
 	bootstrapUpdateStore, err := postgres.NewBatchedBootstrapUpdateJobStore(
 		postgres.NewBootstrapUpdateJobStore(pool),
@@ -1069,9 +1062,8 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 	}
 	defer bootstrapUpdateStore.Close()
 	botAPIUpdateStore := postgres.NewBotAPIUpdateStore(pool)
-	botCallbackStore := memory.NewBotCallbackRegistryStore()
-	ephemeralStore := memory.NewEphemeralMessageStore()
-	sweeper.Register(botCallbackStore)
+	botCallbackStore := redisstore.NewBotCallbackRegistryStore(rdb)
+	ephemeralStore := redisstore.NewEphemeralMessageStore(rdb)
 	ephemeralReportStore := postgres.NewEphemeralReportStore(pool)
 	welcomeMessageStore := postgres.NewWelcomeMessageStore(pool)
 	messageTranscriptionStore := postgres.NewMessageTranscriptionStore(pool)
@@ -1181,31 +1173,16 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 	)
 	privacyStore := privacyapp.NewCachedPrivacyStore(postgres.NewPrivacyStore(pool), 0)
 	storyStore := postgres.NewStoryStore(pool)
-	// Transient upload-part scratch storage always stays on local disk
-	// (TELESRV_BLOB_DIR) regardless of the permanent blob backend below --
-	// one S3 round trip per ~512KB chunk isn't worth it for data deleted
-	// within minutes of assembly.
-	localBlobFS, err := filesapp.NewLocalFS(cfg.BlobDir)
-	if err != nil {
-		return fmt.Errorf("init local blob dir: %w", err)
+	if err := requireConfiguredBlobBackend(ctx, mediaStore, cfg.BlobBackendKind); err != nil {
+		return fmt.Errorf("validate configured blob backend: %w", err)
 	}
-	// Construct the s3 backend whenever it's configured, even if it isn't
-	// the active one right now: this is what keeps files readable/deletable
-	// after switching TELESRV_BLOB_BACKEND away from s3, as long as the old
-	// bucket/credentials are still reachable. Only a genuinely active s3
-	// backend failing to initialize is fatal to boot.
-	var s3Backend *filesapp.S3FS
-	if cfg.S3Endpoint != "" && cfg.S3Bucket != "" {
-		b, err := filesapp.NewS3FS(ctx, cfg.S3Endpoint, cfg.S3AccessKeyID, cfg.S3SecretAccessKey, cfg.S3Bucket, cfg.S3Region, cfg.S3UseSSL, cfg.S3PathStyle)
-		switch {
-		case err != nil && cfg.BlobBackendKind == "s3":
-			return fmt.Errorf("init s3 blob backend: %w", err)
-		case err != nil:
-			logger.Warn("s3 blob backend configured but failed to initialize; files previously written to s3 will be unreadable until this is fixed",
-				zap.String("endpoint", cfg.S3Endpoint), zap.String("bucket", cfg.S3Bucket), zap.Error(err))
-		default:
-			s3Backend = b
-		}
+	blobStorage, err := newBlobStorageRuntime(ctx, cfg)
+	if err != nil {
+		return fmt.Errorf("init blob backend: %w", err)
+	}
+	capacity, err := newBlobCapacityRuntime(ctx, cfg, mediaStore)
+	if err != nil {
+		return fmt.Errorf("init blob capacity guard: %w", err)
 	}
 	for _, guard := range capacity.workers {
 		go filesapp.NewDiskUsageWorker(guard, cfg.StorageUsageRefreshInterval, logger.Named("files").Named("capacity")).Run(ctx)
@@ -1225,24 +1202,16 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 			zap.String("dir", cfg.BlobDir),
 		)
 	}
-	gifCatalogStore := postgres.NewGifCatalogStore(pool)
 	filesService := filesapp.NewService(mediaStore, blobBackend, cfg.DC,
 		filesapp.WithLogger(logger),
 		filesapp.WithContentInspection(cfg.StorageOpaqueUploadPolicy, cfg.StorageEncryptedContainerPolicy),
 		filesapp.WithGifCatalog(gifCatalogStore),
-		filesapp.WithGifSeedDir(cfg.GifSeedDir),
+		filesapp.WithUploadPartBackend(uploadPartBackend),
 		filesapp.WithUploadPartQuota(domain.UploadPartQuota{
 			MaxBytes: cfg.UploadInFlightMaxBytes,
 			MaxParts: cfg.UploadInFlightMaxParts,
 			MaxFiles: cfg.UploadInFlightMaxFiles,
 		}),
-		filesapp.WithUploadPartBackend(localBlobFS),
-		filesapp.WithAdditionalBlobBackend(additionalBlobBackend),
-		filesapp.WithSpaceGuard(spaceGuard),
-		filesapp.WithMaxUploadFileBytes(cfg.StorageMaxUploadFileBytes),
-		filesapp.WithStorageRetentionAges(cfg.StorageRetentionMaxAge, cfg.StorageRetentionMaxAgeByCategory, cfg.StorageRetentionMaxAgeAvatar),
-		filesapp.WithStorageMaxTotalBytes(cfg.StorageMaxTotalBytes),
-		filesapp.WithSecretChatDeleteFileAfterDownload(cfg.SecretChatDeleteFileAfterDownload),
 		filesapp.WithMapboxMapTiles(cfg.MapboxToken, cfg.MapTileCacheDir),
 		externalMediaOption(cfg),
 		webPagePreviewOption(cfg),
@@ -1269,14 +1238,14 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 		)
 	}
 	if stats, err := filesService.SeedGifs(ctx, cfg.GifSeedDir); err != nil {
-		return fmt.Errorf("seed gifs: %w", err)
-	} else if stats.Imported > 0 || stats.Failed > 0 {
-		logger.Info("gif catalog seed import complete",
-			zap.String("dir", cfg.GifSeedDir),
-			zap.Int("imported", stats.Imported),
-			zap.Int("skipped", stats.Skipped),
-			zap.Int("failed", stats.Failed),
-		)
+		return fmt.Errorf("seed gif catalog: %w", err)
+	} else if stats.Imported > 0 || stats.Skipped > 0 {
+		logger.Info("GIF catalog seed complete", zap.String("dir", cfg.GifSeedDir),
+			zap.Int("imported", stats.Imported), zap.Int("skipped", stats.Skipped),
+			zap.String("blob_backend", blobBackend.Name()))
+	}
+	if err := filesService.ValidateGifCatalog(ctx); err != nil {
+		return fmt.Errorf("validate gif catalog: %w", err)
 	}
 	if stats, err := filesService.SeedPremiumPromo(ctx, cfg.PremiumPromoSeedDir); err != nil {
 		return fmt.Errorf("seed premium promo: %w", err)
@@ -1296,79 +1265,6 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 			zap.Int("documents", stats.Documents),
 			zap.Int("blobs", stats.Blobs),
 		)
-	}
-	// The official system account (777000) mirrors the operator's own Server
-	// Settings -> Server identity, when set: same "default unless
-	// configured" contract as the client-facing /owpengram/server-info
-	// endpoint, just applied to this one built-in account's display name
-	// and avatar instead of what's shown to a client adding the server.
-	identityStore := identity.NewStore(cfg.IdentityDir)
-	serverIdentity, err := identityStore.Get()
-	if err != nil {
-		return fmt.Errorf("read server identity: %w", err)
-	}
-	domain.SetOfficialSystemUserDisplayName(serverIdentity.Name)
-	// branding.ProductName() (the built-in service bots' /help text,
-	// welcome messages, and every other user-visible "OwpenGram" string
-	// that isn't the official system account above) otherwise never
-	// reflects Server Settings -> Server identity at all: nothing ever
-	// called branding.Configure, so it stayed on the compiled-in default
-	// forever. Same "read once at startup, empty -> default" contract as
-	// SetOfficialSystemUserDisplayName just above -- a name that fails
-	// branding's own (stricter, 64-char) validation just keeps the
-	// default rather than failing the whole server start over cosmetics.
-	//
-	// Every *Name field in branding.DefaultConfig() is either exactly
-	// "OwpenGram" or "OwpenGram <something>" (Premium, Stars, Desktop,
-	// Android, ...) -- overriding only ProductName left every one of
-	// those still reading "OwpenGram" (e.g. @premiumbot's /help text
-	// buying "<custom name> Premium" but pricing it "in OwpenGram
-	// Stars"). Replacing the shared "OwpenGram" prefix everywhere it
-	// appears keeps the whole branding set consistent with the one name
-	// the operator actually configured.
-	if name := strings.TrimSpace(serverIdentity.Name); name != "" {
-		if err := branding.Configure(brandedConfig(name)); err != nil {
-			logger.Warn("server identity name not usable as product branding, keeping default", zap.String("name", name), zap.Error(err))
-		}
-	}
-	var customSystemIcon []byte
-	if iconData, _, ok := identityStore.Icon(); ok {
-		customSystemIcon = iconData
-	}
-	if usingCustom, err := filesService.SeedOfficialSystemAvatar(ctx, customSystemIcon); err != nil {
-		return fmt.Errorf("seed official system avatar: %w", err)
-	} else if usingCustom {
-		logger.Info("official system account avatar seed import complete (custom Server identity icon)", zap.Int64("photo_id", domain.OfficialSystemUserPhotoID))
-	}
-	if seeded, err := filesService.SeedBotFatherAvatar(ctx); err != nil {
-		return fmt.Errorf("seed botfather avatar: %w", err)
-	} else if seeded {
-		logger.Info("BotFather avatar seed import complete", zap.Int64("photo_id", domain.BotFatherUserPhotoID))
-	}
-	if seeded, err := filesService.SeedStickersBotAvatar(ctx); err != nil {
-		return fmt.Errorf("seed stickers bot avatar: %w", err)
-	} else if seeded {
-		logger.Info("@Stickers avatar seed import complete", zap.Int64("photo_id", domain.StickersBotUserPhotoID))
-	}
-	if seeded, err := filesService.SeedChatBotAvatar(ctx); err != nil {
-		return fmt.Errorf("seed chatbot avatar: %w", err)
-	} else if seeded {
-		logger.Info("@ChatBot avatar seed import complete", zap.Int64("photo_id", domain.ChatBotUserPhotoID))
-	}
-	if seeded, err := filesService.SeedVerifyBotAvatar(ctx); err != nil {
-		return fmt.Errorf("seed verifybot avatar: %w", err)
-	} else if seeded {
-		logger.Info("@verifybot avatar seed import complete", zap.Int64("photo_id", domain.VerifyBotUserPhotoID))
-	}
-	if seeded, err := filesService.SeedGifBotAvatar(ctx); err != nil {
-		return fmt.Errorf("seed gif bot avatar: %w", err)
-	} else if seeded {
-		logger.Info("@gif avatar seed import complete", zap.Int64("photo_id", domain.GifBotUserPhotoID))
-	}
-	if seeded, err := filesService.SeedPremiumBotAvatar(ctx); err != nil {
-		return fmt.Errorf("seed premium bot avatar: %w", err)
-	} else if seeded {
-		logger.Info("@premiumbot avatar seed import complete", zap.Int64("photo_id", domain.PremiumBotUserPhotoID))
 	}
 	if stats, err := filesService.SeedFreezeEmoji(ctx); err != nil {
 		return fmt.Errorf("seed freeze emoji: %w", err)
@@ -1480,6 +1376,7 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 	codeStore := redisstore.NewCodeStore(rdb)
 	authDeliveryReportService := authdiagnosticsapp.NewService(codeStore, authDeliveryReportStore)
 	clientTelemetryService := clienttelemetryapp.NewService(clientTelemetryStore)
+	rateLimiter := redisstore.NewRateLimiter(rdb)
 	activeSessions := mtprotoedge.NewSessionManager(logger.Named("mtprotoedge").Named("sessions"))
 	botStore := postgres.NewBotStore(pool)
 	adminService := adminapp.NewService(adminapp.Dependencies{
@@ -1490,10 +1387,11 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 	})
 	userProjectionFacts := userprojection.NewDurableUserProjectionFacts(
 		adminService,
+		collectiblePhoneStore,
 		readModelVersionStore,
 		cfg.UserProjectionFactCacheMaxEntries,
 	)
-	retentionWorker := maintenance.NewRetentionWorker(dispatchOutboxStore, tempAuthKeyStore, logger.Named("maintenance").Named("retention"),
+	go maintenance.NewRetentionWorker(dispatchOutboxStore, tempAuthKeyStore, logger.Named("maintenance").Named("retention"),
 		cfg.UpdateEventRetention,
 		cfg.RetentionInterval,
 		cfg.RetentionBatch,
@@ -1533,8 +1431,8 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 		contacts.WithPhotoProvider(cachedPhotos),
 		contacts.WithPrivacyEvaluator(privacyService),
 		contacts.WithAccountFreezeProvider(userProjectionFacts),
+		contacts.WithCollectiblePhoneProvider(userProjectionFacts),
 		contacts.WithReadModelVersions(readModelVersionStore),
-		contacts.WithHideThirdPartyVerification(cfg.HideThirdPartyVerification),
 	)
 	if seeded, err := langPackService.SeedDirectory(ctx, cfg.LangPackSeedDir); err != nil {
 		return fmt.Errorf("seed langpack: %w", err)
@@ -1574,18 +1472,10 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 		account.WithAccountLifecycle(accountLifecycleStore),
 		account.WithTmpPasswords(postgres.NewTmpPasswordStore(pool), authzStore),
 		account.WithPublicBaseURL(cfg.PublicBaseURL),
-		account.WithEmailSignup(cfg.EmailSignupEnable),
-		account.WithEmailSignupPhonePrefixes(cfg.EmailSignupPhonePrefixes),
 	}
-	go sweeper.Run(ctx, time.Minute)
 	var webhookSender otpdelivery.Sender
-	// EmailSignupEnable also needs a sender: "email as identity" sign-up/login
-	// codes go out on the same loginEmailSender channel as LoginEmailEnable
-	// (see auth.Service.emailSignupEnabled / account.sendChangePhoneCodeByEmail),
-	// so it must gate provider construction identically or those flows silently
-	// get a nil sender when LoginEmailEnable itself is off.
 	if cfg.PhoneCodeDeliveryProvider == "webhook" ||
-		((cfg.LoginEmailEnable || cfg.EmailSignupEnable) && cfg.EmailCodeDeliveryProvider == "webhook") {
+		(cfg.LoginEmailEnable && cfg.EmailCodeDeliveryProvider == "webhook") {
 		configured, err := otpwebhook.New(otpwebhook.Config{
 			URL:     cfg.OTPWebhookURL,
 			Secret:  cfg.OTPWebhookSecret,
@@ -1598,7 +1488,7 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 		webhookSender = configured
 		logger.Info("OTP Webhook delivery enabled",
 			zap.Bool("phone", cfg.PhoneCodeDeliveryProvider == "webhook"),
-			zap.Bool("email", (cfg.LoginEmailEnable || cfg.EmailSignupEnable) && cfg.EmailCodeDeliveryProvider == "webhook"))
+			zap.Bool("email", cfg.LoginEmailEnable && cfg.EmailCodeDeliveryProvider == "webhook"))
 	}
 	var phoneCodeSender otpdelivery.Sender
 	if cfg.PhoneCodeDeliveryProvider == "webhook" {
@@ -1606,7 +1496,7 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 		accountOptions = append(accountOptions, account.WithPhoneCodeDelivery(phoneCodeSender, cfg.PhoneCodeLength))
 	}
 	var loginEmailSender otpdelivery.Sender
-	if cfg.LoginEmailEnable || cfg.EmailSignupEnable {
+	if cfg.LoginEmailEnable {
 		switch cfg.EmailCodeDeliveryProvider {
 		case "webhook":
 			loginEmailSender = webhookSender
@@ -1618,7 +1508,6 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 				Password: cfg.SMTPPassword,
 				From:     cfg.SMTPFrom,
 				FromName: cfg.SMTPFromName,
-				AppName:  cfg.PublicAppName,
 				TLSMode:  cfg.SMTPTLSMode,
 				Timeout:  cfg.SMTPTimeout,
 			})
@@ -1643,7 +1532,7 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 		botsapp.WithPublicChannelUsernameResolver(channelStore),
 		botsapp.WithUserCache(userCache),
 		botsapp.WithStickerSetCreator(filesService),
-		botsapp.WithGifCatalogSource(filesService),
+		botsapp.WithGifCatalog(filesService),
 		botsapp.WithUserStickerSets(accountService),
 		botsapp.WithTelegramLogin(telegramLoginService),
 		botsapp.WithGramsrvOperatorBot(cfg.GramsrvBotChatIDs, adminService),
@@ -1660,7 +1549,7 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 	// them with the active branding on startup so the seeded "telesrv" text is
 	// replaced. SetBotInfo writes both fields; the sync is a no-op when the text
 	// already matches.
-	for _, botID := range []int64{domain.ChatBotUserID, domain.StickersBotUserID, domain.PremiumBotUserID} {
+	for _, botID := range []int64{domain.ChatBotUserID, domain.StickersBotUserID} {
 		var wantAbout, wantDesc string
 		switch botID {
 		case domain.ChatBotUserID:
@@ -1668,9 +1557,6 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 			wantDesc = wantAbout
 		case domain.StickersBotUserID:
 			wantAbout = domain.StickersBotDescription()
-			wantDesc = wantAbout
-		case domain.PremiumBotUserID:
-			wantAbout = domain.PremiumBotDescription()
 			wantDesc = wantAbout
 		}
 		if _, curAbout, curDesc, err := botsService.GetBotInfo(ctx, botID); err == nil && curAbout == wantAbout && curDesc == wantDesc {
@@ -2082,7 +1968,15 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 		passkeyapp.WithAllowedOrigins(cfg.PasskeyAllowedOrigins))
 	// Custom cloud themes (Create a New Theme): both the theme catalog and each user's installed list are persisted in postgres.
 	themeService := themesapp.NewService(postgres.NewThemeStore(pool))
-	usersService := users.NewService(userStore, users.WithBaseUserCache(userCache), users.WithContactStore(contactStore), users.WithPhotoProvider(cachedPhotos), users.WithPrivacyEvaluator(privacyService), users.WithAccountFreezeProvider(userProjectionFacts), users.WithHideThirdPartyVerification(cfg.HideThirdPartyVerification), users.WithReservedUsernames(cfg.ReservedUsernames))
+	usersService := users.NewService(userStore,
+		users.WithBaseUserCache(userCache),
+		users.WithContactStore(contactStore),
+		users.WithPhotoProvider(cachedPhotos),
+		users.WithPrivacyEvaluator(privacyService),
+		users.WithAccountFreezeProvider(userProjectionFacts),
+		users.WithCollectiblePhoneStore(collectiblePhoneStore),
+		users.WithCollectiblePhoneProvider(userProjectionFacts),
+	)
 	privacyService.ConfigureReadModels(usersService, channelStore)
 	aiComposeService := aiapp.NewService(aiComposeStore, newAIComposeOptions(cfg, rateLimiter, usersService.PremiumActive, logger)...)
 	botsService.SetAIChatGenerator(aiComposeService)
@@ -2091,6 +1985,7 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 		dialogs.WithPhotoProvider(cachedPhotos),
 		dialogs.WithPrivacyEvaluator(privacyService),
 		dialogs.WithAccountFreezeProvider(userProjectionFacts),
+		dialogs.WithCollectiblePhoneProvider(userProjectionFacts),
 		dialogs.WithPremiumChecker(usersService.PremiumActive),
 		dialogs.WithReadModelVersions(readModelVersionStore),
 		dialogs.WithDialogHydrationCaches(
@@ -2122,7 +2017,6 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 			metricRegistry,
 		),
 		channelapp.WithSendPermissionChecker(adminService),
-		channelapp.WithReservedUsernames(cfg.ReservedUsernames),
 	)
 	communitiesService := communitiesapp.NewService(communityStore)
 	ephemeralService := ephemeralapp.NewService(ephemeralStore, channelsService, usersService, botsService)
@@ -2147,6 +2041,7 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 		messageapp.WithPhotoProvider(cachedPhotos),
 		messageapp.WithPrivacyEvaluator(privacyService),
 		messageapp.WithAccountFreezeProvider(userProjectionFacts),
+		messageapp.WithCollectiblePhoneProvider(userProjectionFacts),
 		messageapp.WithReadModelVersions(readModelVersionStore),
 		messageapp.WithBotResponder(botsService),
 		messageapp.WithSendPermissionChecker(adminService),
@@ -2155,48 +2050,6 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 		messageapp.WithRecipientUserReader(userStore),
 		messageapp.WithBusinessAutomation(passwordStore, businessAutomationOptions...),
 	)
-	starGiftStore := postgres.NewStarGiftStore(pool)
-	starGiftUpgradeStore := postgres.NewStarGiftUpgradeStore(pool, messageStore)
-	starGiftLifecycleStore := postgres.NewStarGiftLifecycleStore(pool, messageStore, 0)
-	starGiftsService := stargiftsapp.NewService(starGiftStore, blobBackend, cfg.DC,
-		stargiftsapp.WithUpgradeStore(starGiftUpgradeStore),
-		stargiftsapp.WithLifecycleStore(starGiftLifecycleStore),
-	)
-	// Gifts imported before their documents got a raster thumb render as a
-	// broken image wherever a client shows them frozen (a pinned gift).
-	if ids, err := starGiftStore.StarGiftDocumentIDs(ctx); err != nil {
-		logger.Warn("list star gift documents for thumb repair failed", zap.Error(err))
-	} else if repaired, err := starGiftsService.RepairDocumentThumbs(ctx, ids, mediaStore); err != nil {
-		logger.Warn("star gift document thumb repair failed", zap.Int("repaired", repaired), zap.Error(err))
-	} else if repaired > 0 {
-		logger.Info("star gift document thumbs repaired", zap.Int("documents", repaired))
-	}
-	// The gift-pack shelf holds uploaded archives only: nothing it stores is
-	// in the catalog until an operator imports from it.
-	giftPackLibrary := giftpack.NewLibrary(postgres.NewGiftPackStore(pool), starGiftsService)
-	// The composite account rating and collectible usernames are optional read
-	// models projected at the protocol edge. The rating worker below keeps the
-	// stored projection fresh; profile reads only fetch it.
-	accountRatingStore := postgres.NewAccountRatingStore(pool)
-	ratingService := ratingapp.NewService(
-		ratingapp.WithStore(accountRatingStore),
-		ratingapp.WithEnabled(cfg.RatingEnabled),
-		ratingapp.WithWeights(cfg.AccountRatingWeights()),
-		ratingapp.WithPendingDelay(cfg.RatingPendingDelay),
-		ratingapp.WithStaleAfter(cfg.RatingStaleAfter),
-		ratingapp.WithLogger(logger.Named("app").Named("rating")),
-	)
-	// Wires the storage retention sweep's purge-notice capability now that
-	// both edit-capable app services exist -- filesService was constructed
-	// earlier, before either was available. Must happen before
-	// retentionWorker.Run starts below: that call's first sweep tick runs
-	// synchronously (maintenance.RetentionWorker.Run -> runOnce), and once a
-	// document/photo's blob bytes are purged it never again matches the
-	// hard-retention candidate query (see ListDocumentIDsForHardRetentionOlderThan's
-	// doc comment) -- so a tick that raced ahead of this call wouldn't just
-	// delay the notice, it would permanently lose it (files.SetRetentionPurgeNotifier).
-	filesService.SetRetentionPurgeNotifier(messagesService, channelsService)
-	go retentionWorker.Run(ctx)
 	moderationService := moderationapp.NewService(
 		moderationReportStore,
 		moderationapp.WithMessageReaders(messagesService, channelsService),
@@ -2220,9 +2073,16 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 	)
 	authService := auth.NewService(userStore, authzStore, codeStore, authKeyGetBatchStore, tempAuthKeyStore, cfg.DevAuthCode,
 		auth.WithLoginMessages(messageStore, dialogStore),
+		auth.WithLoginCodeDelivery(messageStore),
 		auth.WithLoginWelcomeMessages(identityStore, cfg.WelcomeMessagePhoneTemplate, cfg.WelcomeMessageEmailTemplate),
 		auth.WithLoginCodeMessageTemplate(identityStore, cfg.LoginCodeMessageTemplate),
-		auth.WithLoginCodeDelivery(messageStore),
+		auth.WithLoginCodeMessageTemplateResolver(func() (string, error) {
+			info, err := identityStore.Get()
+			if err != nil {
+				return "", err
+			}
+			return domain.ResolveLoginCodeMessageTemplate(info.LoginCodeMessageTemplate, cfg.LoginCodeMessageTemplate), nil
+		}),
 		auth.WithPasswords(passwordStore),
 		auth.WithBotLogin(botStore),
 		auth.WithFrozenLoginGate(adminService, cfg.FrozenAccountPolicy == "ban"),
@@ -2248,18 +2108,26 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 			CodeLength:   cfg.LoginEmailCodeLength,
 			Store:        accountService,
 			Sender:       loginEmailSender,
-		}),
-		auth.WithEmailSignup(cfg.EmailSignupEnable),
-		auth.WithEmailSignupPhonePrefixes(cfg.EmailSignupPhonePrefixes))
-	// Collectible (NFT) usernames are an optional read model projected at the
-	// protocol edge.
+		}))
+	// Collectible (NFT) usernames and the gramsrv composite account rating are
+	// optional read models projected at the protocol edge. The rating worker
+	// computes and persists scores; profile reads never recompute them.
 	collectibleUsernameStore := postgres.NewCollectibleUsernameStore(pool)
+	accountRatingStore := postgres.NewAccountRatingStore(pool)
 	usernamesService := usernamesapp.NewService(
 		usernamesapp.WithRegistryStore(collectibleUsernameStore),
 		usernamesapp.WithCollectibleStore(collectibleUsernameStore),
 		usernamesapp.WithURLTemplate(cfg.CollectibleUsernameURLTemplate),
 		usernamesapp.WithPublicBaseURL(cfg.PublicBaseURL),
 		usernamesapp.WithLogger(logger.Named("app").Named("usernames")),
+	)
+	ratingService := ratingapp.NewService(
+		ratingapp.WithStore(accountRatingStore),
+		ratingapp.WithEnabled(cfg.RatingEnabled),
+		ratingapp.WithWeights(cfg.AccountRatingWeights()),
+		ratingapp.WithPendingDelay(cfg.RatingPendingDelay),
+		ratingapp.WithStaleAfter(cfg.RatingStaleAfter),
+		ratingapp.WithLogger(logger.Named("app").Named("rating")),
 	)
 	// Official platform verification: applications are filed through the built-in
 	// @verifybot and decided in the admin panel. Every eligibility rule lives in
@@ -2310,14 +2178,9 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 		botverificationapp.WithMaxPerVerifier(cfg.BotVerificationMaxPerVerifier),
 		botverificationapp.WithLogger(logger.Named("app").Named("botverification")),
 	)
-	// @marksbot files applications with the operator and reports decisions back.
+	// @verifierbot files applications with the operator and reports decisions back.
 	botsService.SetCustomVerification(botVerificationService)
 	botVerificationService.SetApplicantNotifier(botsService)
-	if granted, err := botVerificationService.SeedDefaultVerifier(ctx); err != nil {
-		return fmt.Errorf("seed default verifier: %w", err)
-	} else if granted {
-		logger.Info("default verifier seed complete", zap.Int64("bot_id", domain.VerifierBotUserID))
-	}
 	updatesService := updates.NewService(updateStateStore, updateEventStore, updates.WithLogger(logger.Named("app").Named("updates")))
 	var appUpdateResolver updatecdn.Resolver
 	if cfg.UpdateServiceURL != "" {
@@ -2615,6 +2478,8 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 		Moderation:                   moderationService,
 		Users:                        usersService,
 		Usernames:                    usernamesService,
+		CollectiblePhones:            collectiblePhoneStore,
+		AccountRatings:               ratingService,
 		BotVerifications:             botVerificationService,
 		TelegramLogin:                telegramLoginRPCDependency(telegramLoginService),
 		Updates:                      updatesService,
@@ -2652,6 +2517,7 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 		MainTabs:                     postgres.NewPeerMainTabStore(pool),
 		Passkey:                      passkeyService,
 		Themes:                       themeService,
+		GeoIP:                        geoIPResolver,
 		GroupCalls:                   groupCallsService,
 		LiveStreams:                  liveStreamDep(liveStreamService),
 		SFU:                          sfuService,
@@ -2715,12 +2581,11 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 		PeerIdentities:      router,
 		BaseUsers:           userCache,
 		BotProfiles:         botsService,
+		StarGifts:           giftsService,
 		AccountSettings:     router,
 		UserProjectionFacts: userProjectionFacts,
 	}, logger.Named("store").Named("read-model-listener"))
 	go readModelListener.Run(ctx)
-	go ratingapp.NewRecomputeWorker(ratingService, logger.Named("rating").Named("recompute"),
-		cfg.RatingRecomputeInterval, cfg.RatingRecomputeBatch).Run(ctx)
 	activeSessions.SetLifecycleObserver(router)
 	// Collectible name auctions. The on-chain escrow is wired only when the
 	// contract and the custody wallet that owns it are both configured; otherwise
@@ -2860,20 +2725,18 @@ func run(logger *zap.Logger, level zap.AtomicLevel, opts runOptions) error {
 		logger.Warn("third-party verification push is not implemented by the RPC edge",
 			zap.String("expected_hook", "rpc.Router.NotifyPeerBotVerification"))
 	}
+	go ratingapp.NewRecomputeWorker(ratingService, logger.Named("rating").Named("recompute"),
+		cfg.RatingRecomputeInterval, cfg.RatingRecomputeBatch).Run(ctx)
 	// Applicant notifications are delivered from a durable outbox, never inside the
 	// decision transaction: @verifybot may be blocked and the panel must not wait on
 	// a message send.
 	go verificationapp.NewNotificationWorker(verificationService, logger.Named("verification").Named("notify"),
 		cfg.VerificationNotifyInterval, cfg.VerificationNotifyBatch).Run(ctx)
-	// System broadcasts (admin panel "Broadcasts" -- a message from 777000 to
-	// all/selected users) are delivered from the same kind of durable outbox as
-	// applicant notifications above: an admin creating one for every user must
-	// not wait on however long sending to all of them takes.
 	go broadcastapp.NewWorker(broadcastService, broadcastapp.WorkerConfig{
 		Interval:         cfg.BroadcastWorkerInterval,
 		Lease:            cfg.BroadcastWorkerLease,
-		MaterializeBatch: cfg.BroadcastWorkerMaterializeBatch,
-		DeliveryBatch:    cfg.BroadcastWorkerBatch,
+		MaterializeBatch: cfg.BroadcastMaterializeBatch,
+		DeliveryBatch:    cfg.BroadcastDeliveryBatch,
 	}, logger.Named("broadcast").Named("delivery")).Run(ctx)
 	moderationActionOptions := []moderationapp.ActionExecutorOption{
 		moderationapp.WithAccountDeletionNotifier(router),

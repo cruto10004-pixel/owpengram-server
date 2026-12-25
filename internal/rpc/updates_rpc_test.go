@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/owpengram/owpengram-td/bin"
-	"github.com/owpengram/owpengram-td/clock"
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/bin"
+	"github.com/iamxvbaba/td/clock"
+	"github.com/iamxvbaba/td/tg"
 	"go.uber.org/zap/zaptest"
 
 	appchannels "telesrv/internal/app/channels"
@@ -215,7 +215,7 @@ func TestSignInServiceNotificationMatchesEnterpriseShape(t *testing.T) {
 	if update.Popup || update.InboxDate == 0 || update.Media == nil {
 		t.Fatalf("notification flags/media = popup %v inbox %d media %T", update.Popup, update.InboxDate, update.Media)
 	}
-	for _, want := range []string{"New login.", "Test User", "OwpenGram Desktop", "Settings > Devices"} {
+	for _, want := range []string{"New login.", "Test User", "Telesrv Desktop", "Settings > Devices"} {
 		if !strings.Contains(update.Message, want) {
 			t.Fatalf("notification message %q missing %q", update.Message, want)
 		}

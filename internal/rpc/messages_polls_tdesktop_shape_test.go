@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/tg"
 )
 
 // Regression: the real request shape of TDesktop creating a poll

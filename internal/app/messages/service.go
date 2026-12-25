@@ -17,6 +17,7 @@ type Service struct {
 	photos    userprojection.ProfilePhotoProvider
 	privacy   userprojection.PrivacyEvaluator
 	freezes   userprojection.AccountFreezeProvider
+	phones    userprojection.CollectiblePhoneProvider
 	versions  store.ReadModelVersionStore
 	projector *userprojection.Projector
 	// viewerProjectionComplete is true only when every viewer-scoped user
@@ -128,8 +129,9 @@ func NewService(messages store.MessageStore, dialogs store.DialogStore, opts ...
 		userprojection.WithPhotoProvider(s.photos),
 		userprojection.WithPrivacyEvaluator(s.privacy),
 		userprojection.WithAccountFreezeProvider(s.freezes),
+		userprojection.WithCollectiblePhoneProvider(s.phones),
 	)
-	s.viewerProjectionComplete = s.contacts != nil && s.photos != nil && s.privacy != nil && s.freezes != nil
+	s.viewerProjectionComplete = s.contacts != nil && s.photos != nil && s.privacy != nil && s.freezes != nil && s.phones != nil
 	return s
 }
 
@@ -667,7 +669,34 @@ func (s *Service) PinPrivateMessage(ctx context.Context, userID int64, req domai
 	if req.OwnerUserID != userID {
 		return domain.PinPrivateMessageResult{OwnerUserID: userID}, domain.ErrMessageIDInvalid
 	}
-	return s.messages.PinPrivateMessage(ctx, req)
+	var serviceReq domain.SendPrivateTextRequest
+	var automation businessAutomationContext
+	var automationOK bool
+	if req.Pinned && !req.PmOneside && req.Peer.ID != userID {
+		if err := s.ensureCanSend(ctx, userID); err != nil {
+			return domain.PinPrivateMessageResult{OwnerUserID: userID}, err
+		}
+		serviceReq = domain.SendPrivateTextRequest{
+			SenderUserID: userID, RecipientUserID: req.Peer.ID, Date: req.Date, Silent: req.Silent,
+			RecipientBlocked: req.RecipientBlocked, OriginAuthKeyID: req.OriginAuthKeyID, OriginSessionID: req.OriginSessionID,
+			Media:   &domain.MessageMedia{Kind: domain.MessageMediaKindService, ServiceAction: &domain.MessageServiceAction{Kind: domain.MessageServiceActionPinMessage}},
+			ReplyTo: &domain.MessageReply{MessageID: req.MessageID, Peer: req.Peer},
+		}
+		automation, automationOK = s.prepareBusinessAutomation(ctx, serviceReq)
+	}
+	res, err := s.messages.PinPrivateMessage(ctx, req)
+	// Preserve normal private-send observers, only after the combined commit.
+	if err == nil && res.ServiceMessage.SenderMessage.ID != 0 {
+		serviceReq.RandomID = res.ServiceMessage.SenderMessage.RandomID
+		serviceReq.Date = res.ServiceMessage.SenderMessage.Date
+		if automationOK {
+			s.runBusinessAutomation(ctx, serviceReq, res.ServiceMessage, automation)
+		}
+		if s.botResponder != nil && s.botResponder.HandlesBot(req.Peer.ID) {
+			s.botResponder.OnPrivateMessage(ctx, req.Peer.ID, res.ServiceMessage.RecipientMessage, domain.ClientSessionMetadata{})
+		}
+	}
+	return res, err
 }
 
 // UnpinAllPrivateMessages clears all pins between the current account and a private peer.

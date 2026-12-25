@@ -184,9 +184,6 @@ type StarGiftCollectibleAttribute struct {
 	SortOrder             int
 	Animation             *StarGiftAnimation
 	Blob                  *FileBlob
-	// ThumbBlob is the Document's raster "m" thumb (see stargifts'
-	// documentRasterThumb); nil when none could be rendered.
-	ThumbBlob *FileBlob
 }
 
 // StarGiftCollectibleRevision is an immutable, publishable attribute pool for one regular gift.
@@ -382,6 +379,17 @@ const (
 // Since every bid must clear the one before it, an uncapped auction escalates into
 // that range on its own.
 const MaxStarGiftAuctionBidStars int64 = 10_000_000
+
+// StarGiftResaleFloorMultiple is the maximum magnitude a listing may exceed the
+// gift's base release price and still count toward the dynamic resale floor
+// (resell_min_stars / floor_price). The floor is computed as the cheapest active
+// listing for the gift type, but a single overpriced "troll" listing (set far
+// above the ~base price on purpose) would otherwise hijack that MIN and become
+// the enforced floor for every future listing of the same gift. Listings above
+// multiple×base are ignored by the floor projection while still remaining
+// visible and purchasable — the floor stays market-driven and per-gift, never an
+// absolute hardcoded minimum.
+const StarGiftResaleFloorMultiple int64 = 10
 
 type StarGiftAmount struct {
 	Currency StarGiftCurrency
@@ -1053,7 +1061,6 @@ type StarGiftCatalogWrite struct {
 	SortOrder            int
 	Document             Document
 	Blob                 FileBlob
-	ThumbBlob            *FileBlob // the Document's raster "m" thumb, when one was rendered
 	Animation            StarGiftAnimation
 	Actor                string
 	CommandID            string
@@ -1632,7 +1639,7 @@ func EncodeSavedStarGiftListCursor(pinnedOrder, date int, id int64) string {
 	if pinnedOrder < 0 || date < 0 || id <= 0 {
 		return ""
 	}
-	raw := "v1:" + strconv.Itoa(pinnedOrder) + ":" + strconv.FormatInt(id, 10)
+	raw := "v2:" + strconv.Itoa(pinnedOrder) + ":" + strconv.Itoa(date) + ":" + strconv.FormatInt(id, 10)
 	return base64.RawURLEncoding.EncodeToString([]byte(raw))
 }
 
@@ -1647,18 +1654,22 @@ func DecodeSavedStarGiftListCursor(s string) (SavedStarGiftListCursor, bool) {
 		return SavedStarGiftListCursor{}, false
 	}
 	parts := strings.Split(string(raw), ":")
-	if len(parts) != 3 || parts[0] != "v1" {
+	if len(parts) != 4 || parts[0] != "v2" {
 		return SavedStarGiftListCursor{}, false
 	}
 	order, err := strconv.ParseInt(parts[1], 10, 32)
 	if err != nil || order < 0 {
 		return SavedStarGiftListCursor{}, false
 	}
-	id, err := strconv.ParseInt(parts[2], 10, 64)
+	date, err := strconv.ParseInt(parts[2], 10, 32)
+	if err != nil || date < 0 {
+		return SavedStarGiftListCursor{}, false
+	}
+	id, err := strconv.ParseInt(parts[3], 10, 64)
 	if err != nil || id <= 0 {
 		return SavedStarGiftListCursor{}, false
 	}
-	return SavedStarGiftListCursor{PinnedOrder: int(order), ID: id}, true
+	return SavedStarGiftListCursor{PinnedOrder: int(order), Date: int(date), ID: id}, true
 }
 
 // EncodeSavedStarGiftPriceCursor encodes the keyset cursor for sort_by_value ordering

@@ -79,7 +79,7 @@ SELECT enabled, token_epoch, permissions FROM admin_console_users WHERE id = $1`
 	return enabled, epoch, permissions, nil
 }
 
-// ListAdminConsoleUsers returns every operator, newest last so the list reads
+// ListAdminConsoleUsers returns every operator, oldest first so the list reads
 // like the order they were added.
 func (s *readStore) ListAdminConsoleUsers(ctx context.Context) ([]AdminConsoleUser, error) {
 	rows, err := s.pool.Query(ctx, `
@@ -122,4 +122,15 @@ WHERE enabled
 		return 0, fmt.Errorf("count admin console users with permission: %w", err)
 	}
 	return n, nil
+}
+
+// touchAdminConsoleLogin stamps the login time on a named account, best
+// effort. It is called after a successful login only, so a failure here must
+// never fail the login itself.
+func (s *readStore) touchAdminConsoleLogin(ctx context.Context, id int64) {
+	if s == nil || s.pool == nil || id <= 0 {
+		return
+	}
+	_, _ = s.pool.Exec(ctx, `
+UPDATE admin_console_users SET last_login_at = now() WHERE id = $1`, id)
 }

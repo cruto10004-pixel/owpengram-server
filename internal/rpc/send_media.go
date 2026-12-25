@@ -9,7 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/tg"
 	"go.uber.org/zap"
 
 	"telesrv/internal/domain"
@@ -1259,8 +1259,6 @@ func mediaUploadErr(err error) error {
 	switch {
 	case errors.Is(err, domain.ErrFilePartsInvalid):
 		return filePartsInvalidErr()
-	case errors.Is(err, domain.ErrFileTooLarge):
-		return fileTooBigErr()
 	case errors.Is(err, domain.ErrPhotoInvalid):
 		return photoInvalidErr()
 	case errors.Is(err, domain.ErrDocumentInvalid):

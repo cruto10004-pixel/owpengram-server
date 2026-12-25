@@ -9,8 +9,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/owpengram/owpengram-td/tg"
-	"github.com/owpengram/owpengram-td/tgerr"
+	"github.com/iamxvbaba/td/tg"
+	"github.com/iamxvbaba/td/tgerr"
 
 	"telesrv/internal/domain"
 )
@@ -536,19 +536,24 @@ func (r *Router) sendSingleSendMessage(ctx context.Context, req *tg.MessagesSend
 }
 
 func messageSendErr(err error) error {
+	var paymentRequired *domain.StarsPaymentRequiredError
 	switch {
+	case errors.As(err, &paymentRequired) && paymentRequired.Stars > 0:
+		return allowPaymentRequiredErr(paymentRequired.Stars)
+	case errors.Is(err, domain.ErrStarsInsufficient):
+		return balanceTooLowErr()
 	case errors.Is(err, domain.ErrUserFrozen):
 		return frozenMethodInvalidErr()
+	case errors.Is(err, domain.ErrChatForwardsRestricted):
+		return chatForwardsRestrictedErr()
+	case errors.Is(err, domain.ErrQuoteTextInvalid):
+		return quoteTextInvalidErr()
 	case errors.Is(err, domain.ErrReplyMessageIDInvalid):
 		return replyMessageIDInvalidErr()
 	case errors.Is(err, domain.ErrMessageRandomIDDuplicate):
 		return randomIDDuplicateErr()
 	case errors.Is(err, domain.ErrMessageEmpty):
 		return messageEmptyErr()
-	case errors.Is(err, domain.ErrChatForwardsRestricted):
-		return chatForwardsRestrictedErr()
-	case errors.Is(err, domain.ErrQuoteTextInvalid):
-		return quoteTextInvalidErr()
 	case errors.Is(err, domain.ErrPeerDeleted):
 		// The official shape for writing to an account that no longer exists:
 		// the peer is not a valid target, not a permission problem.
@@ -618,7 +623,7 @@ func (r *Router) messageReplyFromInput(ctx context.Context, userID int64, peer d
 	if inputPeer, ok := reply.GetReplyToPeerID(); ok {
 		parsed, err := r.checkedMessageReadPeer(ctx, userID, inputPeer, false)
 		if err != nil {
-			if tgerr.Is(err, "INTERNAL_SERVER_ERROR") {
+			if e, ok := tgerr.As(err); ok && e.Code >= 500 {
 				return nil, err
 			}
 			return nil, replyMessageIDInvalidErr()
@@ -934,6 +939,9 @@ func tgPrivateMessageUpdates(event domain.UpdateEvent, msg domain.Message, rando
 		Pts:      event.Pts,
 		PtsCount: event.PtsCount,
 	})
+	if balance := tgGiftStarsBalanceUpdate(msg); balance != nil {
+		updates = append(updates, balance)
+	}
 	date := event.Date
 	if date == 0 {
 		date = msg.Date
@@ -945,6 +953,18 @@ func tgPrivateMessageUpdates(event domain.UpdateEvent, msg domain.Message, rando
 		Date:    date,
 		Seq:     0, // private chats keep no account-level seq, always 0 (clients sync by pts only)
 	}
+}
+
+func tgGiftStarsBalanceUpdate(msg domain.Message) tg.UpdateClass {
+	if msg.Out || msg.Media == nil || msg.Media.ServiceAction == nil ||
+		msg.Media.ServiceAction.Kind != domain.MessageServiceActionGiftStars {
+		return nil
+	}
+	action := msg.Media.ServiceAction.GiftStars
+	if action == nil || action.BalanceAfter < 0 {
+		return nil
+	}
+	return &tg.UpdateStarsBalance{Balance: &tg.StarsAmount{Amount: action.BalanceAfter}}
 }
 
 // tgPrivateSendResultUpdates returns a complete send acknowledgement for exact

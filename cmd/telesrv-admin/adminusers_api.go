@@ -23,7 +23,6 @@ import (
 // /api/actions/* route that takes a reason, runs as a dry run first and returns
 // an admin.CommandResult. Granting somebody the run of the console deserves the
 // same "here is what this will do, confirm it" step as freezing an account.
-//
 // Executions go through runOperatorCommand (admin_command_runner.go), which
 // binds the mutation, the admin_commands row and the audit row into one
 // transaction, makes command_id idempotent and serialises the last-manager
@@ -39,9 +38,9 @@ func (s *server) requireAdminsManage(next http.Handler) http.Handler {
 // can show, without leaking the constraint name.
 var errAdminUsernameTaken = errors.New("username is already taken")
 
-// errLastManagerStanding guards against an edit that would leave nobody able to
-// administer operators. The break-glass credential could still recover it, but
-// that is a recovery path, not a thing to walk into by accident.
+// errLastManagerStanding guards against a named operator removing the final
+// enabled admins.manage grant. The break-glass login may deliberately recover
+// or replace that grant, but an ordinary session must never be mistaken for it.
 var errLastManagerStanding = errors.New("this would leave no enabled account able to manage operators")
 
 // errUsernameReserved guards the break-glass name, which authentication
@@ -50,7 +49,7 @@ var errUsernameReserved = errors.New("this username is reserved for the built-in
 
 // createAdminConsoleUser inserts a new operator. token_epoch starts at 1; there
 // are no sessions to invalidate yet. Kept for the store-level callers and
-// integration tests; the routed mutation executes the same write inside
+// integration tests; the routed mutations execute the same write inside
 // runOperatorCommand's transaction.
 func (s *server) createAdminConsoleUser(ctx context.Context, username, password string, permissions []string, enabled bool) (AdminConsoleUser, error) {
 	var q pgxRunner
@@ -60,9 +59,13 @@ func (s *server) createAdminConsoleUser(ctx context.Context, username, password 
 	return createAdminConsoleUserOn(ctx, q, username, password, permissions, enabled)
 }
 
-// updateAdminConsoleUser changes permissions and/or enabled state. Kept for
-// the store-level callers and integration tests; the routed mutation executes
-// the same write inside runOperatorCommand's transaction.
+// updateAdminConsoleUser changes permissions and/or enabled state.
+//
+// It deliberately does NOT move token_epoch. currentSessionPermissions re-reads
+// this row on every request, so a narrowed permission set applies from the
+// operator's next request and a disabled account is refused outright -- both
+// without ending a session. Bumping the epoch here would only sign someone out
+// mid-task to achieve what the re-read already achieves.
 func (s *server) updateAdminConsoleUser(ctx context.Context, id int64, permissions []string, enabled bool) (AdminConsoleUser, error) {
 	var q pgxRunner
 	if s != nil && s.read != nil {
@@ -72,9 +75,8 @@ func (s *server) updateAdminConsoleUser(ctx context.Context, id int64, permissio
 }
 
 // setAdminConsoleUserPassword replaces the hash and bumps the epoch, so a
-// password change signs out whoever was using the old one. Kept for the
-// store-level callers and integration tests; the routed mutation executes the
-// same write inside runOperatorCommand's transaction.
+// password change signs out whoever was using the old one -- which is the
+// point of changing it after a suspected compromise.
 func (s *server) setAdminConsoleUserPassword(ctx context.Context, id int64, password string) error {
 	var q pgxRunner
 	if s != nil && s.read != nil {
@@ -83,45 +85,10 @@ func (s *server) setAdminConsoleUserPassword(ctx context.Context, id int64, pass
 	return setAdminConsoleUserPasswordOn(ctx, q, id, password)
 }
 
-// guardManagerRemoval refuses an edit that would leave nobody able to manage
-// operators. Kept for integration tests that drive it directly off the pool;
-// the routed mutation runs guardManagerRemovalTx inside the command
-// transaction instead, serialised on the advisory lock.
-func (s *server) guardManagerRemoval(ctx context.Context, id int64, permissions []string, enabled bool) error {
-	var q pgxRunner
-	if s != nil && s.read != nil {
-		q = s.read.pool
-	}
-	return guardManagerRemovalOn(ctx, q, id, permissions, enabled)
-}
-
-// validatePermissions refuses anything outside the assignable vocabulary. The
-// wildcard is not in that list (see assignablePermissions) but is explicitly
-// allowed here too: a named operator can hold "*" the same way the
-// break-glass login does, via the "Full access" toggle in the admin panel.
-func validatePermissions(permissions []string) error {
-	assignable := assignablePermissions()
-	for _, p := range permissions {
-		if p == permissionAll {
-			continue
-		}
-		found := false
-		for _, allowed := range assignable {
-			if p == allowed {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return fmt.Errorf("unknown permission %q", p)
-		}
-	}
-	return nil
-}
-
 // normalisePermissions trims, de-duplicates and collapses to the wildcard when
 // it is present, so "*" plus a list cannot be stored as something that reads
-// narrower than it is.
+// narrower than it is. The wildcard itself is refused by validatePermissions
+// for named accounts; this keeps legacy rows and the break-glass path working.
 func normalisePermissions(in []string) []string {
 	seen := make(map[string]struct{}, len(in))
 	out := make([]string, 0, len(in))
@@ -251,6 +218,10 @@ func (s *server) handleUpdateAdminUserAPI(w http.ResponseWriter, r *http.Request
 	const action = "set-admin-operator-access"
 	enabled := body.Enabled == nil || *body.Enabled
 	permissions := normalisePermissions(body.Permissions)
+	// Who is running this edit. 0 is the break-glass login, which has no row
+	// and therefore cannot be the account being edited -- an important
+	// distinction for the last-manager guard below.
+	actingID := operatorIDFromContext(r.Context())
 	params := map[string]any{"id": body.ID, "permissions": permissions, "enabled": enabled}
 
 	fn := func(ctx context.Context, tx pgx.Tx) (admin.CommandResult, error) {
@@ -260,9 +231,11 @@ func (s *server) handleUpdateAdminUserAPI(w http.ResponseWriter, r *http.Request
 		if err := validatePermissions(permissions); err != nil {
 			return admin.CommandResult{}, err
 		}
-		// The guard runs for the dry run too, and inside the command
-		// transaction with the advisory lock when confirmed.
-		if err := guardManagerRemovalTx(ctx, tx, body.ID, permissions, enabled); err != nil {
+		// The guard runs for the dry run too, and inside the command transaction
+		// with the advisory lock when confirmed. Passing the identity, rather
+		// than only whether this is a self-edit, keeps a named request that was
+		// demoted while waiting on the lock distinct from break-glass.
+		if err := guardManagerRemovalTx(ctx, tx, body.ID, permissions, enabled, actingID); err != nil {
 			return admin.CommandResult{}, err
 		}
 		if meta.DryRun {
@@ -297,8 +270,6 @@ func (s *server) handleSetAdminUserPasswordAPI(w http.ResponseWriter, r *http.Re
 	}
 	meta := s.commandMetaFromAPI(r, body.CommandID, body.Reason, body.Confirm, "admin-operator-password")
 	const action = "set-admin-operator-password"
-	// The password is never put in Details -- not even back to the operator
-	// who just typed it -- so params here carry only the target id.
 	params := map[string]any{"id": body.ID}
 
 	fn := func(ctx context.Context, tx pgx.Tx) (admin.CommandResult, error) {
@@ -313,6 +284,8 @@ func (s *server) handleSetAdminUserPasswordAPI(w http.ResponseWriter, r *http.Re
 				Status:  "ok",
 				DryRun:  true,
 				Message: fmt.Sprintf("Would set a new password for operator #%d. Their existing sessions would be signed out.", body.ID),
+				// The password itself is never echoed, not even back to the
+				// operator who just typed it.
 				Details: params,
 			}, nil
 		}
@@ -353,4 +326,20 @@ func enabledWord(enabled bool) string {
 		return "enabled"
 	}
 	return "disabled"
+}
+
+// guardManagerRemoval is the pool-level last-manager fence kept for the
+// store-level callers and integration tests. The routed mutations run the
+// transaction-shaped guardManagerRemovalTx instead (admin_command_runner.go),
+// which serialises the count-and-edit under the advisory lock. actingID is 0
+// only for the built-in break-glass login.
+func (s *server) guardManagerRemoval(ctx context.Context, id int64, permissions []string, enabled bool, actingID int64) error {
+	var q pgxRunner
+	if s != nil && s.read != nil {
+		q = s.read.pool
+	}
+	if q == nil {
+		return fmt.Errorf("read store is not configured")
+	}
+	return guardManagerRemovalOn(ctx, q, id, permissions, enabled, actingID)
 }

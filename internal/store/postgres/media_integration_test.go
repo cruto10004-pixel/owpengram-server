@@ -3,12 +3,14 @@ package postgres
 import (
 	"bytes"
 	"context"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"telesrv/internal/domain"
+	"telesrv/internal/store"
 )
 
 // TestMediaStoreRoundTrip verifies the write/read round trip for MediaStore's tables (including

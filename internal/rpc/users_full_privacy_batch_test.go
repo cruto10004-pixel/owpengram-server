@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/owpengram/owpengram-td/clock"
+	"github.com/iamxvbaba/td/clock"
 	"go.uber.org/zap/zaptest"
 
 	"telesrv/internal/domain"
@@ -35,6 +35,17 @@ func (p *userFullBatchPrivacy) CanSeeBatch(_ context.Context, ownerUserIDs []int
 		out[ownerID] = owner
 	}
 	return out, nil
+}
+
+type userFullScalarPrivacy struct {
+	stubPrivacy
+	visible map[domain.PrivacyKey]bool
+	calls   int
+}
+
+func (p *userFullScalarPrivacy) CanSee(_ context.Context, _, _ int64, key domain.PrivacyKey) (bool, error) {
+	p.calls++
+	return p.visible[key], nil
 }
 
 func TestBuildUserFullProjectionBatchesPrivacyAndFailsClosedOnMissingKeys(t *testing.T) {
@@ -72,6 +83,29 @@ func TestBuildUserFullProjectionBatchesPrivacyAndFailsClosedOnMissingKeys(t *tes
 	}
 	if _, ok := full.GetSavedMusic(); ok {
 		t.Fatal("missing saved-music visibility defaulted to visible")
+	}
+}
+
+func TestBuildUserFullProjectionRetainsScalarPrivacyFallback(t *testing.T) {
+	privacy := &userFullScalarPrivacy{visible: map[domain.PrivacyKey]bool{
+		domain.PrivacyKeyAbout:         true,
+		domain.PrivacyKeyPhoneCall:     true,
+		domain.PrivacyKeyPhoneP2P:      true,
+		domain.PrivacyKeyVoiceMessages: true,
+		domain.PrivacyKeyProfilePhoto:  true,
+		domain.PrivacyKeySavedMusic:    true,
+		domain.PrivacyKeyBirthday:      true,
+	}}
+	r := New(Config{}, Deps{Privacy: privacy}, zaptest.NewLogger(t), clock.System)
+	full, err := r.buildUserFullProjection(context.Background(), 10, domain.User{ID: 20, About: "visible"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if privacy.calls != 7 {
+		t.Fatalf("scalar privacy calls=%d, want 7", privacy.calls)
+	}
+	if full.About != "visible" || !full.PhoneCallsAvailable || full.PhoneCallsPrivate || full.VoiceMessagesForbidden {
+		t.Fatalf("scalar privacy projection=%+v", full)
 	}
 }
 

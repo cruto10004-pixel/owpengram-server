@@ -23,29 +23,10 @@ import (
 	"telesrv/internal/hoststats"
 )
 
-// hostStatsPollInterval is how often the dashboard's CPU/RAM/disk snapshot
-// refreshes. A few seconds is frequent enough for an operator glancing at
-// the panel without polling disk/proc on every tick.
-const hostStatsPollInterval = 5 * time.Second
-
-const defaultAdminAPIAddr = "127.0.0.1:2599"
-
-// bootID is a random value generated once per process start, exposed via
-// GET /api/session -- see that handler's doc comment for why (the
-// Restart/Update polling flow's way of detecting a genuinely new admin
-// process, not just a slow-to-respond old one).
-var bootID = newBootID()
-
-func newBootID() string {
-	buf := make([]byte, 16)
-	if _, err := rand.Read(buf); err != nil {
-		// crypto/rand failing is effectively unheard of on any real target
-		// this binary runs on; falling back to the wall clock still gives a
-		// value that changes across restarts, which is all this is for.
-		return fmt.Sprintf("t%d", time.Now().UnixNano())
-	}
-	return hex.EncodeToString(buf)
-}
+const (
+	defaultAdminAPIAddr   = "127.0.0.1:2599"
+	hostStatsPollInterval = 5 * time.Second
+)
 
 func main() {
 	if err := run(); err != nil {
@@ -60,7 +41,6 @@ func run() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	requestShutdown = stop
 
 	pool, err := pgxpool.New(ctx, cfg.PostgresDSN)
 	if err != nil {
@@ -75,8 +55,6 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	go srv.updates.Run(ctx)
-	go srv.stats.warm(ctx)
 	httpServer := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           srv.routes(),
@@ -112,50 +90,29 @@ type uiConfig struct {
 	// entry, so introducing the permission model never locks an operator out of a
 	// panel that worked before.
 	Permissions []string
-	// HideThirdPartyVerification mirrors config.HideThirdPartyVerification
-	// (TELESRV_HIDE_THIRD_PARTY_VERIFICATION, default true): while true, every
-	// botverification.* route refuses with 404 regardless of session
-	// permissions, and the session/login response tells the frontend to hide
-	// the "Third-party marks" nav entry and its routes.
-	HideThirdPartyVerification bool
-	// DonationsEnabled mirrors config.DonationsEnabled (TELESRV_DONATIONS_ENABLED,
-	// default true): while false, every donations.* route refuses with 404
-	// regardless of session permissions, and the session/login response tells
-	// the frontend to hide the "Donations" nav entry and its route. The
-	// server-side feature itself is already a no-op when disabled (see
-	// cmd/telesrv/main.go's donationsService wiring) -- this only keeps the
-	// panel from offering a section whose every action would just fail.
-	DonationsEnabled bool
-	// UpdateCheckEnabled mirrors config.UpdateCheckEnabled
-	// (TELESRV_UPDATE_CHECK, default true): whether the panel asks GitHub
-	// for a newer server release and shows the "update available" banner.
-	UpdateCheckEnabled bool
 	// IdentityDir mirrors config.IdentityDir -- must point at the same
-	// directory owpengram-server reads, so an identity edit here is visible
-	// over /owpengram/server-info immediately (see internal/identity).
+	// directory the telesrv server reads, so an identity edit here is visible
+	// to the running server immediately (see internal/identity). The name the
+	// server boots with is read once at startup, so a rename here shows up on
+	// the next telesrv restart.
 	IdentityDir string
 	// WelcomeMessagePhoneDefault/WelcomeMessageEmailDefault mirror
-	// config.WelcomeMessage{Phone,Email}Template -- the env-var-resolved
-	// fallback text (TELESRV_WELCOME_MESSAGE_*_TEMPLATE, itself defaulting
-	// to the compiled-in copy) the running owpengram-server process falls
-	// back to whenever the identity panel override is unset. Surfaced as
-	// "the effective default" in the Server Settings login-notifications
-	// panel, assuming both binaries share the same .env.
+	// config.WelcomeMessage{Phone,Email}Template -- the env-var-resolved text
+	// telesrv falls back to whenever the identity panel override is unset.
+	// Surfaced as "effective default" on the identity screen so the panel can
+	// show what would be sent and offer a one-click Reset, assuming both
+	// binaries share the same .env.
 	WelcomeMessagePhoneDefault string
 	WelcomeMessageEmailDefault string
 	// LoginCodeMessageDefault mirrors config.LoginCodeMessageTemplate -- the
-	// env-var-resolved fallback text (TELESRV_LOGIN_CODE_MESSAGE_TEMPLATE,
-	// itself defaulting to the compiled-in copy) the running owpengram-server
-	// process falls back to whenever the identity panel override is unset.
-	// Same "effective default" contract as WelcomeMessage{Phone,Email}Default.
+	// delivery-message text the telesrv process falls back to whenever the
+	// identity panel override is unset. Same "effective default" contract as
+	// the two fields above.
 	LoginCodeMessageDefault string
-	// RepoRoot is where Server Settings' Restart/Update/.env-editing (see
-	// internal/procctl) operate: bin/, logs/, .env, .env.example and
-	// .server_panel.json are all expected directly under it, exactly as
-	// tui-panel/server-panel.py expects. Defaults to the process's current
-	// working directory, which is correct whenever this binary is launched
-	// from (or by something that cd'd into) the repo root -- true both for a
-	// manual run and for how the TUI itself launches it.
+	// RepoRoot is the working directory the .env editor (see
+	// internal/procctl) operates on: it reads .env.example for the field
+	// vocabulary and rewrites .env in place. The panel resolves it the same
+	// way config.Load does -- the process working directory.
 	RepoRoot string
 	// RedisAddr/RedisPassword/RedisDB mirror the telesrv-side ephemeral store
 	// settings, used by the Services status page to ping Redis the same way
@@ -218,16 +175,11 @@ func loadConfig() (uiConfig, error) {
 
 	repoRoot, err := os.Getwd()
 	if err != nil {
-		return uiConfig{}, fmt.Errorf("resolve repo root: %w", err)
+		return uiConfig{}, fmt.Errorf("resolve working directory: %w", err)
 	}
-
-	_, serverPortStr, err := net.SplitHostPort(appCfg.ListenAddr)
+	serverPort, err := serverListenPort(appCfg.ListenAddr)
 	if err != nil {
-		return uiConfig{}, fmt.Errorf("parse TELESRV_LISTEN %q: %w", appCfg.ListenAddr, err)
-	}
-	serverPort, err := strconv.Atoi(serverPortStr)
-	if err != nil {
-		return uiConfig{}, fmt.Errorf("parse TELESRV_LISTEN port %q: %w", serverPortStr, err)
+		return uiConfig{}, err
 	}
 
 	return uiConfig{
@@ -240,15 +192,14 @@ func loadConfig() (uiConfig, error) {
 		SessionKey:                 sum[:],
 		DiskStatsPath:              dashboardDiskPath(appCfg),
 		Permissions:                appCfg.AdminUIPermissions,
-		HideThirdPartyVerification: appCfg.HideThirdPartyVerification,
-		DonationsEnabled:           appCfg.DonationsEnabled,
-		UpdateCheckEnabled:         appCfg.UpdateCheckEnabled,
 		IdentityDir:                appCfg.IdentityDir,
 		WelcomeMessagePhoneDefault: appCfg.WelcomeMessagePhoneTemplate,
 		WelcomeMessageEmailDefault: appCfg.WelcomeMessageEmailTemplate,
 		LoginCodeMessageDefault:    appCfg.LoginCodeMessageTemplate,
 		RepoRoot:                   repoRoot,
-		AdvertiseHost:              appCfg.AdvertiseIP,
+		RedisAddr:                  appCfg.RedisAddr,
+		RedisPassword:              appCfg.RedisPassword,
+		RedisDB:                    appCfg.RedisDB,
 		ServerPort:                 serverPort,
 		ConfigMode:                 appCfg.ConfigMode,
 		TrustedProxyCIDRs:          appCfg.TrustedProxyCIDRs,
@@ -261,6 +212,26 @@ func loadConfig() (uiConfig, error) {
 		VaultTokenFile:             appCfg.VaultTokenFile,
 		VaultSecretPath:            appCfg.VaultSecretPath,
 	}, nil
+}
+
+// serverListenPort extracts the TCP port from telesrv's MTProto listen
+// address (config.ListenAddr), defaulting like config does. Only the port is
+// used: the status check always dials 127.0.0.1 so it probes this machine's
+// own telesrv process regardless of what interface it was bound to.
+func serverListenPort(addr string) (int, error) {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		addr = "0.0.0.0:2398"
+	}
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0, fmt.Errorf("parse TELESRV_LISTEN %q: %w", addr, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return 0, fmt.Errorf("parse TELESRV_LISTEN port %q: %w", portStr, err)
+	}
+	return port, nil
 }
 
 func dashboardDiskPath(cfg config.Config) string {

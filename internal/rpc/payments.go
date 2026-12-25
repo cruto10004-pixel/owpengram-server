@@ -2,13 +2,16 @@ package rpc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
+	"time"
 
-	"github.com/owpengram/owpengram-td/tg"
-	"github.com/owpengram/owpengram-td/tgerr"
+	"github.com/iamxvbaba/td/tg"
+	"github.com/iamxvbaba/td/tgerr"
 
-	"github.com/owpengram/owpengram-td/tlprofile"
+	"github.com/iamxvbaba/td/tlprofile"
 	"telesrv/internal/compat/tdesktop"
 	"telesrv/internal/domain"
 )
@@ -65,74 +68,61 @@ func (r *Router) registerPayments(d *tlprofile.Dispatcher) {
 	registerRPC[*tg.PaymentsGetStarsTransactionsRequest](d, tlprofile.SemanticMethodPaymentsGetStarsTransactions, func(ctx context.Context, layerRequest *tg.PaymentsGetStarsTransactionsRequest) (any, error) {
 		return r.onPaymentsGetStarsTransactions(ctx, layerRequest)
 	})
-	registerRPC[*tg.PaymentsGetStarsRevenueAdsAccountURLRequest](d, tlprofile.SemanticMethodPaymentsGetStarsRevenueAdsAccountURL, func(ctx context.Context, layerRequest *tg.PaymentsGetStarsRevenueAdsAccountURLRequest) (any, error) {
-		peer := layerRequest.
-			Peer
-		_ = peer
-
-		userID, _, err := r.currentUserID(ctx)
-		if err != nil {
-			return nil, internalErr()
-		}
-		if _, err := r.checkedDomainPeerFromInputPeer(ctx, userID, peer); err != nil {
-			return nil, err
-		}
-		return &tg.PaymentsStarsRevenueAdsAccountURL{URL: r.publicLink("")}, nil
-	})
-	registerRPC[*tg.PaymentsGetStarsRevenueStatsRequest](d, tlprofile.SemanticMethodPaymentsGetStarsRevenueStats, func(ctx context.Context, req *tg.PaymentsGetStarsRevenueStatsRequest) (any, error) {
-		return r.onPaymentsGetStarsRevenueStats(ctx, req)
-	})
-	registerRPC[*tg.PaymentsGetStarGiftsRequest](d, tlprofile.SemanticMethodPaymentsGetStarGifts, func(ctx context.Context, layerRequest *tg.PaymentsGetStarGiftsRequest) (any, error) {
-		return r.onPaymentsGetStarGifts(ctx, layerRequest.Hash)
-	})
-	registerRPC[*tg.PaymentsGetSavedStarGiftsRequest](d, tlprofile.SemanticMethodPaymentsGetSavedStarGifts, func(ctx context.Context, layerRequest *tg.PaymentsGetSavedStarGiftsRequest) (any, error) {
-		return r.onPaymentsGetSavedStarGifts(ctx, layerRequest)
-	})
-	registerRPC[*tg.PaymentsSaveStarGiftRequest](d, tlprofile.SemanticMethodPaymentsSaveStarGift, func(ctx context.Context, layerRequest *tg.PaymentsSaveStarGiftRequest) (any, error) {
-		return r.onPaymentsSaveStarGift(ctx, layerRequest)
-	})
-	registerRPC[*tg.PaymentsConvertStarGiftRequest](d, tlprofile.SemanticMethodPaymentsConvertStarGift, func(ctx context.Context, layerRequest *tg.PaymentsConvertStarGiftRequest) (any, error) {
-		return r.onPaymentsConvertStarGift(ctx, layerRequest.Stargift)
+	registerRPC[*tg.PaymentsCheckCanSendGiftRequest](d, tlprofile.SemanticMethodPaymentsCheckCanSendGift, func(ctx context.Context, req *tg.PaymentsCheckCanSendGiftRequest) (any, error) {
+		return r.onPaymentsCheckCanSendGift(ctx, req)
 	})
 	registerRPC[*tg.PaymentsGetStarGiftActiveAuctionsRequest](d, tlprofile.SemanticMethodPaymentsGetStarGiftActiveAuctions, func(ctx context.Context, layerRequest *tg.PaymentsGetStarGiftActiveAuctionsRequest) (any, error) {
 		return r.onPaymentsGetStarGiftActiveAuctions(ctx, layerRequest)
 	})
-	registerRPC[*tg.PaymentsGetStarGiftCollectionsRequest](d, tlprofile.SemanticMethodPaymentsGetStarGiftCollections, func(ctx context.Context, layerRequest *tg.PaymentsGetStarGiftCollectionsRequest) (any, error) {
-		return r.onPaymentsGetStarGiftCollections(ctx, layerRequest)
+	registerRPC[*tg.PaymentsGetStarGiftsRequest](d, tlprofile.SemanticMethodPaymentsGetStarGifts, func(ctx context.Context, layerRequest *tg.PaymentsGetStarGiftsRequest) (any, error) {
+		return r.onPaymentsGetStarGifts(ctx, layerRequest.
+			Hash)
 	})
-	r.registerStarGiftLifecycle(d)
-}
-
-// registerStarGiftLifecycle wires everything past the plain buy/save/convert
-// flow: collectible upgrade, crafting, resale and offers, transfer, auction
-// state and profile collections. The paid steps (upgrade, transfer, resale,
-// auction bid) settle through getPaymentForm/sendStarsForm above; these are
-// the calls the client makes around them. Leaving any of them unregistered
-// makes the matching client button silently do nothing (NOT_IMPLEMENTED).
-func (r *Router) registerStarGiftLifecycle(d *tlprofile.Dispatcher) {
-	registerRPC[*tg.PaymentsCheckCanSendGiftRequest](d, tlprofile.SemanticMethodPaymentsCheckCanSendGift, func(ctx context.Context, req *tg.PaymentsCheckCanSendGiftRequest) (any, error) {
-		return r.onPaymentsCheckCanSendGift(ctx, req)
+	registerRPC[*tg.PaymentsGetStarGiftUpgradePreviewRequest](d, tlprofile.SemanticMethodPaymentsGetStarGiftUpgradePreview, func(ctx context.Context, layerRequest *tg.PaymentsGetStarGiftUpgradePreviewRequest) (any, error) {
+		return r.onPaymentsGetStarGiftUpgradePreview(ctx, layerRequest.
+			GiftID)
 	})
-	registerRPC[*tg.PaymentsGetSavedStarGiftRequest](d, tlprofile.SemanticMethodPaymentsGetSavedStarGift, func(ctx context.Context, req *tg.PaymentsGetSavedStarGiftRequest) (any, error) {
-		return r.onPaymentsGetSavedStarGift(ctx, req.Stargift)
+	registerRPC[*tg.PaymentsGetStarGiftUpgradeAttributesRequest](d, tlprofile.SemanticMethodPaymentsGetStarGiftUpgradeAttributes, func(ctx context.Context, layerRequest *tg.PaymentsGetStarGiftUpgradeAttributesRequest) (any, error) {
+		return r.onPaymentsGetStarGiftUpgradeAttributes(ctx, layerRequest.GiftID)
 	})
-	registerRPC[*tg.PaymentsGetStarGiftUpgradePreviewRequest](d, tlprofile.SemanticMethodPaymentsGetStarGiftUpgradePreview, func(ctx context.Context, req *tg.PaymentsGetStarGiftUpgradePreviewRequest) (any, error) {
-		return r.onPaymentsGetStarGiftUpgradePreview(ctx, req.GiftID)
-	})
-	registerRPC[*tg.PaymentsGetStarGiftUpgradeAttributesRequest](d, tlprofile.SemanticMethodPaymentsGetStarGiftUpgradeAttributes, func(ctx context.Context, req *tg.PaymentsGetStarGiftUpgradeAttributesRequest) (any, error) {
-		return r.onPaymentsGetStarGiftUpgradeAttributes(ctx, req.GiftID)
-	})
-	registerRPC[*tg.PaymentsUpgradeStarGiftRequest](d, tlprofile.SemanticMethodPaymentsUpgradeStarGift, func(ctx context.Context, req *tg.PaymentsUpgradeStarGiftRequest) (any, error) {
-		return r.onPaymentsUpgradeStarGift(ctx, req)
-	})
-	registerRPC[*tg.PaymentsGetUniqueStarGiftRequest](d, tlprofile.SemanticMethodPaymentsGetUniqueStarGift, func(ctx context.Context, req *tg.PaymentsGetUniqueStarGiftRequest) (any, error) {
-		return r.onPaymentsGetUniqueStarGift(ctx, req.Slug)
+	registerRPC[*tg.PaymentsGetUniqueStarGiftRequest](d, tlprofile.SemanticMethodPaymentsGetUniqueStarGift, func(ctx context.Context, layerRequest *tg.PaymentsGetUniqueStarGiftRequest) (any, error) {
+		return r.onPaymentsGetUniqueStarGift(ctx, layerRequest.
+			Slug)
 	})
 	registerRPC[*tg.PaymentsGetUniqueStarGiftValueInfoRequest](d, tlprofile.SemanticMethodPaymentsGetUniqueStarGiftValueInfo, func(ctx context.Context, req *tg.PaymentsGetUniqueStarGiftValueInfoRequest) (any, error) {
 		return r.onPaymentsGetUniqueStarGiftValueInfo(ctx, req)
 	})
 	registerRPC[*tg.PaymentsGetResaleStarGiftsRequest](d, tlprofile.SemanticMethodPaymentsGetResaleStarGifts, func(ctx context.Context, req *tg.PaymentsGetResaleStarGiftsRequest) (any, error) {
 		return r.onPaymentsGetResaleStarGifts(ctx, req)
+	})
+	registerRPC[*tg.PaymentsGetPaymentFormRequest](d, tlprofile.SemanticMethodPaymentsGetPaymentForm, func(ctx context.Context, layerRequest *tg.PaymentsGetPaymentFormRequest) (any, error) {
+		return r.onPaymentsGetPaymentForm(ctx, layerRequest)
+	})
+	registerRPC[*tg.PaymentsValidateRequestedInfoRequest](d, tlprofile.SemanticMethodPaymentsValidateRequestedInfo, func(ctx context.Context, req *tg.PaymentsValidateRequestedInfoRequest) (any, error) {
+		return r.onPaymentsValidateRequestedInfo(ctx, req)
+	})
+	registerRPC[*tg.PaymentsSendStarsFormRequest](d, tlprofile.SemanticMethodPaymentsSendStarsForm, func(ctx context.Context, layerRequest *tg.PaymentsSendStarsFormRequest) (any, error) {
+		return r.onPaymentsSendStarsForm(ctx, layerRequest)
+	})
+	registerRPC[*tg.PaymentsSendPaymentFormRequest](d, tlprofile.SemanticMethodPaymentsSendPaymentForm, func(ctx context.Context, req *tg.PaymentsSendPaymentFormRequest) (any, error) {
+		return r.onPaymentsSendPaymentForm(ctx, req)
+	})
+	registerRPC[*tg.PaymentsGetSavedStarGiftsRequest](d, tlprofile.SemanticMethodPaymentsGetSavedStarGifts, func(ctx context.Context, layerRequest *tg.PaymentsGetSavedStarGiftsRequest) (any, error) {
+		return r.onPaymentsGetSavedStarGifts(ctx, layerRequest)
+	})
+	registerRPC[*tg.PaymentsGetSavedStarGiftRequest](d, tlprofile.SemanticMethodPaymentsGetSavedStarGift, func(ctx context.Context, layerRequest *tg.PaymentsGetSavedStarGiftRequest) (any, error) {
+		return r.onPaymentsGetSavedStarGift(ctx, layerRequest.
+			Stargift)
+	})
+	registerRPC[*tg.PaymentsSaveStarGiftRequest](d, tlprofile.SemanticMethodPaymentsSaveStarGift, func(ctx context.Context, layerRequest *tg.PaymentsSaveStarGiftRequest) (any, error) {
+		return r.onPaymentsSaveStarGift(ctx, layerRequest)
+	})
+	registerRPC[*tg.PaymentsConvertStarGiftRequest](d, tlprofile.SemanticMethodPaymentsConvertStarGift, func(ctx context.Context, layerRequest *tg.PaymentsConvertStarGiftRequest) (any, error) {
+		return r.onPaymentsConvertStarGift(ctx, layerRequest.
+			Stargift)
+	})
+	registerRPC[*tg.PaymentsUpgradeStarGiftRequest](d, tlprofile.SemanticMethodPaymentsUpgradeStarGift, func(ctx context.Context, layerRequest *tg.PaymentsUpgradeStarGiftRequest) (any, error) {
+		return r.onPaymentsUpgradeStarGift(ctx, layerRequest)
 	})
 	registerRPC[*tg.PaymentsUpdateStarGiftPriceRequest](d, tlprofile.SemanticMethodPaymentsUpdateStarGiftPrice, func(ctx context.Context, req *tg.PaymentsUpdateStarGiftPriceRequest) (any, error) {
 		return r.onPaymentsUpdateStarGiftPrice(ctx, req)
@@ -170,20 +160,20 @@ func (r *Router) registerStarGiftLifecycle(d *tlprofile.Dispatcher) {
 	registerRPC[*tg.PaymentsToggleChatStarGiftNotificationsRequest](d, tlprofile.SemanticMethodPaymentsToggleChatStarGiftNotifications, func(ctx context.Context, req *tg.PaymentsToggleChatStarGiftNotificationsRequest) (any, error) {
 		return r.onPaymentsToggleChatStarGiftNotifications(ctx, req)
 	})
-	registerRPC[*tg.PaymentsCreateStarGiftCollectionRequest](d, tlprofile.SemanticMethodPaymentsCreateStarGiftCollection, func(ctx context.Context, req *tg.PaymentsCreateStarGiftCollectionRequest) (any, error) {
-		return r.onPaymentsCreateStarGiftCollection(ctx, req)
+	registerRPC[*tg.PaymentsGetStarGiftCollectionsRequest](d, tlprofile.SemanticMethodPaymentsGetStarGiftCollections, func(ctx context.Context, layerRequest *tg.PaymentsGetStarGiftCollectionsRequest) (any, error) {
+		return r.onPaymentsGetStarGiftCollections(ctx, layerRequest)
 	})
-	registerRPC[*tg.PaymentsUpdateStarGiftCollectionRequest](d, tlprofile.SemanticMethodPaymentsUpdateStarGiftCollection, func(ctx context.Context, req *tg.PaymentsUpdateStarGiftCollectionRequest) (any, error) {
-		return r.onPaymentsUpdateStarGiftCollection(ctx, req)
+	registerRPC[*tg.PaymentsCreateStarGiftCollectionRequest](d, tlprofile.SemanticMethodPaymentsCreateStarGiftCollection, func(ctx context.Context, layerRequest *tg.PaymentsCreateStarGiftCollectionRequest) (any, error) {
+		return r.onPaymentsCreateStarGiftCollection(ctx, layerRequest)
 	})
-	registerRPC[*tg.PaymentsDeleteStarGiftCollectionRequest](d, tlprofile.SemanticMethodPaymentsDeleteStarGiftCollection, func(ctx context.Context, req *tg.PaymentsDeleteStarGiftCollectionRequest) (any, error) {
-		return r.onPaymentsDeleteStarGiftCollection(ctx, req)
+	registerRPC[*tg.PaymentsUpdateStarGiftCollectionRequest](d, tlprofile.SemanticMethodPaymentsUpdateStarGiftCollection, func(ctx context.Context, layerRequest *tg.PaymentsUpdateStarGiftCollectionRequest) (any, error) {
+		return r.onPaymentsUpdateStarGiftCollection(ctx, layerRequest)
 	})
-	registerRPC[*tg.PaymentsReorderStarGiftCollectionsRequest](d, tlprofile.SemanticMethodPaymentsReorderStarGiftCollections, func(ctx context.Context, req *tg.PaymentsReorderStarGiftCollectionsRequest) (any, error) {
-		return r.onPaymentsReorderStarGiftCollections(ctx, req)
+	registerRPC[*tg.PaymentsDeleteStarGiftCollectionRequest](d, tlprofile.SemanticMethodPaymentsDeleteStarGiftCollection, func(ctx context.Context, layerRequest *tg.PaymentsDeleteStarGiftCollectionRequest) (any, error) {
+		return r.onPaymentsDeleteStarGiftCollection(ctx, layerRequest)
 	})
-	registerRPC[*tg.PaymentsToggleStarGiftsPinnedToTopRequest](d, tlprofile.SemanticMethodPaymentsToggleStarGiftsPinnedToTop, func(ctx context.Context, req *tg.PaymentsToggleStarGiftsPinnedToTopRequest) (any, error) {
-		return r.onPaymentsToggleStarGiftsPinnedToTop(ctx, req)
+	registerRPC[*tg.PaymentsReorderStarGiftCollectionsRequest](d, tlprofile.SemanticMethodPaymentsReorderStarGiftCollections, func(ctx context.Context, layerRequest *tg.PaymentsReorderStarGiftCollectionsRequest) (any, error) {
+		return r.onPaymentsReorderStarGiftCollections(ctx, layerRequest)
 	})
 	registerRPC[*tg.PaymentsToggleStarGiftsPinnedToTopRequest](d, tlprofile.SemanticMethodPaymentsToggleStarGiftsPinnedToTop, func(ctx context.Context, layerRequest *tg.PaymentsToggleStarGiftsPinnedToTopRequest) (any, error) {
 		return r.onPaymentsToggleStarGiftsPinnedToTop(ctx, layerRequest)
@@ -232,9 +222,13 @@ func (r *Router) onPaymentsAssignPlayMarketTransaction(ctx context.Context, _ *t
 	return nil, tgerr.New(400, "STORE_PAYMENT_UNAVAILABLE")
 }
 
-// onPaymentsGetStarsRevenueStats: telesrv has no channel Star Gift economy, so
-// every peer gets the same zero-balance compatibility response (no channel
-// ledger branch left to read from).
+// onPaymentsGetStarsRevenueStats exposes real channel Star Gift proceeds from
+// the same peer-scoped ledger as getStarsStatus/getStarsTransactions, and real
+// bot invoice proceeds from the bot Stars wallet.
+//
+// Personal user revenue remains the bounded compatibility response: a plain
+// user has no revenue bucket distinct from their own spendable Stars balance,
+// and reporting the latter as income would show spending as earnings.
 func (r *Router) onPaymentsGetStarsRevenueStats(ctx context.Context, req *tg.PaymentsGetStarsRevenueStatsRequest) (*tg.PaymentsStarsRevenueStats, error) {
 	userID, _, err := r.currentUserID(ctx)
 	if err != nil {
@@ -243,10 +237,83 @@ func (r *Router) onPaymentsGetStarsRevenueStats(ctx context.Context, req *tg.Pay
 	if req == nil {
 		return nil, peerIDInvalidErr()
 	}
-	if _, err := r.checkedDomainPeerFromInputPeer(ctx, userID, req.Peer); err != nil {
+	owner, err := r.checkedDomainPeerFromInputPeer(ctx, userID, req.Peer)
+	if err != nil {
 		return nil, err
 	}
-	return tdesktop.StarsRevenueStats(req.GetTon()), nil
+	ton := req.GetTon()
+	if owner.Type != domain.PeerTypeChannel {
+		// The bot wallet is XTR-only: there is no TON variant of bot invoice
+		// proceeds, so a ton=true request keeps the bounded stub.
+		if ton || owner.Type != domain.PeerTypeUser {
+			return tdesktop.StarsRevenueStats(ton), nil
+		}
+		// Re-resolve the peer: a bot wallet is owned by the viewer, so it has
+		// to be admitted before the personal-user stub is returned.
+		botID, createdAt, ok, err := r.botStarsWalletOwner(ctx, userID, req.Peer)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return tdesktop.StarsRevenueStats(ton), nil
+		}
+		return r.botStarsRevenueStats(ctx, userID, botID, createdAt, ton)
+	}
+	if r.deps.Channels == nil {
+		return nil, peerIDInvalidErr()
+	}
+	view, err := r.deps.Channels.ResolveChannel(ctx, userID, owner.ID)
+	if err != nil {
+		return nil, channelInvalidErr(err)
+	}
+	if view.Self.Role != domain.ChannelRoleCreator &&
+		(view.Self.Role != domain.ChannelRoleAdmin || !view.Self.AdminRights.PostMessages) {
+		return nil, tgerr.New(400, "CHAT_ADMIN_REQUIRED")
+	}
+	isCreator := view.Self.Role == domain.ChannelRoleCreator && view.Channel.CreatorUserID == userID
+	if !isCreator && view.Self.Role == domain.ChannelRoleCreator {
+		return nil, tgerr.New(400, "CHAT_ADMIN_REQUIRED")
+	}
+	ledger, ok := r.deps.Gifts.(channelGiftLedgerReader)
+	if !ok {
+		return tdesktop.StarsRevenueStats(ton), nil
+	}
+	var balance int64
+	overallRevenue := int64(0)
+	if ton {
+		balance, err = ledger.ChannelTonBalance(ctx, owner.ID)
+	} else {
+		balance, err = ledger.ChannelStarsBalance(ctx, owner.ID)
+	}
+	if err != nil {
+		return nil, internalErr()
+	}
+	overallRevenue = balance
+	if overall, ok := r.deps.Gifts.(channelRevenueOverallReader); ok {
+		if ton {
+			overallRevenue, err = overall.ChannelTonOverallRevenue(ctx, owner.ID)
+		} else {
+			overallRevenue, err = overall.ChannelStarsOverallRevenue(ctx, owner.ID)
+		}
+		if err != nil {
+			return nil, internalErr()
+		}
+	}
+	stats := tdesktop.StarsRevenueStats(ton)
+	var amount tg.StarsAmountClass = &tg.StarsAmount{Amount: balance}
+	var overallAmount tg.StarsAmountClass = &tg.StarsAmount{Amount: overallRevenue}
+	if ton {
+		amount = &tg.StarsTonAmount{Amount: balance}
+		overallAmount = &tg.StarsTonAmount{Amount: overallRevenue}
+	}
+	// Current/available are the spendable channel balance. Overall remains the
+	// positive lifetime revenue even after creator claims add debit entries.
+	stats.Status.CurrentBalance = amount
+	stats.Status.AvailableBalance = amount
+	stats.Status.OverallRevenue = overallAmount
+	issuer, withdrawalAvailable := r.deps.Gifts.(channelRevenueWithdrawalIssuer)
+	stats.Status.WithdrawalEnabled = isCreator && balance > 0 && withdrawalAvailable && issuer.ChannelRevenueWithdrawalAvailable()
+	return stats, nil
 }
 
 // botStarsRevenueStats reports a bot's own Stars wallet, which holds the XTR
@@ -713,15 +780,60 @@ type channelGiftLedgerReader interface {
 // fine) -- both clients unconditionally read balance (DrKLO StarsAmount deserialization /
 // TDesktop vbalance()).
 func (r *Router) onPaymentsGetStarsStatus(ctx context.Context, req *tg.PaymentsGetStarsStatusRequest) (*tg.PaymentsStarsStatus, error) {
-	userID, owner, err := r.starsLedgerOwnerForPeer(ctx, req.GetPeer())
+	if req == nil {
+		return nil, peerIDInvalidErr()
+	}
+	// A bot wallet is addressed by the bot peer, which the shared star-gift
+	// owner check rejects because it admits only self and channels.
+	//
+	// TDesktop reaches the bot earn screen through this method: it renders the
+	// wallet balance in the bot profile and hides the whole balance section
+	// while that balance is zero. Without this branch the request fails, the
+	// section stays hidden and the revenue chart is never even requested.
+	if status, handled, err := r.botStarsWalletStatus(ctx, req); handled {
+		return status, err
+	}
+	userID, owner, err := r.starGiftLedgerOwner(ctx, req)
 	if err != nil {
 		return nil, err
 	}
 	ton := req != nil && req.GetTon()
-	if ton || owner.Type != domain.PeerTypeUser || r.deps.Stars == nil {
+	if owner.Type == domain.PeerTypeChannel {
+		ledger, ok := r.deps.Gifts.(channelGiftLedgerReader)
+		if !ok {
+			if ton {
+				return emptyStarsStatus(&tg.StarsTonAmount{}), nil
+			}
+			return emptyStarsStatus(&tg.StarsAmount{}), nil
+		}
+		var balance int64
 		if ton {
+			balance, err = ledger.ChannelTonBalance(ctx, owner.ID)
+		} else {
+			balance, err = ledger.ChannelStarsBalance(ctx, owner.ID)
+		}
+		if err != nil {
+			return nil, internalErr()
+		}
+		var amount tg.StarsAmountClass = &tg.StarsAmount{Amount: balance}
+		if ton {
+			amount = &tg.StarsTonAmount{Amount: balance}
+		}
+		out := emptyStarsStatus(amount)
+		out.Chats = r.tgChatsForChannelIDs(ctx, userID, []int64{owner.ID})
+		return out, nil
+	}
+	if ton {
+		if r.deps.Gifts == nil {
 			return emptyStarsStatus(&tg.StarsTonAmount{}), nil
 		}
+		balance, err := r.deps.Gifts.TonBalance(ctx, userID)
+		if err != nil {
+			return nil, internalErr()
+		}
+		return emptyStarsStatus(&tg.StarsTonAmount{Amount: balance}), nil
+	}
+	if r.deps.Stars == nil {
 		return emptyStarsStatus(&tg.StarsAmount{}), nil
 	}
 	bal, err := r.deps.Stars.GetBalance(ctx, userID)
@@ -761,7 +873,7 @@ func (r *Router) onPaymentsGetStarsSubscriptions(ctx context.Context, req *tg.Pa
 	if req == nil || len(req.Offset) > domain.MaxStarsTransactionsOffsetBytes {
 		return nil, inputRequestInvalidErr()
 	}
-	userID, owner, err := r.starsLedgerOwnerForPeer(ctx, req.Peer)
+	userID, owner, err := r.starGiftLedgerOwnerForPeer(ctx, req.Peer)
 	if err != nil {
 		return nil, err
 	}
@@ -781,11 +893,17 @@ func (r *Router) onPaymentsGetStarsSubscriptions(ctx context.Context, req *tg.Pa
 // onPaymentsGetStarsTransactions returns keyset-paginated Stars transactions (same starsStatus
 // envelope). The last page must omit next_offset (flag unset), otherwise DrKLO pages forever.
 func (r *Router) onPaymentsGetStarsTransactions(ctx context.Context, req *tg.PaymentsGetStarsTransactionsRequest) (*tg.PaymentsStarsStatus, error) {
-	var peer tg.InputPeerClass
-	if req != nil {
-		peer = req.Peer
+	if req == nil {
+		return nil, peerIDInvalidErr()
 	}
-	userID, owner, err := r.starsLedgerOwnerForPeer(ctx, peer)
+	// A bot wallet is addressed by the bot peer itself, which the shared
+	// star-gift owner check rejects because it only admits self and channels.
+	// Resolve it first so the bot history reaches the same starsStatus envelope
+	// the official Stars screen pages through.
+	if status, handled, err := r.botStarsWalletTransactions(ctx, req); handled {
+		return status, err
+	}
+	userID, owner, err := r.starGiftTransactionLedgerOwner(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -794,10 +912,68 @@ func (r *Router) onPaymentsGetStarsTransactions(ctx context.Context, req *tg.Pay
 		return nil, err
 	}
 	ton := req != nil && req.GetTon()
-	if ton || owner.Type != domain.PeerTypeUser || r.deps.Stars == nil {
+	if owner.Type == domain.PeerTypeChannel {
+		ledger, ok := r.deps.Gifts.(channelGiftLedgerReader)
+		if !ok {
+			if ton {
+				return emptyStarsStatus(&tg.StarsTonAmount{}), nil
+			}
+			return emptyStarsStatus(&tg.StarsAmount{}), nil
+		}
 		if ton {
+			page, err := ledger.ChannelTonTransactions(ctx, owner.ID, query)
+			if err != nil {
+				return nil, internalErr()
+			}
+			out := emptyStarsStatus(&tg.StarsTonAmount{Amount: page.Balance})
+			if txns := tgTonTransactions(page.Transactions); len(txns) > 0 {
+				out.SetHistory(txns)
+			}
+			if page.NextOffset != "" {
+				out.SetNextOffset(page.NextOffset)
+			}
+			r.enrichChannelTonLedgerStatus(ctx, userID, owner.ID, page.Transactions, out)
+			return out, nil
+		}
+		page, err := ledger.ChannelStarsTransactions(ctx, owner.ID, query)
+		if err != nil {
+			return nil, internalErr()
+		}
+		out := emptyStarsStatus(&tg.StarsAmount{Amount: page.Balance})
+		if txns := tgStarsTransactions(page.Transactions); len(txns) > 0 {
+			out.SetHistory(txns)
+		}
+		if page.NextOffset != "" {
+			out.SetNextOffset(page.NextOffset)
+		}
+		r.enrichChannelStarsLedgerStatus(ctx, userID, owner.ID, page.Transactions, out)
+		return out, nil
+	}
+	if ton {
+		if r.deps.Gifts == nil {
 			return emptyStarsStatus(&tg.StarsTonAmount{}), nil
 		}
+		page, err := r.deps.Gifts.TonTransactions(ctx, userID, query)
+		if err != nil {
+			return nil, internalErr()
+		}
+		out := emptyStarsStatus(&tg.StarsTonAmount{Amount: page.Balance})
+		if txns := tgTonTransactions(page.Transactions); len(txns) > 0 {
+			out.SetHistory(txns)
+		}
+		if page.NextOffset != "" {
+			out.SetNextOffset(page.NextOffset)
+		}
+		ids := make([]int64, 0)
+		for _, txn := range page.Transactions {
+			if txn.Peer.Type == domain.PeerTypeUser {
+				ids = append(ids, txn.Peer.ID)
+			}
+		}
+		out.Users = tgUsersForViewer(userID, r.domainUsersForIDs(ctx, userID, uniqueInt64(ids)))
+		return out, nil
+	}
+	if r.deps.Stars == nil {
 		return emptyStarsStatus(&tg.StarsAmount{}), nil
 	}
 	page, err := r.deps.Stars.ListTransactions(ctx, userID, query)
@@ -849,12 +1025,21 @@ func starsTransactionQuery(req *tg.PaymentsGetStarsTransactionsRequest) (domain.
 	}, nil
 }
 
-// starsLedgerOwnerForPeer resolves the caller and the requested ledger owner.
-// A self peer is always allowed; a channel peer is resolved (so a bad input
-// still fails loudly) but its ledger is not backed yet -- callers fall back to
-// the zero-balance response rather than erroring, matching every other
-// unimplemented-ledger path in this file.
-func (r *Router) starsLedgerOwnerForPeer(ctx context.Context, input tg.InputPeerClass) (int64, domain.Peer, error) {
+func (r *Router) starGiftLedgerOwner(ctx context.Context, req *tg.PaymentsGetStarsStatusRequest) (int64, domain.Peer, error) {
+	if req == nil {
+		return 0, domain.Peer{}, peerIDInvalidErr()
+	}
+	return r.starGiftLedgerOwnerForPeer(ctx, req.Peer)
+}
+
+func (r *Router) starGiftTransactionLedgerOwner(ctx context.Context, req *tg.PaymentsGetStarsTransactionsRequest) (int64, domain.Peer, error) {
+	if req == nil {
+		return 0, domain.Peer{}, peerIDInvalidErr()
+	}
+	return r.starGiftLedgerOwnerForPeer(ctx, req.Peer)
+}
+
+func (r *Router) starGiftLedgerOwnerForPeer(ctx context.Context, input tg.InputPeerClass) (int64, domain.Peer, error) {
 	userID, _, err := r.currentUserID(ctx)
 	if err != nil {
 		return 0, domain.Peer{}, internalErr()
@@ -863,8 +1048,14 @@ func (r *Router) starsLedgerOwnerForPeer(ctx context.Context, input tg.InputPeer
 	if err != nil {
 		return 0, domain.Peer{}, err
 	}
-	if owner.Type == domain.PeerTypeUser && owner.ID != userID {
-		return 0, domain.Peer{}, peerIDInvalidErr()
+	if owner.Type == domain.PeerTypeUser {
+		if owner.ID != userID {
+			return 0, domain.Peer{}, peerIDInvalidErr()
+		}
+		return userID, owner, nil
+	}
+	if err := r.checkStarGiftOwnerPermission(ctx, userID, owner); err != nil {
+		return 0, domain.Peer{}, err
 	}
 	return userID, owner, nil
 }

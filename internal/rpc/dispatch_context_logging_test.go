@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/owpengram/owpengram-td/clock"
+	"github.com/iamxvbaba/td/clock"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )

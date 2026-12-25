@@ -14,40 +14,17 @@
 package identity
 
 import (
-	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const (
 	metaFileName = "identity.json"
 	iconBaseName = "icon"
-	// setupPendingFileName marks an install as not yet through the
-	// first-run wizard. Deliberately a sentinel file next to identity.json,
-	// not a field inside it: identity.json's own content changes *during*
-	// the wizard -- the Identity step saves a name well before Done is ever
-	// reached -- so a signal derived from that content (e.g. "name is set")
-	// flips to "done" the moment that one step is saved, not when the
-	// wizard actually finishes. This file is created once, by quickstart's
-	// bootstrap_env() the moment it creates a fresh .env (see
-	// tui-panel/server-panel.py), and removed once, by MarkSetupComplete --
-	// nothing in between (including a server restart mid-wizard) touches
-	// it, so "still pending" survives every step until Done really is
-	// reached.
-	setupPendingFileName = ".setup_pending"
-	// passwordTemporaryFileName holds the exact value of the password
-	// quickstart's bootstrap_env() generated for the very first login on a
-	// fresh install (see tui-panel/server-panel.py) -- created alongside
-	// setupPendingFileName, never on its own. Storing the value itself
-	// (rather than just the file's existence) is what lets
-	// TemporaryPasswordMatches tell "still the generated one" apart from
-	// "an operator has since set their own", however that happened -- a
-	// manually typed .env edit included, since that never goes through this
-	// package at all.
-	passwordTemporaryFileName = ".admin_password_temporary"
 )
 
 // Info is the editable server identity shown to clients. Name affects the 777000

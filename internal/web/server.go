@@ -19,7 +19,6 @@ import (
 
 	"telesrv/internal/branding"
 	"telesrv/internal/domain"
-	"telesrv/internal/identity"
 	"telesrv/internal/links"
 	"telesrv/internal/seed/catalog"
 )
@@ -94,9 +93,6 @@ type UsernameResolver interface {
 // projection. viewerUserID is always zero for this anonymous Web endpoint.
 type PublicChannelResolver interface {
 	ResolvePublicChannelUsername(ctx context.Context, viewerUserID int64, username string) (domain.Channel, bool, error)
-	// ResolvePublicChannelInvite resolves a private invite-link hash (the
-	// "/+<hash>" landing page) to its target channel/supergroup.
-	ResolvePublicChannelInvite(ctx context.Context, hash string) (domain.Channel, domain.ChannelInvite, bool, error)
 }
 
 type AnonymousPrivacyResolver interface {
@@ -171,8 +167,7 @@ func Start(ctx context.Context, cfg Config, logger *zap.Logger) (*http.Server, e
 			zap.String("public_base_url", cfg.PublicBaseURL),
 			zap.String("app_scheme", cfg.AppScheme),
 			zap.String("app_link_base", cfg.AppLinkBase),
-			zap.String("web_base_url", cfg.WebBaseURL),
-			zap.String("download_url", cfg.DownloadURL))
+			zap.String("web_base_url", cfg.WebBaseURL))
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Warn("Public link Web endpoint exited", zap.Error(err))
 		}
@@ -195,51 +190,31 @@ func newHandler(cfg Config, logger *zap.Logger) (http.Handler, error) {
 	if cfg.StickerSets == nil {
 		return nil, fmt.Errorf("public Web sticker set resolver is nil")
 	}
+	if strings.TrimSpace(cfg.WebBaseURL) == "" {
+		cfg.WebBaseURL = links.DefaultWebBaseURL
+	}
 	if strings.TrimSpace(cfg.AppName) == "" {
 		cfg.AppName = branding.ProductName()
 	}
 	if cfg.PublicBaseURL, err = links.ValidateBaseURL(cfg.PublicBaseURL); err != nil {
 		return nil, fmt.Errorf("public base URL: %w", err)
 	}
+	publicRoutePrefix, err := publicBaseRoutePrefix(cfg.PublicBaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("public base URL route prefix: %w", err)
+	}
 	appLinks, err := links.NewAppLinkBuilder(cfg.AppScheme, cfg.AppLinkBase)
 	if err != nil {
 		return nil, fmt.Errorf("app links: %w", err)
 	}
-	// appLinks.legacyScheme is validated/defaulted internally but private; our
-	// own path-based appURL/appInviteURL/appUsernameURL use the raw field
-	// below directly, so it needs the same validation applied here too.
-	if cfg.AppScheme, err = links.ValidateAppScheme(cfg.AppScheme); err != nil {
-		return nil, fmt.Errorf("app scheme: %w", err)
-	}
-	// WebBaseURL is optional: leaving it unset disables the "Open in Web"
-	// button on the username landing page instead of falling back to a
-	// default URL that would point at someone else's Web client.
-	if strings.TrimSpace(cfg.WebBaseURL) != "" {
-		if cfg.WebBaseURL, err = links.ValidateBaseURL(cfg.WebBaseURL); err != nil {
-			return nil, fmt.Errorf("Web base URL: %w", err)
-		}
-	} else {
-		cfg.WebBaseURL = ""
+	if cfg.WebBaseURL, err = links.ValidateBaseURL(cfg.WebBaseURL); err != nil {
+		return nil, fmt.Errorf("Web base URL: %w", err)
 	}
 	if cfg.AppName, err = links.ValidateAppName(cfg.AppName); err != nil {
 		return nil, fmt.Errorf("app name: %w", err)
 	}
-	if strings.TrimSpace(cfg.DownloadURL) == "" {
-		cfg.DownloadURL = links.DefaultDownloadURL
-	}
-	if cfg.DownloadURL, err = links.ValidateBaseURL(cfg.DownloadURL); err != nil {
-		return nil, fmt.Errorf("download URL: %w", err)
-	}
 	if logger == nil {
 		logger = zap.NewNop()
-	}
-	// links.ValidateBaseURL above guarantees cfg.PublicBaseURL parses with a
-	// non-empty host; publicHost is the bare "host[:port]" used to build
-	// owpg://<host>/<path> deep links (the client reinterprets those as
-	// https://<host>/<path>, see LaunchActivity's "owpg" scheme case).
-	publicHost := cfg.PublicBaseURL
-	if u, err := url.Parse(cfg.PublicBaseURL); err == nil {
-		publicHost = u.Host
 	}
 	h := &handler{
 		stickerSets:        cfg.StickerSets,
@@ -278,7 +253,6 @@ func newHandler(cfg Config, logger *zap.Logger) (http.Handler, error) {
 		mux.HandleFunc("POST /payments/webhook/{provider}", h.paymentWebhook)
 	}
 	mux.HandleFunc("GET /_public/avatar/{username}/{photoID}", h.publicAvatar)
-	mux.HandleFunc("GET /_public/invite-avatar/{hash}/{photoID}", h.publicInviteAvatar)
 	mux.HandleFunc("GET /addstickers/{shortName}", h.addStickers)
 	mux.HandleFunc("GET /addemoji/{shortName}", h.addEmoji)
 	mux.HandleFunc("GET /addlist/{slug}", h.addList)
@@ -413,6 +387,38 @@ func serverlessPrefixHandler(basePath string, serverless http.Handler, next http
 			clone.URL.Path = "/"
 		}
 		serverless.ServeHTTP(w, clone)
+	})
+}
+
+// publicBaseRoutePrefix returns the escaped path used by net/http patterns.
+// links.ValidateBaseURL has already rejected credentials, query and fragment;
+// keeping the escaped path here makes the listener consume the exact path root
+// used by provider-generated bearer URLs.
+func publicBaseRoutePrefix(publicBaseURL string) (string, error) {
+	parsed, err := url.Parse(publicBaseURL)
+	if err != nil {
+		return "", err
+	}
+	prefix := strings.TrimRight(parsed.EscapedPath(), "/")
+	if prefix == "/" {
+		return "", nil
+	}
+	if prefix != "" && !strings.HasPrefix(prefix, "/") {
+		return "", fmt.Errorf("path must be absolute")
+	}
+	return prefix, nil
+}
+
+func registerBearerCapabilityRoute(mux *http.ServeMux, method, pattern string, handler http.HandlerFunc) {
+	mux.Handle(method+" "+pattern, bearerCapabilitySecurityHeaders(handler))
+}
+
+func bearerCapabilitySecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
 	})
 }
 
@@ -717,8 +723,9 @@ func (h *handler) addList(w http.ResponseWriter, r *http.Request) {
 		Description:  lang.Tr("descSharedFolder"),
 		CanonicalURL: h.publicURL("addlist", slug),
 		AppURL:       template.URL(app),
-		DownloadURL:  h.downloadURL,
+		LegacyTgURL:  template.URL(legacyTgURL("addlist", "slug", slug)),
 	}
+	data.AppURLJS = template.JS(strconv.Quote(app))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "public, max-age=60")
 	// The body depends on Accept-Language, and the page is publicly
@@ -918,9 +925,7 @@ func (h *handler) usernameLink(w http.ResponseWriter, r *http.Request) {
 		h.serveUsernameNotFound(w, r, username)
 		return
 	}
-	// owpg://<host>/<username> — built from params BEFORE "domain" is added
-	// below, since owpg encodes the username in the path, not as a query key.
-	app := h.appUsernameURL(peer.username, params)
+	app := h.appLinks.BuildUsername(peer.username, params)
 	params.Set("domain", peer.username)
 	legacy := schemeURLValues("tg", "resolve", params)
 	lang := h.translatorFor(r)
@@ -928,7 +933,6 @@ func (h *handler) usernameLink(w http.ResponseWriter, r *http.Request) {
 	if description == "" {
 		description = peer.fallbackDescription(lang, h.appName)
 	}
-	grad := avatarGradient(peer.id)
 	data := usernamePageData{
 		AppName:      h.appName,
 		Translator:   lang,
@@ -938,25 +942,18 @@ func (h *handler) usernameLink(w http.ResponseWriter, r *http.Request) {
 		Verified:     peer.verified,
 		Extra:        peer.extra(lang),
 		Description:  description,
-		AboutText:    peer.about,
 		CanonicalURL: h.publicUsernameURL(peer.username),
 		HomeURL:      h.publicBaseURL + "/",
-		DownloadURL:  h.downloadURL,
 		AppURL:       template.URL(app),
 		LegacyTgURL:  template.URL(legacy),
 		WebURL:       template.URL(publicWebAppURL(h.webBaseURL, legacy)),
 		ButtonLabel:  peer.buttonLabel(lang),
 		Initials:     peer.initials(),
-		GradFrom:     grad[0],
-		GradTo:       grad[1],
-	}
-	if h.webBaseURL != "" {
-		legacy := schemeURLValues("tg", "resolve", params)
-		data.WebURL = template.URL(publicWebAppURL(h.webBaseURL, legacy))
 	}
 	if peer.hasPhoto {
 		data.PhotoURL = h.publicAvatarURL(peer.username, peer.photo.ID)
 	}
+	data.AppURLJS = template.JS(strconv.Quote(app))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "public, max-age=60, must-revalidate")
 	// The body depends on Accept-Language, and the page is publicly
@@ -964,70 +961,6 @@ func (h *handler) usernameLink(w http.ResponseWriter, r *http.Request) {
 	w.Header().Add("Vary", "Accept-Language")
 	if err := h.templates.execute(w, "username-landing", data); err != nil {
 		h.logger.Error("Render public username page failed", zap.String("username", peer.username), zap.Error(err))
-	}
-}
-
-// inviteLink serves the "/+<hash>" private invite-link preview page: the
-// channel/supergroup's photo, title, and member count, with a Join button
-// that deep-links into the app. It never requires or reveals viewer-specific
-// membership state.
-func (h *handler) inviteLink(w http.ResponseWriter, r *http.Request, hash string) {
-	if !validInviteHashPath(hash) || h.channels == nil {
-		h.serveInviteNotFound(w)
-		return
-	}
-	ch, invite, found, err := h.channels.ResolvePublicChannelInvite(r.Context(), hash)
-	if err != nil {
-		h.logger.Error("Public invite lookup failed", zap.String("invite_hash", hash), zap.Error(err))
-		http.Error(w, "invite lookup failed", http.StatusInternalServerError)
-		return
-	}
-	if !found {
-		h.serveInviteNotFound(w)
-		return
-	}
-	peer, ok, err := h.publicInviteChannelPeer(r.Context(), ch)
-	if err != nil || !ok {
-		if err != nil {
-			h.logger.Error("Public invite channel projection failed", zap.String("invite_hash", hash), zap.Error(err))
-		}
-		h.serveInviteNotFound(w)
-		return
-	}
-	title := peer.title
-	if title == "" {
-		title = strings.TrimSpace(invite.Title)
-	}
-	app := h.appInviteURL(hash)
-	description := peer.about
-	if description == "" {
-		description = peer.fallbackDescription(h.appName)
-	}
-	grad := avatarGradient(peer.id)
-	data := usernamePageData{
-		AppName:      h.appName,
-		AppInitial:   appInitial(h.appName),
-		Title:        title,
-		Verified:     peer.verified,
-		Extra:        peer.extra(),
-		Description:  description,
-		AboutText:    peer.about,
-		CanonicalURL: h.publicInviteURL(hash),
-		HomeURL:      h.publicBaseURL + "/",
-		DownloadURL:  h.downloadURL,
-		AppURL:       template.URL(app),
-		ButtonLabel:  peer.inviteButtonLabel(),
-		Initials:     peer.initials(),
-		GradFrom:     grad[0],
-		GradTo:       grad[1],
-	}
-	if peer.hasPhoto {
-		data.PhotoURL = h.publicInviteAvatarURL(hash, peer.photo.ID)
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "public, max-age=60, must-revalidate")
-	if err := usernameLandingTemplate.Execute(w, data); err != nil {
-		h.logger.Error("Render public invite page failed", zap.String("invite_hash", hash), zap.Error(err))
 	}
 }
 
@@ -1050,39 +983,6 @@ func (h *handler) publicAvatar(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	h.servePeerAvatarPhoto(w, r, peer, photoID, zap.String("username", username))
-}
-
-func (h *handler) publicInviteAvatar(w http.ResponseWriter, r *http.Request) {
-	hash := strings.TrimSpace(r.PathValue("hash"))
-	photoID, err := strconv.ParseInt(r.PathValue("photoID"), 10, 64)
-	if err != nil || photoID <= 0 || !validInviteHashPath(hash) || h.photos == nil || h.channels == nil {
-		http.NotFound(w, r)
-		return
-	}
-	ch, _, found, err := h.channels.ResolvePublicChannelInvite(r.Context(), hash)
-	if err != nil {
-		h.logger.Error("Public invite avatar lookup failed", zap.String("invite_hash", hash), zap.Error(err))
-		http.Error(w, "avatar lookup failed", http.StatusInternalServerError)
-		return
-	}
-	if !found {
-		http.NotFound(w, r)
-		return
-	}
-	peer, ok, err := h.publicInviteChannelPeer(r.Context(), ch)
-	if err != nil || !ok || !peer.hasPhoto || peer.photo.ID != photoID {
-		http.NotFound(w, r)
-		return
-	}
-	h.servePeerAvatarPhoto(w, r, peer, photoID, zap.String("invite_hash", hash))
-}
-
-// servePeerAvatarPhoto streams an already-authorized public peer's profile
-// photo. logField identifies the lookup key (username or invite hash) for
-// diagnostics only; the caller has already verified peer.hasPhoto and that
-// peer.photo.ID matches the requested photoID.
-func (h *handler) servePeerAvatarPhoto(w http.ResponseWriter, r *http.Request, peer publicPeer, photoID int64, logField zap.Field) {
 	size, inline, ok := bestPublicPhotoSize(peer.photo.Sizes)
 	if !ok {
 		http.NotFound(w, r)
@@ -1103,12 +1003,12 @@ func (h *handler) servePeerAvatarPhoto(w http.ResponseWriter, r *http.Request, p
 			Limit:       maxPublicAvatarBytes + 1,
 		})
 		if err != nil {
-			h.logger.Error("Read public avatar blob failed", logField, zap.Int64("photo_id", photoID), zap.Error(err))
+			h.logger.Error("Read public avatar blob failed", zap.String("username", username), zap.Int64("photo_id", photoID), zap.Error(err))
 			http.Error(w, "avatar read failed", http.StatusInternalServerError)
 			return
 		}
 		if !found || chunk.Total <= 0 || chunk.Total > maxPublicAvatarBytes || int64(len(chunk.Bytes)) != chunk.Total {
-			h.logger.Warn("Public avatar blob is missing or outside bounds", logField, zap.Int64("photo_id", photoID), zap.Int64("total", chunk.Total), zap.Int("bytes", len(chunk.Bytes)))
+			h.logger.Warn("Public avatar blob is missing or outside bounds", zap.String("username", username), zap.Int64("photo_id", photoID), zap.Int64("total", chunk.Total), zap.Int("bytes", len(chunk.Bytes)))
 			http.NotFound(w, r)
 			return
 		}
@@ -1121,7 +1021,7 @@ func (h *handler) servePeerAvatarPhoto(w http.ResponseWriter, r *http.Request, p
 	}
 	detected := http.DetectContentType(data)
 	if !safePublicImageType(detected) {
-		h.logger.Warn("Public avatar blob is not a safe raster image", logField, zap.Int64("photo_id", photoID), zap.String("detected_type", detected), zap.String("stored_type", mimeType))
+		h.logger.Warn("Public avatar blob is not a safe raster image", zap.String("username", username), zap.Int64("photo_id", photoID), zap.String("detected_type", detected), zap.String("stored_type", mimeType))
 		http.NotFound(w, r)
 		return
 	}
@@ -1172,8 +1072,9 @@ func (h *handler) serveSet(w http.ResponseWriter, r *http.Request, pathKind stri
 		Description:  lang.Tr("descSet"),
 		CanonicalURL: h.publicURL(canonicalKind, set.ShortName),
 		AppURL:       template.URL(app),
-		DownloadURL:  h.downloadURL,
+		LegacyTgURL:  template.URL(legacyTgURL(canonicalKind, "set", set.ShortName)),
 	}
+	data.AppURLJS = template.JS(strconv.Quote(app))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "public, max-age=60")
 	// The body depends on Accept-Language, and the page is publicly
@@ -1196,14 +1097,6 @@ func (h *handler) publicAvatarURL(username string, photoID int64) string {
 	return h.publicBaseURL + "/_public/avatar/" + url.PathEscape(username) + "/" + strconv.FormatInt(photoID, 10)
 }
 
-func (h *handler) publicInviteURL(hash string) string {
-	return h.publicBaseURL + "/+" + url.PathEscape(hash)
-}
-
-func (h *handler) publicInviteAvatarURL(hash string, photoID int64) string {
-	return h.publicBaseURL + "/_public/invite-avatar/" + url.PathEscape(hash) + "/" + strconv.FormatInt(photoID, 10)
-}
-
 type publicPeerKind string
 
 const (
@@ -1214,7 +1107,6 @@ const (
 )
 
 type publicPeer struct {
-	id          int64
 	kind        publicPeerKind
 	username    string
 	title       string
@@ -1292,7 +1184,6 @@ func (h *handler) publicUserPeer(ctx context.Context, requested string, u domain
 		}
 	}
 	peer := publicPeer{
-		id:       u.ID,
 		kind:     publicPeerUser,
 		username: canonicalUsername,
 		title:    title,
@@ -1318,34 +1209,19 @@ func (h *handler) publicUserPeer(ctx context.Context, requested string, u domain
 
 func (h *handler) publicChannelPeer(ctx context.Context, requested string, ch domain.Channel) (publicPeer, bool, error) {
 	requested = domain.NormalizeUsername(requested)
-	if !validUsernamePath(requested) {
+	if ch.ID == 0 || ch.Deleted || ch.ParticipantsCount < 0 || (!ch.Broadcast && !ch.Megagroup) || !validUsernamePath(requested) {
 		return publicPeer{}, false, fmt.Errorf("channel username lookup returned invalid owner for %q", requested)
 	}
 	canonicalUsername := requested
 	if strings.EqualFold(strings.TrimSpace(ch.Username), requested) && validUsernamePath(ch.Username) {
 		canonicalUsername = strings.TrimSpace(ch.Username)
 	}
-	return h.channelToPublicPeer(ctx, ch, canonicalUsername)
-}
-
-// publicInviteChannelPeer projects a channel resolved via an invite hash.
-// Unlike publicChannelPeer it does not require (or use) a public username —
-// invite links exist precisely for channels/groups that may not have one.
-func (h *handler) publicInviteChannelPeer(ctx context.Context, ch domain.Channel) (publicPeer, bool, error) {
-	return h.channelToPublicPeer(ctx, ch, strings.TrimSpace(ch.Username))
-}
-
-func (h *handler) channelToPublicPeer(ctx context.Context, ch domain.Channel, username string) (publicPeer, bool, error) {
-	if ch.ID == 0 || ch.Deleted || ch.ParticipantsCount < 0 || (!ch.Broadcast && !ch.Megagroup) {
-		return publicPeer{}, false, fmt.Errorf("channel %d is not eligible for a public projection", ch.ID)
-	}
 	if err := validatePublicPeerText(ch.Title, ch.About); err != nil {
-		return publicPeer{}, false, fmt.Errorf("invalid public channel %q: %w", username, err)
+		return publicPeer{}, false, fmt.Errorf("invalid public channel %q: %w", requested, err)
 	}
 	peer := publicPeer{
-		id:          ch.ID,
 		kind:        publicPeerChannel,
-		username:    username,
+		username:    canonicalUsername,
 		title:       strings.TrimSpace(ch.Title),
 		about:       strings.TrimSpace(ch.About),
 		verified:    ch.Verified,
@@ -1447,23 +1323,6 @@ func (p publicPeer) initials() string {
 		}
 	}
 	return strings.ToUpper(string(out))
-}
-
-var publicAvatarGradients = [...][2]string{
-	{"#FF885E", "#FF516A"},
-	{"#FFCD6A", "#FFA85C"},
-	{"#82B1FF", "#665FFF"},
-	{"#A0DE7E", "#54CB68"},
-	{"#53EDD6", "#28C9B7"},
-	{"#72D5FD", "#2A9EF1"},
-	{"#E0A2F3", "#D669ED"},
-}
-
-func avatarGradient(id int64) [2]string {
-	if id < 0 {
-		id = -id
-	}
-	return publicAvatarGradients[id%int64(len(publicAvatarGradients))]
 }
 
 func groupedDecimal(n int) string {
@@ -1592,10 +1451,6 @@ func safePublicImageType(value string) bool {
 	}
 }
 
-func legacyTgURL(kind, key, value string) string {
-	return schemeURL("tg", kind, key, value)
-}
-
 func schemeURLValues(scheme, kind string, values url.Values) string {
 	return (&url.URL{Scheme: scheme, Host: kind, RawQuery: values.Encode()}).String()
 }
@@ -1645,25 +1500,25 @@ func validSlugPath(slug string) bool {
 	return links.ValidChatlistSlug(slug)
 }
 
-func validUsernamePath(username string) bool {
-	return domain.ValidCollectibleUsername(domain.NormalizeUsername(username))
-}
-
-func validInviteHashPath(hash string) bool {
-	if hash == "" || len(hash) > 64 {
+func validStarGiftSlugPath(slug string) bool {
+	if slug == "" || len(slug) > domain.MaxStarGiftSlugBytes {
 		return false
 	}
-	for _, r := range hash {
+	for _, r := range slug {
 		switch {
 		case r >= 'a' && r <= 'z':
 		case r >= 'A' && r <= 'Z':
 		case r >= '0' && r <= '9':
-		case r == '_' || r == '-':
+		case r == '.' || r == '_' || r == '-':
 		default:
 			return false
 		}
 	}
 	return true
+}
+
+func validUsernamePath(username string) bool {
+	return domain.ValidCollectibleUsername(domain.NormalizeUsername(username))
 }
 
 func linkKind(set domain.StickerSet) string {
@@ -1701,34 +1556,14 @@ func itemNoun(lang Translator, set domain.StickerSet, count int) string {
 	return lang.Tr("nounStickers")
 }
 
-// appURL/appInviteURL/appUsernameURL build owpg://<host>/<path> deep links —
-// mirrors publicURL/publicInviteURL/publicUsernameURL (https://<host>/<path>)
-// but with the app scheme instead. The client's "owpg" URI handler reinterprets
-// owpg://<host>/<path>?<query> as https://<host>/<path>?<query> and falls
-// through to the normal t.me-style path router (LaunchActivity.java), which
-// expects a path, not a tg://-style "resolve?domain=" query. Do NOT use
-// schemeURL/appLinks.Build here — those formats (route-as-host with a query
-// key, or upstream's own AppLinkBuilder) are query-param based and only match
-// the real tg:// convention; our patched clients parse a path segment.
-func (h *handler) appURL(kind, value string) string {
-	return h.appScheme + "://" + h.publicHost + "/" + kind + "/" + url.PathEscape(value)
+func (h *handler) appURL(kind, key, value string) string {
+	return h.appLinks.Build(kind, url.Values{key: []string{value}})
 }
 
-func (h *handler) appInviteURL(hash string) string {
-	return h.appScheme + "://" + h.publicHost + "/+" + url.PathEscape(hash)
+func legacyTgURL(kind, key, value string) string {
+	return schemeURL("tg", kind, key, value)
 }
 
-func (h *handler) appUsernameURL(username string, extraQuery url.Values) string {
-	u := h.appScheme + "://" + h.publicHost + "/" + url.PathEscape(username)
-	if len(extraQuery) > 0 {
-		u += "?" + extraQuery.Encode()
-	}
-	return u
-}
-
-// schemeURL/schemeURLValues build the real tg:// deep-link format
-// (tg://resolve?domain=X) — used only for the legacy-client fallback link
-// (LegacyTgURL), never for the app's own owpg:// scheme.
 func schemeURL(scheme, kind, key, value string) string {
 	return scheme + "://" + kind + "?" + key + "=" + url.QueryEscape(value)
 }
@@ -1741,7 +1576,6 @@ type pageData struct {
 	Subtitle     string
 	Description  string
 	CanonicalURL string
-	DownloadURL  string
 	AppURL       template.URL
 	LegacyTgURL  template.URL
 	AppURLJS     template.JS
@@ -1756,17 +1590,15 @@ type usernamePageData struct {
 	Verified     bool
 	Extra        string
 	Description  string
-	AboutText    string
 	CanonicalURL string
 	HomeURL      string
-	DownloadURL  string
 	PhotoURL     string
 	Initials     string
-	GradFrom     string
-	GradTo       string
 	ButtonLabel  string
 	AppURL       template.URL
+	LegacyTgURL  template.URL
 	WebURL       template.URL
+	AppURLJS     template.JS
 }
 
 type usernameNotFoundPage struct {

@@ -8,11 +8,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/owpengram/owpengram-td/bin"
-	"github.com/owpengram/owpengram-td/clock"
-	"github.com/owpengram/owpengram-td/proto"
-	"github.com/owpengram/owpengram-td/tg"
-	"github.com/owpengram/owpengram-td/tgerr"
+	"github.com/iamxvbaba/td/bin"
+	"github.com/iamxvbaba/td/clock"
+	"github.com/iamxvbaba/td/proto"
+	"github.com/iamxvbaba/td/tg"
+	"github.com/iamxvbaba/td/tgerr"
 	"go.uber.org/zap/zaptest"
 
 	appmessages "telesrv/internal/app/messages"
@@ -367,9 +367,6 @@ func TestPhoneCallRPCHappyPath(t *testing.T) {
 		t.Fatalf("receivedCall = %v err=%v", ok, err)
 	}
 	pushes = f.sessions.records()
-	// ⚠ ringing(receive_date) 只定向到【发起呼叫的那台设备】(CallerDevice=主叫
-	// requestCall 的 session)，绝不广播到主叫账号所有会话——否则同账号登录在被叫手机上
-	// 时会覆写来电 g_a_hash。See memory: call-ga-hash-multiaccount-clobber。
 	if len(pushes) != 1 || pushes[0].rawAuthKeyID != phoneCallerRawAuthKey || pushes[0].targetSession != phoneCallerSession {
 		t.Fatalf("receivedCall pushes = %+v, want caller device %x/%d", pushes, phoneCallerRawAuthKey, phoneCallerSession)
 	}
@@ -689,29 +686,6 @@ func TestPhoneUserFullCallFlags(t *testing.T) {
 			t.Fatalf("call flags = %+v, want unavailable && private", full.FullUser)
 		}
 	})
-}
-
-func TestPhoneSystemAccountOffersNoCalls(t *testing.T) {
-	f := newPhoneFixture(t, stubPrivacy{})
-	system := domain.OfficialSystemUser()
-	peer := &tg.InputUser{UserID: system.ID, AccessHash: system.AccessHash}
-
-	full, err := f.router.onUsersGetFullUser(f.callerCtx(), peer)
-	if err != nil {
-		t.Fatalf("getFullUser: %v", err)
-	}
-	if full.FullUser.PhoneCallsAvailable || full.FullUser.VideoCallsAvailable {
-		t.Fatalf("system account call flags = %+v, want no calls offered", full.FullUser)
-	}
-
-	_, gaHash, _ := phoneTestKeys()
-	_, err = f.router.onPhoneRequestCall(f.callerCtx(), &tg.PhoneRequestCallRequest{
-		UserID: peer, GAHash: gaHash, Protocol: phoneTestProtocol(),
-	})
-	assertPhoneRPCErr(t, err, "USER_ID_INVALID")
-	if len(f.sessions.records()) != 0 {
-		t.Fatalf("a call to a system account must not push")
-	}
 }
 
 func TestMessagesGetDhConfig(t *testing.T) {

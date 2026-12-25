@@ -466,16 +466,6 @@ func MaskEmail(email string) string {
 	return name[:1] + "***" + name[len(name)-1:] + email[at:]
 }
 
-// virtualLoginPhoneMinDigits/virtualLoginPhoneMaxDigits bound the "888"-prefixed
-// virtual login identity range NormalizePhone accepts without going through
-// libphonenumber (real E.164 numbers never start with 888). This is a login
-// identity concept only -- distinct from, and independent of, ownership of any
-// purchasable collectible-phone asset with the same digit shape.
-const (
-	virtualLoginPhoneMinDigits = 7
-	virtualLoginPhoneMaxDigits = 15
-)
-
 // PhoneDigits removes presentation punctuation from a phone number. It is
 // intentionally not an identity canonicalizer: callers that select accounts,
 // issue codes, or persist users must use NormalizePhone and ValidPhone.
@@ -527,19 +517,16 @@ func PhoneDigits(phone string) string {
 // code: "09981679461" and "00989981679461" carry a leading trunk zero and
 // are refused in both modes.
 func NormalizePhone(phone string) string {
-	if IsEmailSignupPhone(phone) {
-		return strings.ToLower(strings.TrimSpace(phone))
-	}
 	digits := PhoneDigits(phone)
 	if digits == "" {
 		return ""
 	}
 	// Every syntactically valid +888 virtual number is an independent login
 	// identity; minting or owning the same collectible-phone value is not a
-	// prerequisite. users.phone therefore takes lookup precedence over any
+	// prerequisite. users.phone therefore takes lookup precedence over the
 	// optional collectible alias registry.
-	if len(digits) >= virtualLoginPhoneMinDigits &&
-		len(digits) <= virtualLoginPhoneMaxDigits &&
+	if len(digits) >= MinCollectiblePhoneLength &&
+		len(digits) <= MaxCollectiblePhoneLength &&
 		strings.HasPrefix(digits, "888") {
 		return digits
 	}
@@ -600,20 +587,8 @@ func NormalizePhone(phone string) string {
 // ValidPhone reports whether phone is already in the persisted canonical form.
 // Callers accepting user input normalize first, then validate, so equivalent
 // international spellings converge before lookup, rate limiting, OTP delivery,
-// and uniqueness checks. Email-signup synthetic numbers keep their own
-// lower+trim canonical form (see NormalizePhone).
+// and uniqueness checks.
 func ValidPhone(phone string) bool {
-	if IsEmailSignupPhone(phone) {
-		if len(phone) < 5 || len(phone) > 200 {
-			return false
-		}
-		for _, r := range phone {
-			if !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9') {
-				return false
-			}
-		}
-		return true
-	}
 	canonical := NormalizePhone(phone)
 	return canonical != "" && canonical == phone
 }

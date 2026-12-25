@@ -3,9 +3,7 @@ package rpc
 import (
 	"context"
 
-	"github.com/owpengram/owpengram-td/tg"
-
-	"telesrv/internal/domain"
+	"github.com/iamxvbaba/td/tg"
 )
 
 func (r *Router) onAccountSendChangePhoneCode(ctx context.Context, req *tg.AccountSendChangePhoneCodeRequest) (tg.AuthSentCodeClass, error) {
@@ -24,9 +22,6 @@ func (r *Router) onAccountSendChangePhoneCode(ctx context.Context, req *tg.Accou
 	hash, delivery, err := r.deps.Account.SendChangePhoneCode(ctx, userID, authKeyID, sessionID, req.PhoneNumber)
 	if err != nil {
 		return nil, phoneChangeErr(err)
-	}
-	if delivery.Kind == domain.AuthCodeDeliveryEmail {
-		return tgEmailSentCode(hash, delivery.EmailPattern, delivery.Length, true), nil
 	}
 	return tgSMSSentCode(hash, delivery.Length), nil
 }

@@ -2,10 +2,10 @@ package rpc
 
 import (
 	"context"
-	"github.com/owpengram/owpengram-td/bin"
-	"github.com/owpengram/owpengram-td/clock"
-	"github.com/owpengram/owpengram-td/proto"
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/bin"
+	"github.com/iamxvbaba/td/clock"
+	"github.com/iamxvbaba/td/proto"
+	"github.com/iamxvbaba/td/tg"
 	"go.uber.org/zap/zaptest"
 	"reflect"
 	"telesrv/internal/domain"

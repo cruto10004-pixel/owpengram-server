@@ -151,6 +151,24 @@ type FileChunk struct {
 	Bytes    []byte
 	MimeType string
 	Total    int64
+	// ImmutableRange is present only when Bytes came from the exact range of a
+	// content-addressed immutable blob. MTProto may retain this descriptor instead
+	// of a second long-lived copy of Bytes until the answer is acknowledged.
+	ImmutableRange *ImmutableFileRange
+}
+
+// ImmutableFileRange is a capability for exact byte replay. ObjectKey names
+// immutable content in Backend; RangeSHA256 protects the requested slice from
+// backend corruption or an invalid implementation. It deliberately contains no
+// location key, access hash, or mutable database identifier.
+type ImmutableFileRange struct {
+	Backend     MediaBackend
+	ObjectKey   string
+	Offset      int64
+	Length      int
+	Total       int64
+	MimeType    string
+	RangeSHA256 [32]byte
 }
 
 // PhotoSizeKind identifies the TL variant of a PhotoSize.
@@ -283,10 +301,6 @@ type Document struct {
 	DCID          int                 `json:"dc_id,omitempty"`
 	Attributes    []DocumentAttribute `json:"attributes,omitempty"`
 	Thumbs        []PhotoSize         `json:"thumbs,omitempty"`
-	// OwnerUserID is who uploaded this document; 0 for rows predating storage
-	// accounting or for system-originated documents. Used for per-account
-	// storage usage reporting, not part of the tg wire protocol.
-	OwnerUserID int64 `json:"owner_user_id,omitempty"`
 }
 
 // StickerSetRef returns the sticker set reference this document belongs to (if it has a sticker/custom_emoji attribute).
@@ -438,9 +452,6 @@ type Photo struct {
 	DCID          int         `json:"dc_id,omitempty"`
 	HasStickers   bool        `json:"has_stickers,omitempty"`
 	Sizes         []PhotoSize `json:"sizes,omitempty"`
-	// OwnerUserID is who uploaded this photo; 0 for rows predating storage
-	// accounting or for system-originated photos (e.g. webpage previews).
-	OwnerUserID int64 `json:"owner_user_id,omitempty"`
 }
 
 func ClonePhotoPtr(photo *Photo) *Photo {
@@ -658,6 +669,9 @@ const (
 	// MessageServiceActionStarGift maps messageActionStarGift: a Star gift was received.
 	// The gift snapshot (sticker/star price) is embedded in the action, so the recipient can render the bubble without an extra fetch.
 	MessageServiceActionStarGift MessageServiceActionKind = "star_gift"
+	// MessageServiceActionGiftStars maps messageActionGiftStars: fiat-purchased
+	// Stars credited directly to a friend, distinct from collectible Star Gifts.
+	MessageServiceActionGiftStars MessageServiceActionKind = "gift_stars"
 	// MessageServiceActionStarGiftUnique maps messageActionStarGiftUnique. The
 	// immutable collectible snapshot is carried by the service message so an
 	// exact replay/difference never depends on mutable catalog state.
@@ -757,6 +771,7 @@ type MessageServiceAction struct {
 	ChatThemeEmoticon     string                              `json:"chat_theme_emoticon,omitempty"`
 	NoForwards            *MessageNoForwardsAction            `json:"no_forwards,omitempty"`
 	StarGift              *MessageStarGiftAction              `json:"star_gift,omitempty"`
+	GiftStars             *MessageGiftStarsAction             `json:"gift_stars,omitempty"`
 	StarGiftUnique        *MessageStarGiftUniqueAction        `json:"star_gift_unique,omitempty"`
 	StarGiftOffer         *MessageStarGiftOfferAction         `json:"star_gift_offer,omitempty"`
 	StarGiftOfferDeclined *MessageStarGiftOfferDeclinedAction `json:"star_gift_offer_declined,omitempty"`
@@ -765,14 +780,20 @@ type MessageServiceAction struct {
 	Payment               *MessagePaymentAction               `json:"payment,omitempty"`
 }
 
-// MessageStarGiftOfferAction/OfferDeclined carry a resale price offer on a
-// unique gift (payments.sendStarGiftOffer / resolveStarGiftOffer).
-type MessageStarGiftOfferAction struct {
-	Gift      UniqueStarGift `json:"gift"`
-	Price     StarGiftAmount `json:"price"`
-	ExpiresAt int            `json:"expires_at"`
-	Accepted  bool           `json:"accepted,omitempty"`
-	Declined  bool           `json:"declined,omitempty"`
+// MessagePaymentAction is projected as messageActionPaymentSentMe, which is what
+// a bot receives once a payer settles an invoice. It is the only place a bot
+// learns the charge id, and therefore the only way it can later refund.
+//
+// Without it a payment settles but stays invisible to the bot, so refundStarPayment
+// would be unreachable: nothing would ever supply telegram_payment_charge_id.
+type MessagePaymentAction struct {
+	Currency         string `json:"currency"`
+	TotalAmount      int64  `json:"total_amount"`
+	Payload          string `json:"payload,omitempty"`
+	ChargeID         string `json:"charge_id"`
+	ProviderChargeID string `json:"provider_charge_id"`
+	Title            string `json:"title,omitempty"`
+	Description      string `json:"description,omitempty"`
 }
 
 // MessageGiftPremiumAction is projected as
@@ -830,10 +851,6 @@ type MessageStarGiftAction struct {
 	To                Peer  `json:"to,omitempty"`
 }
 
-// MessageStarGiftUniqueAction is the immutable collectible snapshot carried
-// by messageActionStarGiftUnique, written by the upgrade, craft, transfer,
-// offer and resale paths (internal/store/postgres/star_gift_upgrade.go and
-// star_gift_craft_auction.go).
 type MessageStarGiftUniqueAction struct {
 	Gift                     UniqueStarGift  `json:"gift"`
 	FromUserID               int64           `json:"from_user_id,omitempty"`
@@ -856,37 +873,18 @@ type MessageStarGiftUniqueAction struct {
 	CanCraftAt               int             `json:"can_craft_at,omitempty"`
 }
 
-// MessageStarGiftAction 是 messageActionStarGift 的协议中立载荷：内嵌礼物快照（贴纸/星价）
-// 使收礼人无需额外拉取即可渲染。PeerUserID/PeerChannelID 为收礼方；NameHidden 时下发不暴露 from。
-// Fields below GiftMsgID belong to the collectible-upgrade surface
-// (internal/store/postgres/star_gift_upgrade.go, not ported) and stay at
-// their zero value for a base, non-upgraded gift.
-type MessageStarGiftAction struct {
-	GiftID             int64           `json:"gift_id"`
-	Stars              int64           `json:"stars"`
-	ConvertStars       int64           `json:"convert_stars,omitempty"`
-	Title              string          `json:"title,omitempty"`
-	Sticker            *Document       `json:"sticker,omitempty"`
-	Message            string          `json:"message,omitempty"`
-	MessageEntities    []MessageEntity `json:"message_entities,omitempty"`
-	FromUserID         int64           `json:"from_user_id,omitempty"`
-	PeerUserID         int64           `json:"peer_user_id,omitempty"`
-	PeerChannelID      int64           `json:"peer_channel_id,omitempty"`
-	SavedID            int64           `json:"saved_id,omitempty"`
-	NameHidden         bool            `json:"name_hidden,omitempty"`
-	Saved              bool            `json:"saved,omitempty"`
-	Converted          bool            `json:"converted,omitempty"`
-	CanUpgrade         bool            `json:"can_upgrade,omitempty"`
-	PrepaidUpgrade     bool            `json:"prepaid_upgrade,omitempty"`
-	PrepaidUpgradeHash string          `json:"prepaid_upgrade_hash,omitempty"`
-	UpgradeSeparate    bool            `json:"upgrade_separate,omitempty"`
-	UpgradePriceStars  int64           `json:"upgrade_price_stars,omitempty"`
-	UpgradeStars       int64           `json:"upgrade_stars,omitempty"`
-	UpgradeMsgID       int             `json:"upgrade_msg_id,omitempty"`
-	GiftMsgID          int             `json:"gift_msg_id,omitempty"`
-	GiftNum            int             `json:"gift_num,omitempty"`
-	AuctionAcquired    bool            `json:"auction_acquired,omitempty"`
-	To                 Peer            `json:"to,omitempty"`
+type MessageStarGiftOfferAction struct {
+	Gift      UniqueStarGift `json:"gift"`
+	Price     StarGiftAmount `json:"price"`
+	ExpiresAt int            `json:"expires_at"`
+	Accepted  bool           `json:"accepted,omitempty"`
+	Declined  bool           `json:"declined,omitempty"`
+}
+
+type MessageStarGiftOfferDeclinedAction struct {
+	Gift    UniqueStarGift `json:"gift"`
+	Price   StarGiftAmount `json:"price"`
+	Expired bool           `json:"expired,omitempty"`
 }
 
 // MessageStarGiftOnchainOfferAction is the messageActionStarGiftOnchainOffer

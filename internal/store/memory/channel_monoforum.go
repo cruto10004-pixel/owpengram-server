@@ -21,6 +21,9 @@ func (s *ChannelStore) SendMonoforumMessage(ctx context.Context, req domain.Send
 		req.SavedPeer.Type != domain.PeerTypeUser || strings.TrimSpace(req.Message) == "" && req.Media == nil {
 		return domain.SendChannelMessageResult{}, domain.ErrChannelInvalid
 	}
+	if req.AllowPaidStars < 0 {
+		return domain.SendChannelMessageResult{}, domain.ErrStarsInvalidAmount
+	}
 	var fingerprint []byte
 	var err error
 	if req.RandomID != 0 {
@@ -152,6 +155,10 @@ func (s *ChannelStore) SendMonoforumMessage(ctx context.Context, req domain.Send
 		SenderUserID: req.SenderUserID,
 	}
 	s.messages[req.MonoforumID] = append(s.messages[req.MonoforumID], msg)
+	if paidMessageStars > 0 {
+		s.starsBalances[req.SenderUserID] = balanceAfter
+		s.channelStarsBalances[parent.ID] += paidMessageStars * paidMessageChannelCommissionPermille / 1000
+	}
 	if req.RandomID != 0 {
 		replayKey := channelMessageReplayKey{channelID: req.MonoforumID, messageID: msg.ID}
 		s.sendSnapshots[replayKey] = sendSnapshot
@@ -167,7 +174,7 @@ func (s *ChannelStore) SendMonoforumMessage(ctx context.Context, req domain.Send
 			recipients = append(recipients, userID)
 		}
 	}
-	return domain.SendChannelMessageResult{Channel: cloneChannel(channel), Message: cloneChannelMessage(msg), Event: cloneChannelEvent(event), Recipients: uniqueNonZero(recipients, 0)}, nil
+	return domain.SendChannelMessageResult{Channel: cloneChannel(channel), Message: cloneChannelMessage(msg), Event: cloneChannelEvent(event), Recipients: uniqueNonZero(recipients, 0), SenderStarsBalance: senderBalance}, nil
 }
 
 // findMonoforumDuplicateLocked looks up a resent message within a monoforum sub-conversation by (sender, saved_peer, random_id).

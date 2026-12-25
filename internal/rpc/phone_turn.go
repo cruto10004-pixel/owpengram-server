@@ -33,18 +33,17 @@ func (r *Router) phoneCallPrivacyP2P(ctx context.Context, callerID, calleeID int
 	if r.cfg.CallForceRelay {
 		return false
 	}
-	if r.deps.Privacy == nil {
-		return true
+	gate, ok := r.deps.Privacy.(phoneP2PGate)
+	if !ok {
+		r.log.Warn("phone p2p denied: privacy service lacks reciprocal-contact gate")
+		return false
 	}
-	calleeAllows, err := r.deps.Privacy.CanSee(ctx, calleeID, callerID, domain.PrivacyKeyPhoneP2P)
+	allowed, err := gate.P2PAllowedBetween(ctx, callerID, calleeID)
 	if err != nil {
-		return true
+		r.log.Warn("phone p2p denied: reciprocal-contact gate error", zap.Error(err))
+		return false
 	}
-	callerAllows, err := r.deps.Privacy.CanSee(ctx, callerID, calleeID, domain.PrivacyKeyPhoneP2P)
-	if err != nil {
-		return true
-	}
-	return calleeAllows && callerAllows
+	return allowed
 }
 
 // phoneCallConnections issues STUN/TURN entries for a call. When TURN is not enabled it returns an

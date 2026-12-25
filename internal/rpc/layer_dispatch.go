@@ -6,10 +6,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/owpengram/owpengram-td/bin"
+	"github.com/iamxvbaba/td/bin"
 	"go.uber.org/zap"
 
-	"github.com/owpengram/owpengram-td/tlprofile"
+	"github.com/iamxvbaba/td/tlprofile"
 	compatandroid "telesrv/internal/compat/android"
 	"telesrv/internal/observability/dbtrace"
 	"telesrv/internal/rpcresult"

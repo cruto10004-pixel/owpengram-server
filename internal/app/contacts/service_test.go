@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"reflect"
-	"strings"
 	"testing"
 
 	privacyapp "telesrv/internal/app/privacy"
@@ -13,14 +12,22 @@ import (
 	"telesrv/internal/store/memory"
 )
 
+const contactMutationTestDate = 1_700_000_000
+
 type serviceCountingContactStore struct {
 	store.ContactStore
-	listCalls int
+	listCalls    int
+	blockedCalls int
 }
 
 func (s *serviceCountingContactStore) ListByUser(ctx context.Context, userID int64) (domain.ContactList, error) {
 	s.listCalls++
 	return s.ContactStore.ListByUser(ctx, userID)
+}
+
+func (s *serviceCountingContactStore) IsBlocked(ctx context.Context, userID, blockedUserID int64) (bool, error) {
+	s.blockedCalls++
+	return s.ContactStore.IsBlocked(ctx, userID, blockedUserID)
 }
 
 type serviceCountingUserStore struct {
@@ -75,6 +82,49 @@ func TestGetContactsReturnsNotModifiedFromReadModelHashWithoutLoadingList(t *tes
 	}
 	if counting.listCalls != 0 {
 		t.Fatalf("ListByUser calls = %d, want 0 on hash hit", counting.listCalls)
+	}
+}
+
+func TestIsBlockedUsesBoundedCacheAndOwnerInvalidation(t *testing.T) {
+	ctx := context.Background()
+	base := memory.NewContactStore()
+	users := memory.NewUserStore()
+	owner, err := users.Create(ctx, domain.User{FirstName: "Owner"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, err := users.Create(ctx, domain.User{FirstName: "Peer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base.AttachBlocklistStores(memory.NewStoryStore(), memory.NewPrivacyStore(), users, memory.NewChannelStore())
+	if _, err := base.MutateBlocklist(ctx, store.BlocklistMutation{Kind: store.BlocklistBlock, OwnerUserID: owner.ID, PeerIDs: []int64{peer.ID}, Date: contactMutationTestDate}, store.BlocklistDeliveryEffects); err != nil {
+		t.Fatal(err)
+	}
+	counting := &serviceCountingContactStore{ContactStore: base}
+	svc := NewService(counting)
+	for i := 0; i < 2; i++ {
+		blocked, err := svc.IsBlocked(ctx, owner.ID, peer.ID)
+		if err != nil || !blocked {
+			t.Fatalf("IsBlocked[%d]=%v err=%v", i, blocked, err)
+		}
+	}
+	if counting.blockedCalls != 1 {
+		t.Fatalf("blocked reads=%d want one", counting.blockedCalls)
+	}
+	if _, err := base.MutateBlocklist(ctx, store.BlocklistMutation{Kind: store.BlocklistUnblock, OwnerUserID: owner.ID, PeerIDs: []int64{peer.ID}, Date: contactMutationTestDate}, store.BlocklistDeliveryEffects); err != nil {
+		t.Fatal(err)
+	}
+	if blocked, _ := svc.IsBlocked(ctx, owner.ID, peer.ID); !blocked {
+		t.Fatal("backing change crossed cache before read-model invalidation")
+	}
+	svc.InvalidateViewers(owner.ID)
+	blocked, err := svc.IsBlocked(ctx, owner.ID, peer.ID)
+	if err != nil || blocked {
+		t.Fatalf("IsBlocked after invalidation=%v err=%v", blocked, err)
+	}
+	if counting.blockedCalls != 2 {
+		t.Fatalf("blocked reads=%d want exact reload", counting.blockedCalls)
 	}
 }
 
@@ -672,46 +722,6 @@ func TestAcceptContactRequiresExistingContactRequest(t *testing.T) {
 
 	if _, err := svc.AcceptContact(ctx, alice.ID, bob.ID); !errors.Is(err, ErrContactReqMissing) {
 		t.Fatalf("AcceptContact without contact err = %v, want ErrContactReqMissing", err)
-	}
-}
-
-// marksbotSearchStore wraps memory.UserStore to fold domain.VerifierBotUser()
-// into a matching Search result, since memory.UserStore.Create always assigns
-// an id from its own auto-increment sequence and can never produce the fixed
-// domain.VerifierBotUserID a real deployment seeds it under.
-type marksbotSearchStore struct {
-	*memory.UserStore
-}
-
-func (s *marksbotSearchStore) Search(ctx context.Context, currentUserID int64, query, phoneQuery string, limit int) (domain.UserSearchResult, error) {
-	res, err := s.UserStore.Search(ctx, currentUserID, query, phoneQuery, limit)
-	if err != nil {
-		return res, err
-	}
-	if strings.Contains(strings.ToLower(query), "marks") {
-		res.Results = append(res.Results, domain.VerifierBotUser())
-	}
-	return res, nil
-}
-
-func TestSearchHidesMarksbotWhenThirdPartyVerificationHidden(t *testing.T) {
-	ctx := context.Background()
-	users := &marksbotSearchStore{UserStore: memory.NewUserStore()}
-	viewer, err := users.Create(ctx, domain.User{Phone: "15550000201", FirstName: "Viewer"})
-	if err != nil {
-		t.Fatalf("create viewer: %v", err)
-	}
-
-	visible := NewService(memory.NewContactStore(), users).Configure(WithHideThirdPartyVerification(false))
-	found, err := visible.Search(ctx, viewer.ID, "marksbot", 10)
-	if err != nil || len(found.Results) != 1 || found.Results[0].ID != domain.VerifierBotUserID {
-		t.Fatalf("Search (visible) = %+v err=%v, want @marksbot", found, err)
-	}
-
-	hidden := NewService(memory.NewContactStore(), users).Configure(WithHideThirdPartyVerification(true))
-	found, err = hidden.Search(ctx, viewer.ID, "marksbot", 10)
-	if err != nil || len(found.Results) != 0 {
-		t.Fatalf("Search (hidden) = %+v err=%v, want no results", found, err)
 	}
 }
 

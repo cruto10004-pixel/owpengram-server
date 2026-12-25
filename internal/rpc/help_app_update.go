@@ -6,7 +6,7 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/tg"
 
 	ioscompat "telesrv/internal/compat/ios"
 	"telesrv/internal/updatecdn"

@@ -65,11 +65,9 @@ func (s *Service) CreateStickerSet(ctx context.Context, req domain.CreateSticker
 	return s.createStickerSet(ctx, req)
 }
 
-// AdminCreateStickerSet creates a pack with no owning user (CreatorUserID
-// forced to 0) so it's editable only through the Admin* bypass methods —
-// the same convention seed-imported packs already use. Unlike CreateStickerSet,
-// the caller must supply a non-empty ShortName: short-name suggestion needs a
-// real user id to build a stable suffix, which an unowned pack doesn't have.
+// AdminCreateStickerSet creates an unowned pack for console-managed sticker or
+// custom-emoji catalog entries. A short name is required because suggestion
+// needs a real user id suffix, which unowned packs deliberately do not have.
 func (s *Service) AdminCreateStickerSet(ctx context.Context, req domain.CreateStickerSetRequest) (domain.StickerSet, []domain.Document, error) {
 	req.CreatorUserID = 0
 	if strings.TrimSpace(req.ShortName) == "" {
@@ -426,11 +424,7 @@ func (s *Service) readStickerMaterialBlob(ctx context.Context, doc domain.Docume
 	if err != nil || !found || blob.Size <= 0 || blob.Size > domain.MaxStickerMaterialDocumentSize {
 		return nil, false
 	}
-	backend, err := s.backendFor(blob.Backend)
-	if err != nil {
-		return nil, false
-	}
-	data, total, err := backend.GetRange(ctx, blob.ObjectKey, 0, blob.Size)
+	data, total, err := s.blobs.GetRange(ctx, blob.ObjectKey, 0, blob.Size)
 	if err != nil || int64(len(data)) != total || total != blob.Size {
 		return nil, false
 	}

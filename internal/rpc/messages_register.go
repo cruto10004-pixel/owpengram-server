@@ -4,8 +4,8 @@ import (
 	"context"
 	"unicode/utf8"
 
-	"github.com/owpengram/owpengram-td/tg"
-	"github.com/owpengram/owpengram-td/tlprofile"
+	"github.com/iamxvbaba/td/tg"
+	"github.com/iamxvbaba/td/tlprofile"
 
 	"telesrv/internal/compat/tdesktop"
 	"telesrv/internal/domain"
@@ -364,12 +364,6 @@ func (r *Router) registerMessages(d *tlprofile.Dispatcher) {
 	registerRPC[*tg.MessagesSearchStickersRequest](d, tlprofile.SemanticMethodMessagesSearchStickers, func(ctx context.Context, layerRequest *tg.MessagesSearchStickersRequest) (any, error) {
 		return r.onMessagesSearchStickers(ctx, layerRequest)
 	})
-	registerRPC[*tg.MessagesSearchCustomEmojiRequest](d, tlprofile.SemanticMethodMessagesSearchCustomEmoji, func(ctx context.Context, layerRequest *tg.MessagesSearchCustomEmojiRequest) (any, error) {
-		return r.onMessagesSearchCustomEmoji(ctx, layerRequest)
-	})
-	registerRPC[*tg.MessagesSearchEmojiStickerSetsRequest](d, tlprofile.SemanticMethodMessagesSearchEmojiStickerSets, func(ctx context.Context, layerRequest *tg.MessagesSearchEmojiStickerSetsRequest) (any, error) {
-		return r.onMessagesSearchEmojiStickerSets(ctx, layerRequest)
-	})
 	registerRPC[*tg.MessagesGetAttachMenuBotsRequest](d, tlprofile.SemanticMethodMessagesGetAttachMenuBots, func(ctx context.Context, layerRequest *tg.MessagesGetAttachMenuBotsRequest) (any, error) {
 		return r.onMessagesGetAttachMenuBots(ctx, layerRequest.
 			Hash)
@@ -475,6 +469,7 @@ func (r *Router) registerMessages(d *tlprofile.Dispatcher) {
 			FolderID
 		_ = folderID
 
+		id, _ := AuthKeyIDFrom(ctx)
 		userID, _, err := r.currentUserID(ctx)
 		if err != nil {
 			return nil, internalErr()
@@ -483,9 +478,13 @@ func (r *Router) registerMessages(d *tlprofile.Dispatcher) {
 		if err != nil {
 			return nil, internalErr()
 		}
-		st, err := r.peerDialogsState(ctx, userID)
-		if err != nil {
-			return nil, internalErr()
+		st := domain.UpdateState{Date: int(r.clock.Now().Unix())}
+		if r.deps.Updates != nil {
+			var err error
+			st, err = r.deps.Updates.GetState(ctx, id, userID)
+			if err != nil {
+				return nil, internalErr()
+			}
 		}
 		return r.tgPeerDialogs(ctx, userID, r.withDialogListPresence(ctx, userID, list), st), nil
 	})
@@ -494,6 +493,7 @@ func (r *Router) registerMessages(d *tlprofile.Dispatcher) {
 			Peers
 		_ = peers
 
+		id, _ := AuthKeyIDFrom(ctx)
 		userID, _, err := r.currentUserID(ctx)
 		if err != nil {
 			return nil, internalErr()
@@ -545,9 +545,13 @@ func (r *Router) registerMessages(d *tlprofile.Dispatcher) {
 			list.Communities = append(list.Communities, views...)
 			list.Count += len(views)
 		}
-		st, err := r.peerDialogsState(ctx, userID)
-		if err != nil {
-			return nil, internalErr()
+		st := domain.UpdateState{Date: int(r.clock.Now().Unix())}
+		if r.deps.Updates != nil {
+			var err error
+			st, err = r.deps.Updates.GetState(ctx, id, userID)
+			if err != nil {
+				return nil, internalErr()
+			}
 		}
 		r.trackChannelInterest(ctx, userID, channelIDsFromDialogs(list)...)
 		return r.tgPeerDialogs(ctx, userID, r.withDialogListPresence(ctx, userID, list), st), nil
@@ -605,6 +609,9 @@ func (r *Router) registerMessages(d *tlprofile.Dispatcher) {
 	})
 	registerRPC[*tg.MessagesGetRichMessageRequest](d, tlprofile.SemanticMethodMessagesGetRichMessage, func(ctx context.Context, layerRequest *tg.MessagesGetRichMessageRequest) (any, error) {
 		return r.onMessagesGetRichMessage(ctx, layerRequest)
+	})
+	registerRPC[*tg.MessagesGetExtendedMediaRequest](d, tlprofile.SemanticMethodMessagesGetExtendedMedia, func(ctx context.Context, layerRequest *tg.MessagesGetExtendedMediaRequest) (any, error) {
+		return r.onMessagesGetExtendedMedia(ctx, layerRequest)
 	})
 	registerRPC[*tg.MessagesGetHistoryRequest](d, tlprofile.SemanticMethodMessagesGetHistory, func(ctx context.Context, req *tg.MessagesGetHistoryRequest) (any, error) {
 		userID, _, err := r.currentUserID(ctx)
@@ -932,12 +939,18 @@ func (r *Router) registerMessages(d *tlprofile.Dispatcher) {
 	registerRPC[*tg.MessagesGetMessageReactionsListRequest](d, tlprofile.SemanticMethodMessagesGetMessageReactionsList, func(ctx context.Context, layerRequest *tg.MessagesGetMessageReactionsListRequest) (any, error) {
 		return r.onMessagesGetMessageReactionsList(ctx, layerRequest)
 	})
-	registerRPC[*tg.MessagesGetPaidReactionPrivacyRequest](d, tlprofile.SemanticMethodMessagesGetPaidReactionPrivacy, func(ctx context.Context, layerRequest *tg.MessagesGetPaidReactionPrivacyRequest) (any, error) {
-		return r.onMessagesGetPaidReactionPrivacy(ctx)
-	})
 	registerRPC[*tg.MessagesSetDefaultReactionRequest](d, tlprofile.SemanticMethodMessagesSetDefaultReaction, func(ctx context.Context, layerRequest *tg.MessagesSetDefaultReactionRequest) (any, error) {
 		return r.onMessagesSetDefaultReaction(ctx, layerRequest.
 			Reaction)
+	})
+	registerRPC[*tg.MessagesGetPaidReactionPrivacyRequest](d, tlprofile.SemanticMethodMessagesGetPaidReactionPrivacy, func(ctx context.Context, layerRequest *tg.MessagesGetPaidReactionPrivacyRequest) (any, error) {
+		return r.onMessagesGetPaidReactionPrivacy(ctx)
+	})
+	registerRPC[*tg.MessagesTogglePaidReactionPrivacyRequest](d, tlprofile.SemanticMethodMessagesTogglePaidReactionPrivacy, func(ctx context.Context, layerRequest *tg.MessagesTogglePaidReactionPrivacyRequest) (any, error) {
+		return r.onMessagesTogglePaidReactionPrivacy(ctx, layerRequest)
+	})
+	registerRPC[*tg.MessagesSendPaidReactionRequest](d, tlprofile.SemanticMethodMessagesSendPaidReaction, func(ctx context.Context, layerRequest *tg.MessagesSendPaidReactionRequest) (any, error) {
+		return r.onMessagesSendPaidReaction(ctx, layerRequest)
 	})
 	registerRPC[*tg.MessagesDeleteParticipantReactionsRequest](d, tlprofile.SemanticMethodMessagesDeleteParticipantReactions, func(ctx context.Context, layerRequest *tg.MessagesDeleteParticipantReactionsRequest) (any, error) {
 		return r.onMessagesDeleteParticipantReactions(ctx, layerRequest)

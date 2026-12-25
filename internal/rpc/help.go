@@ -9,10 +9,11 @@ import (
 	"github.com/iamxvbaba/td/tg"
 	"go.uber.org/zap"
 
-	"github.com/owpengram/owpengram-td/tlprofile"
+	"github.com/iamxvbaba/td/tlprofile"
 	"telesrv/internal/branding"
 	androidcompat "telesrv/internal/compat/android"
 	"telesrv/internal/compat/tdesktop"
+	"telesrv/internal/domain"
 )
 
 // registerHelp registers the help.* RPC handlers (DC config, nearest DC).
@@ -281,10 +282,9 @@ func (r *Router) onHelpDismissSuggestion(ctx context.Context, req *tg.HelpDismis
 	return androidcompat.DismissSuggestion(req.Suggestion), nil
 }
 
-// onHelpGetPremiumPromo returns the viewer-specific Premium status plus the
-// immutable, startup-seeded video catalog. Period options intentionally remain
-// empty: telesrv has no subscription purchase backend and must not advertise
-// dead payment URLs. All six TL fields are mandatory.
+// onHelpGetPremiumPromo returns the viewer-specific Premium status, the
+// immutable startup-seeded video catalog, and the configured Stars storefront
+// bot. All six TL fields are mandatory.
 func (r *Router) onHelpGetPremiumPromo(ctx context.Context) (*tg.HelpPremiumPromo, error) {
 	promo := &tg.HelpPremiumPromo{
 		StatusText:     branding.PremiumName() + " is not active on this account.",
@@ -317,6 +317,23 @@ func (r *Router) onHelpGetPremiumPromo(ctx context.Context) (*tg.HelpPremiumProm
 	if u.PremiumActiveAt(r.clock.Now().Unix()) {
 		until := time.Unix(int64(u.PremiumUntil), 0)
 		promo.StatusText = branding.PremiumName() + " is active until " + until.Format("2006-01-02") + "."
+	}
+	if r.deps.Premium != nil {
+		username := strings.TrimPrefix(r.deps.Premium.BotUsername(), "@")
+		// premiumSubscriptionOption.currency is an ISO 4217 fiat currency. XTR
+		// belongs to invoice/payment forms and is not valid here; advertising it
+		// made official clients render duplicate Star glyphs and missing-symbol
+		// boxes. This deployment is Stars-only, so the promo page deliberately
+		// leaves period_options empty and follows the documented
+		// premium_bot_username flow. The bot renders the live Stars catalog.
+		botID := r.deps.Premium.BotUserID()
+		botUsers := r.domainUsersForIDs(ctx, userID, []int64{botID})
+		if len(botUsers) == 0 && botID == domain.PremiumBotConfiguredUserID() {
+			bot := domain.PremiumBotUser()
+			bot.Username = username
+			botUsers = []domain.User{bot}
+		}
+		promo.Users = tgUsersForViewer(userID, botUsers)
 	}
 	if r.deps.PremiumPromo != nil {
 		catalog, found, err := r.deps.PremiumPromo.PremiumPromo(ctx)

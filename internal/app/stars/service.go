@@ -15,14 +15,10 @@ import (
 
 // Service is the Stars ledger application service.
 type Service struct {
-	store          store.StarsStore
-	purchaseStore  store.StarsPurchaseStore
-	authorizations latestAuthorizationSource
-	notifier       AntiAbuseNotifier
-	grantAmount    int64
-	antiFarmGuard  bool
-	antiFarmThresh int
-	now            func() time.Time
+	store         store.StarsStore
+	purchaseStore store.StarsPurchaseStore
+	grantAmount   int64
+	now           func() time.Time
 }
 
 // Option configures Service.
@@ -49,7 +45,7 @@ func WithClock(now func() time.Time) Option {
 
 // NewService creates the Stars ledger service, with domain.DefaultStarsStartingGrant as the default starting grant.
 func NewService(st store.StarsStore, opts ...Option) *Service {
-	s := &Service{store: st, grantAmount: domain.DefaultStarsStartingGrant, antiFarmGuard: true, antiFarmThresh: 3, now: time.Now}
+	s := &Service{store: st, grantAmount: domain.DefaultStarsStartingGrant, now: time.Now}
 	for _, opt := range opts {
 		opt(s)
 	}

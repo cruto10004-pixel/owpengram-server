@@ -334,7 +334,6 @@ func (q *Queries) InsertBotUser(ctx context.Context, arg InsertBotUserParams) (U
 		&i.BirthdayMonth,
 		&i.BirthdayYear,
 		&i.PersonalChannelID,
-		&i.SignupEmail,
 		&i.DeletedAt,
 		&i.DeletionSource,
 		&i.DeletionReason,

@@ -2,10 +2,9 @@ package rpc
 
 import (
 	"context"
-	"encoding/hex"
 
-	"github.com/owpengram/owpengram-td/proto"
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/proto"
+	"github.com/iamxvbaba/td/tg"
 	"go.uber.org/zap"
 
 	"telesrv/internal/domain"
@@ -37,18 +36,7 @@ func (r *Router) phoneCallUpdatesWith(ctx context.Context, view tg.PhoneCallClas
 // perspective (the initiating device carried in ctx is excluded by pushUserMessage's except
 // semantics).
 func (r *Router) pushPhoneCall(ctx context.Context, targetUserID int64, call domain.PhoneCall, logMessage string) int {
-	sent := r.pushUserMessage(ctx, targetUserID, logMessage, r.phoneCallUpdates(ctx, call, targetUserID))
-	// 诊断：确认服务端把 phoneCall 状态推给了对端【几条】连接。sent==0 说明对端
-	// 全部连接都没收到（一接就断类问题的关键判据）。
-	if r.log != nil {
-		r.log.Info("push phoneCall",
-			zap.String("stage", logMessage),
-			zap.Int64("target_user_id", targetUserID),
-			zap.Int64("call_id", call.ID),
-			zap.Int("sent", sent),
-		)
-	}
-	return sent
+	return r.pushUserMessage(ctx, targetUserID, logMessage, r.phoneCallUpdates(ctx, call, targetUserID))
 }
 
 // pushPhoneCallRequest rings only the callee's devices that have not disabled
@@ -67,7 +55,7 @@ func (r *Router) pushPhoneCallRequest(ctx context.Context, targetUserID int64, c
 // when multiple DrKLO accounts share a device, pollute another account's global pending
 // incoming-call object.
 func (r *Router) pushPhoneCallToDevice(ctx context.Context, targetUserID int64, device domain.SessionRef, call domain.PhoneCall, logMessage string) {
-	if targetUserID == 0 || device.Zero() || r.deps.Sessions == nil {
+	if targetUserID == 0 || device.RawAuthKeyID == ([8]byte{}) || device.SessionID == 0 || r.deps.Sessions == nil {
 		if r.log != nil {
 			r.log.Debug(logMessage,
 				zap.Int64("target_user_id", targetUserID),
@@ -80,14 +68,11 @@ func (r *Router) pushPhoneCallToDevice(ctx context.Context, targetUserID int64, 
 	}
 
 	updates := r.phoneCallUpdates(ctx, call, targetUserID)
-	err := r.deps.Sessions.PushToSessionForAuthKey(ctx, device.RawAuthKeyID, device.SessionID, proto.MessageFromServer, updates)
-	if r.log != nil {
-		r.log.Info("push phoneCall to device",
-			zap.String("stage", logMessage),
+	if err := r.deps.Sessions.PushToSessionForAuthKey(ctx, device.RawAuthKeyID, device.SessionID, proto.MessageFromServer, updates); err != nil && r.log != nil {
+		r.log.Debug(logMessage,
 			zap.Int64("target_user_id", targetUserID),
 			zap.Int64("call_id", call.ID),
-			zap.String("device_auth_key", hex.EncodeToString(device.RawAuthKeyID[:])),
-			zap.Int64("device_session", device.SessionID),
+			zap.Int64("target_session_id", device.SessionID),
 			zap.Error(err),
 		)
 	}

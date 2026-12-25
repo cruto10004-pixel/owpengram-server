@@ -301,9 +301,7 @@ func (s *MessageStore) sendPrivateTextOnce(ctx context.Context, req domain.SendP
 	if hooks.before != nil || req.ReplyTo != nil {
 		// The preflight above cannot observe another first request until it commits.
 		// Recheck after the per-user transaction lock so aggregate-backed sends
-		// replay the committed message before their hook runs a second time, and
-		// so an external-reply source deleted between the preflight and here is
-		// resolved against the committed state, not a stale read.
+		// replay the committed message before their hook runs a second time.
 		if duplicate, found, err := s.duplicateSendResult(ctx, qtx, req, requestFingerprint); err != nil {
 			return domain.SendPrivateTextResult{}, err
 		} else if found {
@@ -541,7 +539,7 @@ WHERE sender_user_id=$1 AND id=$2`, req.SenderUserID, pm.ID, sharedMediaJSON)
 	}
 	sender, err := messageFromBoxRow(senderRow)
 	if err != nil {
-		return domain.SendPrivateTextResult{}, fmt.Errorf("decode sender box: %w", err)
+		return domain.SendPrivateTextResult{}, err
 	}
 	sender.RandomID = req.RandomID
 	// Shared media index (0118): the sender-side box is indexed by media category (peer=recipient).
@@ -616,7 +614,7 @@ WHERE sender_user_id=$1 AND id=$2`, req.SenderUserID, pm.ID, sharedMediaJSON)
 		}
 		recipient, err = messageFromBoxRow(recipientRow)
 		if err != nil {
-			return domain.SendPrivateTextResult{}, fmt.Errorf("decode recipient box: %w", err)
+			return domain.SendPrivateTextResult{}, err
 		}
 		recipient.RandomID = req.RandomID
 		// Shared media index (0118): the recipient-side box is indexed by media category (peer=sender).
@@ -787,9 +785,9 @@ func (s *MessageStore) duplicateSendResult(ctx context.Context, q *sqlcgen.Queri
 		PrivateMessageID: pm.ID,
 	})
 	if currentErr == nil {
-		sender, currentErr = messageFromGetBoxRow(currentRow)
-		if currentErr != nil {
-			return domain.SendPrivateTextResult{}, false, fmt.Errorf("decode duplicate private message %d current sender box: %w", pm.ID, currentErr)
+		sender, err = messageFromGetBoxRow(currentRow)
+		if err != nil {
+			return domain.SendPrivateTextResult{}, false, err
 		}
 		sender.RandomID = pm.RandomID
 	} else if !errors.Is(currentErr, pgx.ErrNoRows) {
@@ -851,9 +849,6 @@ func (s *MessageStore) resolvePrivateSendReply(ctx context.Context, db sqlcgen.D
 		return nil, nil, nil
 	}
 	if req.ReplyTo.External != nil {
-		// External is a server-computed snapshot (see below); a client sending
-		// one is either a replay of our own wire encoding sent back to us, or a
-		// forged value, neither of which should be trusted as-is.
 		return nil, nil, domain.ErrReplyMessageIDInvalid
 	}
 	if req.ReplyTo.StoryID > 0 {
@@ -902,10 +897,6 @@ func (s *MessageStore) resolvePrivateSendReply(ctx context.Context, db sqlcgen.D
 	senderReply.MessageID = int(source.BoxID)
 	senderReply.Peer = peer
 	if peer.ID != req.RecipientUserID {
-		// A cross-dialog reply references the sender's source box, which has no
-		// corresponding row in the destination dialog to remap to. Both sides
-		// therefore carry an immutable External snapshot of the source instead
-		// of a live, re-resolvable message reference.
 		entities, err := decodeMessageEntities(source.EntitiesJson)
 		if err != nil {
 			return nil, nil, err

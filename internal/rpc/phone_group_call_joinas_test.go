@@ -3,7 +3,7 @@ package rpc
 import (
 	"testing"
 
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/tg"
 )
 
 // TestGroupCallJoinAsChannel covers the join_as identity loop: an admin joins as the channel ->

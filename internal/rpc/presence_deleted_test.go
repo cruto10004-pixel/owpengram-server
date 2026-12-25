@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/owpengram/owpengram-td/clock"
+	"github.com/iamxvbaba/td/clock"
 	"go.uber.org/zap/zaptest"
 
 	"telesrv/internal/domain"

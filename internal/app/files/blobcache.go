@@ -240,21 +240,6 @@ func (c *blobBytesCache) put(key string, bytes []byte) {
 	}
 }
 
-// delete evicts a cached object_key's full bytes (if present) and reclaims
-// its budget. Called after a retention sweep physically deletes the object
-// from its backend, so a later GetFile can't keep serving bytes that no
-// longer exist on disk/S3.
-func (c *blobBytesCache) delete(key string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if el, ok := c.m[key]; ok {
-		entry := el.Value.(*blobBytesEntry)
-		c.ll.Remove(el)
-		delete(c.m, key)
-		c.used -= entry.size
-	}
-}
-
 type stickerSetFullCache struct {
 	mu       sync.RWMutex
 	epoch    uint64

@@ -39,13 +39,20 @@ type ReadModelCacheSet struct {
 	PeerIdentities      PeerIdentityReadModelCache
 	BaseUsers           BaseUserCache
 	BotProfiles         BotProfileReadModelCache
+	StarGifts           StarGiftCatalogCache
 	AccountSettings     AccountSettingsReadModelCache
 	UserProjectionFacts UserProjectionFactReadModelCache
 }
 
 type UserProjectionFactReadModelCache interface {
 	InvalidateAccountFreezeFact(userID int64)
+	InvalidateCollectiblePhoneFact(userID int64)
 	FlushUserProjectionFactReadModel()
+}
+
+type StarGiftCatalogCache interface {
+	InvalidateStarGiftCatalog()
+	FlushStarGiftCatalog()
 }
 
 type AccountSettingsReadModelCache interface {
@@ -273,6 +280,7 @@ func (l *ReadModelChangeListener) empty() bool {
 		l.caches.PeerIdentities == nil &&
 		l.caches.BaseUsers == nil &&
 		l.caches.BotProfiles == nil &&
+		l.caches.StarGifts == nil &&
 		l.caches.AccountSettings == nil &&
 		l.caches.UserProjectionFacts == nil
 }
@@ -363,6 +371,10 @@ func (l *ReadModelChangeListener) flush(reasons ...string) {
 		l.caches.BotProfiles.FlushBotProfileReadModel()
 		flushed = append(flushed, "bot_profiles")
 	}
+	if l.caches.StarGifts != nil {
+		l.caches.StarGifts.FlushStarGiftCatalog()
+		flushed = append(flushed, "star_gifts")
+	}
 	if l.caches.AccountSettings != nil {
 		l.caches.AccountSettings.FlushAccountSettingsReadModel()
 		flushed = append(flushed, "account_settings")
@@ -416,6 +428,10 @@ func (l *ReadModelChangeListener) handlePayload(payload string) {
 				}
 			}
 		}
+	case "star_gift_catalog":
+		if l.caches.StarGifts != nil {
+			l.caches.StarGifts.InvalidateStarGiftCatalog()
+		}
 	case "user_deleted":
 		if evt.PeerType == "user" && evt.PeerID != 0 {
 			// Logical account deletion changes the target User for every viewer but
@@ -436,6 +452,7 @@ func (l *ReadModelChangeListener) handlePayload(payload string) {
 			// caches until unrelated LRU pressure removes them.
 			if l.caches.UserProjectionFacts != nil {
 				l.caches.UserProjectionFacts.InvalidateAccountFreezeFact(evt.PeerID)
+				l.caches.UserProjectionFacts.InvalidateCollectiblePhoneFact(evt.PeerID)
 			}
 			if l.caches.PeerIdentities != nil {
 				l.caches.PeerIdentities.InvalidatePeerIdentityReadModel(domain.Peer{Type: domain.PeerTypeUser, ID: evt.PeerID})
@@ -474,6 +491,10 @@ func (l *ReadModelChangeListener) handlePayload(payload string) {
 			if l.caches.Stories != nil {
 				l.caches.Stories.InvalidateStoryReadModelPeer(domain.Peer{Type: domain.PeerTypeUser, ID: evt.PeerID})
 			}
+		}
+	case "user_collectible_phone":
+		if evt.PeerType == "user" && evt.PeerID != 0 && l.caches.UserProjectionFacts != nil {
+			l.caches.UserProjectionFacts.InvalidateCollectiblePhoneFact(evt.PeerID)
 		}
 	case "peer_identity":
 		if evt.PeerID != 0 {

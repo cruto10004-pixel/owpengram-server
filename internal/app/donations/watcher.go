@@ -87,65 +87,11 @@ func (s *Service) WatchChain(ctx context.Context, chainKey string, pollInterval 
 	log = log.With(zap.String("donation_chain", chain.Key))
 	log.Info("donation watcher started", zap.Int64("chain_id", chain.ChainID), zap.Int("confirmations_required", chain.ConfirmationsRequired))
 
-	// client is dialed lazily and re-dialed whenever the operator edits the
-	// RPC endpoint, since the config below is re-read every pass.
-	var client *ethclient.Client
-	dialedRPC := ""
-	defer func() {
-		if client != nil {
-			client.Close()
-		}
-	}()
-
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 	for {
-		// Re-read chain config and tokens every pass rather than capturing
-		// them once at startup: an operator fixing a wrong USD rate, adding
-		// a stablecoin contract, deepening confirmations or repointing the
-		// RPC in the admin panel must take effect on the next tick, not on
-		// the next server restart. Getting this wrong is not a cosmetic
-		// staleness bug -- a chain whose rate was still 0/too low prices
-		// every deposit to zero Stars and silently refuses to credit it (see
-		// refreshConfirmationsAndCredit), so the fix would appear to do
-		// nothing until someone restarted the process.
-		chain, found, err = s.store.DonationChain(ctx, chainKey)
-		switch {
-		case err != nil:
-			log.Warn("reload donation chain config failed; keeping previous config for this pass", zap.Error(err))
-		case !found:
-			log.Info("donation chain removed; watcher stopping")
-			return nil
-		case !chain.Watchable():
-			log.Info("donation chain disabled or misconfigured; watcher stopping")
-			return nil
-		}
-
-		watchedTokens, err := s.watchableTokens(ctx, chainKey)
-		if err != nil {
-			log.Warn("reload donation tokens failed; skipping token scan this pass", zap.Error(err))
-		}
-
-		if client == nil || dialedRPC != chain.RPCURL {
-			if client != nil {
-				client.Close()
-				client = nil
-			}
-			dialed, derr := ethclient.DialContext(ctx, chain.RPCURL)
-			if derr != nil {
-				if errors.Is(derr, context.Canceled) {
-					return ctx.Err()
-				}
-				log.Warn("dial donation chain RPC failed; retrying next pass", zap.Error(derr))
-			} else {
-				client, dialedRPC = dialed, chain.RPCURL
-			}
-		}
-
-		if client != nil {
-			if err := s.scanOnce(ctx, client, chain, watchedTokens, log); err != nil && !errors.Is(err, context.Canceled) {
-				log.Warn("donation scan pass failed", zap.Error(err))
-			}
+		if err := s.scanOnce(ctx, client, chain, watchedTokens, log); err != nil && !errors.Is(err, context.Canceled) {
+			log.Warn("donation scan pass failed", zap.Error(err))
 		}
 		select {
 		case <-ctx.Done():
@@ -153,22 +99,6 @@ func (s *Service) WatchChain(ctx context.Context, chainKey string, pollInterval 
 		case <-ticker.C:
 		}
 	}
-}
-
-// watchableTokens lists the chain's stablecoin rows that actually have a
-// contract address filled in.
-func (s *Service) watchableTokens(ctx context.Context, chainKey string) ([]domain.DonationToken, error) {
-	tokens, err := s.store.DonationTokens(ctx, chainKey)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]domain.DonationToken, 0, len(tokens))
-	for _, t := range tokens {
-		if t.Watchable() {
-			out = append(out, t)
-		}
-	}
-	return out, nil
 }
 
 func (s *Service) scanOnce(ctx context.Context, client *ethclient.Client, chain domain.DonationChain, tokens []domain.DonationToken, log *zap.Logger) error {
@@ -190,21 +120,6 @@ func (s *Service) scanOnce(ctx context.Context, client *ethclient.Client, chain 
 	cursor, err := s.store.DonationChainCursor(ctx, chain.Key)
 	if err != nil {
 		return err
-	}
-	if cursor > int64(latest) {
-		// The cursor is ahead of the chain's own tip -- impossible while
-		// following one healthy chain, so the node behind this RPC is not
-		// the one this cursor was built against (repointed endpoint, a
-		// reset dev chain, a node still syncing from behind). Left alone,
-		// every later pass computes an empty range and the watcher silently
-		// stops detecting anything, forever. Resync to the tip instead and
-		// say so.
-		log.Warn("donation chain cursor is ahead of the chain tip; resyncing to tip",
-			zap.Int64("cursor", cursor), zap.Uint64("latest_block", latest))
-		if err := s.store.SetDonationChainCursor(ctx, chain.Key, int64(latest)); err != nil {
-			return err
-		}
-		cursor = int64(latest)
 	}
 	from := uint64(cursor) + 1
 	if cursor == 0 {
@@ -235,69 +150,25 @@ func (s *Service) scanOnce(ctx context.Context, client *ethclient.Client, chain 
 	return s.refreshConfirmationsAndCredit(ctx, client, chain, latest, log)
 }
 
-// rawBlockTx is the only part of a transaction a deposit watcher cares
-// about, decoded straight from the JSON-RPC response.
-type rawBlockTx struct {
-	Hash  string  `json:"hash"`
-	To    *string `json:"to"`
-	Value string  `json:"value"`
-}
-
-type rawBlock struct {
-	Transactions []rawBlockTx `json:"transactions"`
-}
-
-// fetchBlockTransactions reads one block's transactions over raw JSON-RPC
-// instead of ethclient.BlockByNumber.
-//
-// BlockByNumber runs go-ethereum's consensus-level decoder, which rejects
-// the WHOLE block with "transaction type not supported" the moment it meets
-// a transaction type that build of go-ethereum does not know. That is not a
-// theoretical risk: OP-stack chains (Base, Optimism) use deposit
-// transactions, Arbitrum has its own types, and Polygon mixes in newer types
-// as the network upgrades -- so Base, Optimism and Arbitrum never scanned a
-// single block, and Polygon wedged permanently the first time one such
-// transaction appeared. Because the scan loop stops on the first error and
-// the cursor only advances after a clean pass, every later pass re-hit the
-// same block and died there, so every deposit after it was invisible
-// forever.
-//
-// A watcher only needs to/value/hash, so it reads exactly those and leaves
-// anything it cannot interpret alone: an unknown transaction type is simply
-// not a deposit to us.
-func fetchBlockTransactions(ctx context.Context, client *ethclient.Client, bn uint64) ([]rawBlockTx, error) {
-	var block *rawBlock
-	if err := client.Client().CallContext(ctx, &block, "eth_getBlockByNumber", hexutil.EncodeUint64(bn), true); err != nil {
-		return nil, err
-	}
-	if block == nil {
-		return nil, fmt.Errorf("block %d not found", bn)
-	}
-	return block.Transactions, nil
-}
-
 func (s *Service) scanNativeTransfers(ctx context.Context, client *ethclient.Client, chain domain.DonationChain, from, to uint64, log *zap.Logger) error {
 	for bn := from; bn <= to; bn++ {
-		txs, err := fetchBlockTransactions(ctx, client, bn)
+		block, err := client.BlockByNumber(ctx, new(big.Int).SetUint64(bn))
 		if err != nil {
 			return fmt.Errorf("fetch block %d: %w", bn, err)
 		}
-		for _, tx := range txs {
-			if tx.To == nil {
-				continue // contract creation
+		for _, tx := range block.Transactions() {
+			toAddr := tx.To()
+			if toAddr == nil || tx.Value() == nil || tx.Value().Sign() <= 0 {
+				continue // contract creation, or a zero-value call
 			}
-			value, ok := new(big.Int).SetString(strings.TrimPrefix(tx.Value, "0x"), 16)
-			if !ok || value.Sign() <= 0 {
-				continue // zero-value call, or a value this node did not report
-			}
-			userID, isOurs, err := s.store.DonationUserByAddress(ctx, normalizeAddress(*tx.To))
+			userID, isOurs, err := s.store.DonationUserByAddress(ctx, normalizeAddress(toAddr.Hex()))
 			if err != nil {
 				return err
 			}
 			if !isOurs {
 				continue
 			}
-			if err := s.recordDeposit(ctx, chain, userID, "", tx.Hash, -1, int64(bn), value.String(), log); err != nil {
+			if err := s.recordDeposit(ctx, chain, userID, "", tx.Hash().Hex(), -1, int64(bn), tx.Value().String(), log); err != nil {
 				return err
 			}
 		}

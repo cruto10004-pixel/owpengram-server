@@ -37,11 +37,7 @@ func mediaSearchPaging(req domain.MediaSearchRequest) (limit, offset int) {
 
 // mediaSearchIDs keeps both sides of the anchor bounded before hydration. The
 // forward side includes offset_id; the backward side is strictly older. An
-// absent side stays empty rather than moving the requested window. This
-// covers add_offset's negative range (Telegram lets a caller ask for items
-// straddling offset_id, e.g. "some before and some after") which the older
-// offset>=0-only OFFSET/LIMIT query could not express -- a negative
-// add_offset used to just get clamped to 0.
+// absent side stays empty rather than moving the requested window.
 func mediaSearchIDs(ctx context.Context, db interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
 }, column, base string, baseArgs []any, req domain.MediaSearchRequest) ([]int, error) {

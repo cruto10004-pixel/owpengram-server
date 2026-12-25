@@ -251,6 +251,8 @@ func NewChannelStore(users ...*UserStore) *ChannelStore {
 		topics:                 make(map[int64]map[int]domain.ChannelForumTopic),
 		messages:               make(map[int64][]domain.ChannelMessage),
 		reactions:              make(map[int64]map[int]map[int64][]domain.ChannelMessagePeerReaction),
+		paidReactions:          make(map[int64]map[int]map[int64]memoryPaidReaction),
+		paidReactionCommands:   make(map[paidReactionCommandKey]memoryPaidReactionReceipt),
 		top:                    make(map[int64]map[string]domain.TopMessageReaction),
 		recent:                 make(map[int64]map[string]domain.RecentMessageReaction),
 		mentions:               make(map[int64]map[int64]map[int]memoryMention),

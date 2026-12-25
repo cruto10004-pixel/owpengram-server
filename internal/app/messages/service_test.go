@@ -148,6 +148,7 @@ func TestServiceMarksOnlyFullyConfiguredViewerProjectionComplete(t *testing.T) {
 		WithPhotoProvider(messageProfilePhotos{}),
 		WithPrivacyEvaluator(messageProjectionPrivacy{}),
 		WithAccountFreezeProvider(messageProjectionFreezes{}),
+		WithCollectiblePhoneProvider(messageProjectionPhones{}),
 	)
 	if !svc.ProjectsMessageUsersForViewer() {
 		t.Fatal("fully configured message projector must advertise a complete viewer envelope")
@@ -857,6 +858,12 @@ type messageProjectionFreezes struct{}
 
 func (messageProjectionFreezes) AccountFreezes(context.Context, []int64) (map[int64]domain.AccountFreeze, error) {
 	return map[int64]domain.AccountFreeze{}, nil
+}
+
+type messageProjectionPhones struct{}
+
+func (messageProjectionPhones) OwnedCollectiblePhones(context.Context, []int64) (map[int64]domain.CollectiblePhone, error) {
+	return map[int64]domain.CollectiblePhone{}, nil
 }
 
 type deletedRecipientReader struct {

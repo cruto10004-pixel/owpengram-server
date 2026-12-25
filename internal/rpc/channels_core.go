@@ -5,7 +5,7 @@ import (
 	"errors"
 	"unicode/utf8"
 
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/tg"
 
 	"telesrv/internal/domain"
 )
@@ -195,9 +195,9 @@ func (r *Router) onChannelsGetFullChannel(ctx context.Context, input tg.InputCha
 		if err := r.applyTranslationDisabledToChannelFull(ctx, userID, ref.ID, &full); err != nil {
 			return nil, err
 		}
+		r.applyStarGiftsCountToChannelFull(ctx, ref.ID, &full)
 		r.applyStoriesPinnedAvailableToChannelFull(ctx, userID, ref.ID, &full)
 		r.applyNotifySettingsToChannelFull(ctx, userID, ref.ID, &full)
-		r.applyStarGiftsCountToChannelFull(ctx, ref.ID, &full)
 		r.applyBotVerificationToChannelFull(ctx, ref.ID, &full)
 		r.applyAndroidChannelReactionEditorCompat(ctx, &full, cached.canChangeInfo)
 		chats := append([]tg.ChatClass(nil), cached.chats...)
@@ -333,6 +333,16 @@ func (r *Router) applyWelcomeMessagesToFullChat(ctx context.Context, channelID i
 		value.HasWelcomeMessages = hasAny
 	}
 	return nil
+}
+
+func (r *Router) applyStarGiftsCountToChannelFull(ctx context.Context, channelID int64, full *tg.ChannelFull) {
+	if r.deps.Gifts == nil || channelID == 0 || full == nil {
+		return
+	}
+	n, err := r.deps.Gifts.CountSaved(ctx, domain.Peer{Type: domain.PeerTypeChannel, ID: channelID})
+	if err == nil && n > 0 {
+		full.SetStargiftsCount(n)
+	}
 }
 
 type channelReadModelResolver interface {

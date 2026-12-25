@@ -69,6 +69,7 @@ type Projector struct {
 	photos   ProfilePhotoProvider
 	privacy  PrivacyEvaluator
 	freezes  AccountFreezeProvider
+	phones   CollectiblePhoneProvider
 }
 
 // Option configures a Projector.
@@ -94,6 +95,10 @@ func WithAccountFreezeProvider(provider AccountFreezeProvider) Option {
 	return func(p *Projector) { p.freezes = provider }
 }
 
+func WithCollectiblePhoneProvider(provider CollectiblePhoneProvider) Option {
+	return func(p *Projector) { p.phones = provider }
+}
+
 // New creates a user projector.
 func New(opts ...Option) *Projector {
 	p := &Projector{}
@@ -109,7 +114,7 @@ func (p *Projector) ForViewer(ctx context.Context, viewerUserID int64, users []d
 	if p == nil {
 		return users, nil
 	}
-	return projectBatch(ctx, p.contacts, p.photos, p.privacy, p.freezes, viewerUserID, users)
+	return projectBatch(ctx, p.contacts, p.photos, p.privacy, p.freezes, p.phones, viewerUserID, users)
 }
 
 // One applies ForViewer to a single user.
@@ -159,6 +164,7 @@ func (p *Projector) ForViewers(ctx context.Context, viewerUserIDs []int64, users
 		personalRefsByViewer map[int64]map[int64]domain.ProfilePhotoRef
 		matrix               map[int64]map[int64]map[domain.PrivacyKey]bool
 		freezes              map[int64]domain.AccountFreeze
+		collectiblePhones    map[int64]domain.CollectiblePhone
 	)
 	g, gctx := errgroup.WithContext(ctx)
 	// 1) Shared photos: one profile/fallback batch, reused across all viewers.
@@ -196,6 +202,13 @@ func (p *Projector) ForViewers(ctx context.Context, viewerUserIDs []int64, users
 			return err
 		})
 	}
+	if p.phones != nil && len(ids) > 0 {
+		g.Go(func() error {
+			var err error
+			collectiblePhones, err = p.phones.OwnedCollectiblePhones(gctx, ids)
+			return err
+		})
+	}
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
@@ -221,6 +234,7 @@ func (p *Projector) ForViewers(ctx context.Context, viewerUserIDs []int64, users
 			if viewer != 0 && u.ID != viewer && u.ID != domain.OfficialSystemUserID && !u.Bot {
 				contact, found := contactsByViewer[viewer][u.ID]
 				pj = applyContactProjection(pj, contact, found)
+				pj = applyCollectiblePhone(pj, collectiblePhones[u.ID])
 				var vis map[domain.PrivacyKey]bool
 				if matrix != nil {
 					vis = matrix[u.ID][viewer]
@@ -232,6 +246,10 @@ func (p *Projector) ForViewers(ctx context.Context, viewerUserIDs []int64, users
 					return nil, perr
 				}
 			}
+			if viewer == 0 || u.ID == viewer || u.ID == domain.OfficialSystemUserID || u.Bot {
+				pj = applyCollectiblePhone(pj, collectiblePhones[u.ID])
+			}
+			pj = reapplyExclusiveCollectiblePhone(pj, collectiblePhones[u.ID])
 			pj = applyAccountFreezeProjection(pj, viewer, freezes[u.ID])
 			cache[u.ID] = pj
 			projected[i] = pj
@@ -374,7 +392,7 @@ func One(ctx context.Context, contacts store.ContactStore, viewerUserID int64, u
 	return projected[0], nil
 }
 
-func projectBatch(ctx context.Context, contacts store.ContactStore, photos ProfilePhotoProvider, privacy PrivacyEvaluator, freezesProvider AccountFreezeProvider, viewerUserID int64, users []domain.User) ([]domain.User, error) {
+func projectBatch(ctx context.Context, contacts store.ContactStore, photos ProfilePhotoProvider, privacy PrivacyEvaluator, freezesProvider AccountFreezeProvider, phoneProvider CollectiblePhoneProvider, viewerUserID int64, users []domain.User) ([]domain.User, error) {
 	if len(users) == 0 {
 		return users, nil
 	}
@@ -382,12 +400,13 @@ func projectBatch(ctx context.Context, contacts store.ContactStore, photos Profi
 	out = sanitizeDeletedUsers(out)
 	ids := uniqueUserIDs(out)
 	var (
-		profileRefs  = map[int64]domain.ProfilePhotoRef{}
-		fallbackRefs = map[int64]domain.ProfilePhotoRef{}
-		personalRefs = map[int64]domain.ProfilePhotoRef{}
-		contactsByID map[int64]domain.Contact
-		visibility   map[int64]map[domain.PrivacyKey]bool
-		freezes      map[int64]domain.AccountFreeze
+		profileRefs       = map[int64]domain.ProfilePhotoRef{}
+		fallbackRefs      = map[int64]domain.ProfilePhotoRef{}
+		personalRefs      = map[int64]domain.ProfilePhotoRef{}
+		contactsByID      map[int64]domain.Contact
+		visibility        map[int64]map[domain.PrivacyKey]bool
+		freezes           map[int64]domain.AccountFreeze
+		collectiblePhones map[int64]domain.CollectiblePhone
 	)
 	// These prefetch queries are independent (photo profile/fallback, contact
 	// GetMany/PersonalPhotos, privacy visibility); running them concurrently collapses ~6
@@ -462,6 +481,13 @@ func projectBatch(ctx context.Context, contacts store.ContactStore, photos Profi
 			return nil
 		})
 	}
+	if phoneProvider != nil && len(ids) > 0 {
+		g.Go(func() error {
+			var err error
+			collectiblePhones, err = phoneProvider.OwnedCollectiblePhones(gctx, ids)
+			return err
+		})
+	}
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
@@ -485,6 +511,7 @@ func projectBatch(ctx context.Context, contacts store.ContactStore, photos Profi
 		if viewerUserID != 0 && u.ID != viewerUserID && u.ID != domain.OfficialSystemUserID && !u.Bot {
 			contact, found := contactsByID[u.ID]
 			projected = applyContactProjection(projected, contact, found)
+			projected = applyCollectiblePhone(projected, collectiblePhones[u.ID])
 			hasKnownContactPhone := found && contact.Phone != ""
 			var err error
 			projected, err = applyPrivacy(ctx, privacy, viewerUserID, projected, hasKnownContactPhone, visibility[u.ID], profileRefs, fallbackRefs, personalRefs)
@@ -492,11 +519,29 @@ func projectBatch(ctx context.Context, contacts store.ContactStore, photos Profi
 				return nil, err
 			}
 		}
+		if viewerUserID == 0 || u.ID == viewerUserID || u.ID == domain.OfficialSystemUserID || u.Bot {
+			projected = applyCollectiblePhone(projected, collectiblePhones[u.ID])
+		}
+		projected = reapplyExclusiveCollectiblePhone(projected, collectiblePhones[u.ID])
 		projected = applyAccountFreezeProjection(projected, viewerUserID, freezes[u.ID])
 		cache[u.ID] = projected
 		out[i] = projected
 	}
 	return out, nil
+}
+
+func applyCollectiblePhone(user domain.User, phone domain.CollectiblePhone) domain.User {
+	if !user.Deleted && !user.Bot && phone.Owned() && phone.OwnerUserID == user.ID {
+		user.Phone = phone.Phone
+	}
+	return user
+}
+
+func reapplyExclusiveCollectiblePhone(user domain.User, phone domain.CollectiblePhone) domain.User {
+	if phone.AlwaysVisible() && !user.Deleted && !user.Bot && phone.OwnerUserID == user.ID {
+		user.Phone = phone.Phone
+	}
+	return user
 }
 
 func applyAccountFreezeProjection(user domain.User, viewerUserID int64, freeze domain.AccountFreeze) domain.User {
@@ -516,10 +561,6 @@ func applyAccountFreezeProjection(user domain.User, viewerUserID int64, freeze d
 		user.LastSeenAt = 0
 	}
 	user.RestrictionReasons = nil
-	if user.Deleted || viewerUserID == 0 || user.ID == 0 || user.ID == viewerUserID || !freeze.Frozen {
-		return user
-	}
-	user.RestrictionReasons = domain.AccountFrozenRestrictionReasons()
 	return user
 }
 
@@ -606,7 +647,9 @@ func applyContactProjection(user domain.User, contact domain.Contact, found bool
 		return user.DeletedTombstone()
 	}
 	if !found {
-		user.Phone = ""
+		// A contact relationship alone never grants phone visibility; the target
+		// account phone is governed by PhoneNumber privacy (applyPrivacy decides
+		// whether to strip it — never wipe here so AllowAll still surfaces it).
 		user.Contact = false
 		user.Mutual = false
 		user.CloseFriend = false

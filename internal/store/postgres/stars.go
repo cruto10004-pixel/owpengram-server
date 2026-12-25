@@ -165,122 +165,6 @@ func (s *StarsStore) Debit(ctx context.Context, userID, amount int64, reason dom
 	return out, nil
 }
 
-func (s *StarsStore) ClaimMonthly(ctx context.Context, userID, amount int64, date int, cooldown time.Duration) (domain.StarsBalance, bool, time.Time, error) {
-	if userID == 0 || amount <= 0 {
-		return domain.StarsBalance{}, false, time.Time{}, domain.ErrStarsInvalidAmount
-	}
-	now := time.Unix(int64(date), 0).UTC()
-	out := domain.StarsBalance{UserID: userID}
-	claimed := false
-	nextAt := now.Add(cooldown)
-	err := withTx(ctx, s.db, "claim monthly stars", func(tx pgx.Tx) error {
-		var claimedAt time.Time
-		err := tx.QueryRow(ctx, `SELECT claimed_at FROM stars_monthly_claims WHERE user_id = $1 FOR UPDATE`, userID).Scan(&claimedAt)
-		switch {
-		case errors.Is(err, pgx.ErrNoRows):
-			// Never claimed before -- eligible.
-		case err != nil:
-			return fmt.Errorf("select stars monthly claim: %w", err)
-		default:
-			nextAt = claimedAt.Add(cooldown)
-			if now.Before(nextAt) {
-				var balance int64
-				var granted bool
-				berr := tx.QueryRow(ctx, `SELECT balance, granted FROM stars_balances WHERE user_id = $1`, userID).Scan(&balance, &granted)
-				if berr != nil && !errors.Is(berr, pgx.ErrNoRows) {
-					return fmt.Errorf("select stars balance for monthly claim: %w", berr)
-				}
-				out.Balance, out.Granted = balance, granted
-				return nil
-			}
-		}
-		if _, err := tx.Exec(ctx, `
-INSERT INTO stars_monthly_claims (user_id, claimed_at) VALUES ($1, $2)
-ON CONFLICT (user_id) DO UPDATE SET claimed_at = EXCLUDED.claimed_at`, userID, now); err != nil {
-			return fmt.Errorf("upsert stars monthly claim: %w", err)
-		}
-		if err := tx.QueryRow(ctx, `
-INSERT INTO stars_balances (user_id, balance, updated_at) VALUES ($1, $2, now())
-ON CONFLICT (user_id) DO UPDATE SET balance = stars_balances.balance + EXCLUDED.balance, updated_at = now()
-RETURNING balance, granted`, userID, amount).Scan(&out.Balance, &out.Granted); err != nil {
-			return fmt.Errorf("credit stars balance for monthly claim: %w", err)
-		}
-		if err := insertStarsTxn(ctx, tx, userID, amount, domain.StarsReasonMonthlyClaim, domain.Peer{}, date, "Monthly Stars claim", ""); err != nil {
-			return err
-		}
-		claimed = true
-		nextAt = now.Add(cooldown)
-		return nil
-	})
-	if err != nil {
-		return domain.StarsBalance{}, false, time.Time{}, err
-	}
-	return out, claimed, nextAt, nil
-}
-
-// DeviceFingerprintGranted counts how many OTHER accounts sharing this
-// exact device_model+system_version+platform+ip fingerprint already have an
-// actually-credited Stars grant or claim, and reports whether that count
-// meets threshold. Same four-column device/IP match as
-// cmd/telesrv-admin's ListSharedDeviceGroups, just answered live instead of
-// only surfaced for an operator to look at.
-//
-// threshold exists because "ip" alone is a much noisier signal in the wild
-// than a single self-hosted deployment's own testing suggests: production
-// data showed carrier-grade NAT putting a dozen-plus distinct real users
-// behind one public IP, and even the server's OWN address showing up as
-// the recorded "client" IP for a handful of real, distinct accounts (very
-// likely a reverse-proxy/NAT quirk in some network paths). A threshold of 1
-// (the original behavior) means any two unrelated real users who happen to
-// share both a NAT'd IP and a common phone model/OS build get treated as
-// the same farmer -- see the git history around this function's threshold
-// parameter for the incident that surfaced this. Requiring several
-// distinct prior accounts on the exact same fingerprint before blocking
-// keeps catching real farms (which reuse a fingerprint dozens of times)
-// while tolerating an isolated coincidence.
-//
-// This deliberately checks stars_transactions (reason IN grant/monthly_claim),
-// never stars_balances.granted: SkipStartingGrant also sets granted=true on
-// an account whose grant was WITHHELD by this very guard, without writing a
-// transaction. Treating that flag as "received a grant" here would poison
-// the fingerprint for good -- once one alt account got its grant withheld,
-// every other account on that device+IP (including the original, legitimate
-// one that earned the flag in the first place) would look like a repeat
-// offender and get blocked forever, including from claiming again next
-// month on their own account. Only a real credit counts as evidence.
-func (s *StarsStore) DeviceFingerprintGranted(ctx context.Context, excludeUserID int64, deviceModel, systemVersion, platform, ip string, threshold int) (bool, error) {
-	if threshold < 1 {
-		threshold = 1
-	}
-	var count int
-	err := s.db.QueryRow(ctx, `
-SELECT COUNT(DISTINCT a.user_id) FROM authorizations a
-WHERE a.user_id <> $1
-  AND a.device_model = $2 AND a.system_version = $3 AND a.platform = $4 AND a.ip = $5
-  AND EXISTS (
-    SELECT 1 FROM stars_transactions st
-    WHERE st.user_id = a.user_id AND st.reason IN ('grant', 'monthly_claim')
-  )`, excludeUserID, deviceModel, systemVersion, platform, ip).Scan(&count)
-	if err != nil {
-		return false, fmt.Errorf("check device fingerprint grant: %w", err)
-	}
-	return count >= threshold, nil
-}
-
-// SkipStartingGrant see store.StarsStore's doc comment.
-func (s *StarsStore) SkipStartingGrant(ctx context.Context, userID int64) error {
-	if userID == 0 {
-		return nil
-	}
-	_, err := s.db.Exec(ctx, `
-INSERT INTO stars_balances (user_id, balance, granted, updated_at) VALUES ($1, 0, true, now())
-ON CONFLICT (user_id) DO NOTHING`, userID)
-	if err != nil {
-		return fmt.Errorf("skip starting stars grant: %w", err)
-	}
-	return nil
-}
-
 func (s *StarsStore) ListTransactions(ctx context.Context, userID int64, query domain.StarsTransactionQuery) (domain.StarsTransactionPage, error) {
 	if userID == 0 {
 		return domain.StarsTransactionPage{}, nil
@@ -299,7 +183,8 @@ func (s *StarsStore) ListTransactions(ctx context.Context, userID int64, query d
 	where, order, args := starsTransactionQueryParts("user_id", "amount", userID, query)
 	rows, err := s.db.Query(ctx, `
 SELECT id, peer_type, peer_id, amount, reason, title, description, date,
-COALESCE(premium_payment_intent_id, 0), COALESCE(premium_recipient_user_id, 0), COALESCE(premium_months, 0)
+       COALESCE(premium_payment_intent_id, 0), COALESCE(premium_recipient_user_id, 0),
+       COALESCE(premium_months, 0)
 FROM stars_transactions
 WHERE `+where+`
 ORDER BY id `+order+`
@@ -519,8 +404,8 @@ SELECT count(*) FROM ledger`, amount, domain.SystemUserIDs(), string(reason), ti
 }
 
 // starsTransactionQueryParts centralizes the sign predicate and keyset
-// direction for the Stars ledger. Column names are package-owned constants
-// only; client values remain bind parameters.
+// direction for personal/channel Stars and TON ledgers. Column names are only
+// package-owned constants; client values remain bind parameters.
 func starsTransactionQueryParts(ownerColumn, amountColumn string, ownerID int64, query domain.StarsTransactionQuery) (string, string, []any) {
 	where := ownerColumn + "=$1"
 	switch query.Direction {

@@ -3,7 +3,7 @@ package rpc
 import (
 	"encoding/base64"
 
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/tg"
 
 	"telesrv/internal/domain"
 )

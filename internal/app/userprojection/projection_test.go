@@ -10,12 +10,101 @@ import (
 	"telesrv/internal/store/memory"
 )
 
+type fakeCollectiblePhones map[int64]domain.CollectiblePhone
+
+func (f fakeCollectiblePhones) OwnedCollectiblePhones(_ context.Context, ids []int64) (map[int64]domain.CollectiblePhone, error) {
+	out := make(map[int64]domain.CollectiblePhone)
+	for _, id := range ids {
+		if phone, ok := f[id]; ok {
+			out[id] = phone
+		}
+	}
+	return out, nil
+}
+
 func TestCloneUsersDoesNotSharePhotoStripped(t *testing.T) {
 	source := []domain.User{{ID: 1, PhotoStripped: []byte{1, 2, 3}}}
 	cloned := cloneUsers(source)
 	cloned[0].PhotoStripped[0] = 9
 	if source[0].PhotoStripped[0] != 1 {
 		t.Fatalf("cloneUsers shared PhotoStripped backing storage: source=%v clone=%v", source[0].PhotoStripped, cloned[0].PhotoStripped)
+	}
+}
+
+func TestProjectorPhoneVisibleToStrangerUnderAllowAll(t *testing.T) {
+	ctx := context.Background()
+	const (
+		viewerID = int64(8201)
+		ownerID  = int64(8202)
+	)
+	contacts := memory.NewContactStore()
+	rules := memory.NewPrivacyStore()
+	privacy := privacyapp.NewService(rules, contacts)
+	if _, err := privacy.SetRules(ctx, ownerID, domain.PrivacyKeyPhoneNumber, []domain.PrivacyRule{{Kind: domain.PrivacyRuleAllowAll}}); err != nil {
+		t.Fatalf("set privacy: %v", err)
+	}
+	projector := New(WithContactStore(contacts), WithPrivacyEvaluator(privacy))
+	base := []domain.User{{ID: ownerID, Phone: "15550008202", FirstName: "Owner"}}
+
+	single, err := projector.ForViewer(ctx, viewerID, base)
+	if err != nil {
+		t.Fatalf("ForViewer: %v", err)
+	}
+	if owner := projectionUser(t, single, ownerID); owner.Phone != "15550008202" {
+		t.Fatalf("allow-all stranger phone = %q, want visible", owner.Phone)
+	}
+
+	fanout, err := projector.ForViewers(ctx, []int64{viewerID}, base)
+	if err != nil {
+		t.Fatalf("ForViewers: %v", err)
+	}
+	if owner := projectionUser(t, fanout[viewerID], ownerID); owner.Phone != "15550008202" {
+		t.Fatalf("allow-all fanout stranger phone = %q, want visible", owner.Phone)
+	}
+}
+
+func TestProjectorCollectiblePhonePrivacyAndExclusiveOverride(t *testing.T) {
+	ctx := context.Background()
+	const viewerID int64 = 8101
+	const standardID int64 = 8102
+	const exclusiveID int64 = 8103
+	contacts := memory.NewContactStore()
+	rules := memory.NewPrivacyStore()
+	privacy := privacyapp.NewService(rules, contacts)
+	for _, ownerID := range []int64{standardID, exclusiveID} {
+		if _, err := privacy.SetRules(ctx, ownerID, domain.PrivacyKeyPhoneNumber, []domain.PrivacyRule{{Kind: domain.PrivacyRuleDisallowAll}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	phones := fakeCollectiblePhones{
+		standardID:  {Phone: "8881111", Tier: domain.CollectiblePhoneTierStandard, Status: domain.CollectibleUsernameStatusOwned, OwnerUserID: standardID},
+		exclusiveID: {Phone: "8882222", Tier: domain.CollectiblePhoneTierExclusive, Status: domain.CollectibleUsernameStatusOwned, OwnerUserID: exclusiveID},
+	}
+	p := New(WithContactStore(contacts), WithPrivacyEvaluator(privacy), WithCollectiblePhoneProvider(phones))
+	base := []domain.User{{ID: standardID, Phone: "155501"}, {ID: exclusiveID, Phone: "155502"}}
+	projected, err := p.ForViewer(ctx, viewerID, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := projectionUser(t, projected, standardID).Phone; got != "" {
+		t.Fatalf("standard stranger phone=%q, want hidden", got)
+	}
+	if got := projectionUser(t, projected, exclusiveID).Phone; got != "8882222" {
+		t.Fatalf("exclusive stranger phone=%q", got)
+	}
+	self, err := p.ForViewer(ctx, standardID, base[:1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := self[0].Phone; got != "8881111" {
+		t.Fatalf("standard self phone=%q", got)
+	}
+	fanout, err := p.ForViewers(ctx, []int64{viewerID}, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := projectionUser(t, fanout[viewerID], exclusiveID).Phone; got != "8882222" {
+		t.Fatalf("fanout exclusive phone=%q", got)
 	}
 }
 

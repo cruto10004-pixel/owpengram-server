@@ -1,3 +1,5 @@
+//go:build ignore
+
 // Command tl-coverage builds the Telegram API compatibility map of the server.
 //
 // It compares three sources:

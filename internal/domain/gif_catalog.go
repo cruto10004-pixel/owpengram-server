@@ -2,93 +2,135 @@ package domain
 
 import (
 	"errors"
+	"strings"
 	"time"
+	"unicode"
 )
 
 var (
-	// ErrGifCatalogUnavailable is returned by the admin GIF-catalog write path
-	// when no store.GifCatalogStore was configured (files.WithGifCatalog).
-	ErrGifCatalogUnavailable = errors.New("gif catalog is not configured")
-	// ErrGifCatalogFileInvalid is returned when an uploaded file isn't a GIF
-	// or MP4, or exceeds MaxGifCatalogUploadSize.
-	ErrGifCatalogFileInvalid = errors.New("gif catalog file invalid")
-	// ErrGifCatalogEntryInvalid is returned for a title that fails validation
-	// or a document_id that doesn't resolve to an uploaded document.
-	ErrGifCatalogEntryInvalid = errors.New("gif catalog entry invalid")
-	// ErrGifCatalogEntryNotFound is returned by an update/delete against an id
-	// that doesn't exist.
+	ErrGifCatalogUnavailable   = errors.New("gif catalog is not configured")
+	ErrGifCatalogFileInvalid   = errors.New("gif catalog file invalid")
+	ErrGifCatalogEntryInvalid  = errors.New("gif catalog entry invalid")
 	ErrGifCatalogEntryNotFound = errors.New("gif catalog entry not found")
-	// ErrGifCatalogFull is returned when a create would push the catalog past
-	// MaxGifCatalogEntries.
-	ErrGifCatalogFull = errors.New("gif catalog is full")
+	ErrGifCatalogFull          = errors.New("gif catalog is full")
+	ErrGifCatalogSourceChanged = errors.New("gif catalog seed source changed")
 )
 
 const (
-	// MaxGifCatalogTitleLen bounds an admin-entered catalog entry title.
-	MaxGifCatalogTitleLen = 128
-	// MaxGifCatalogEntries caps how many entries @gif serves in one inline
-	// response -- mirrors MaxBotInlineResults, the TL-level cap the client
-	// itself enforces per messages.getInlineBotResults response.
-	MaxGifCatalogEntries = MaxBotInlineResults
-	// MaxGifCatalogUploadSize bounds one admin-uploaded or seed-imported
-	// catalog file (the raw GIF/MP4 before transcoding, not the smaller MP4
-	// files.Service.AdminUploadGifMaterial produces from it).
-	//
-	// Deliberately its own constant, not MaxBotInlineWebSize: that bounds
-	// content a *client* submits as an inline result, an unrelated
-	// constraint. This one instead matches
-	// files.gifTranscodeMaxInputBytes -- the actual ceiling the ffmpeg
-	// transcoder accepts -- so a real download (unoptimized meme/reaction
-	// GIFs routinely run 20-50MB, frame-by-frame GIF encoding is notoriously
-	// space-inefficient) doesn't get rejected here before ever reaching a
-	// step that could actually handle it.
-	MaxGifCatalogUploadSize = 50 << 20
+	MaxGifCatalogTitleLen     = 128
+	MaxGifCatalogFileNameLen  = 255
+	MaxGifCatalogEntries      = MaxBotInlineResults
+	MaxGifCatalogUploadSize   = 50 << 20
+	MaxGifCatalogDocumentSize = 200 << 20
 )
 
-// GifCatalogCategories are the valid values for GifCatalogEntry.Category --
-// exactly the titles internal/seed/catalog/emoji_groups.json uses, so a
-// category tap in the client's GIF picker (see files.ClassifyGifCategory and
-// bots.rankGifCatalogEntries) maps onto them with no translation step.
-var GifCatalogCategories = []string{
-	"Love", "Approval", "Disapproval", "Cheers", "Laughter",
-	"Astonishment", "Sadness", "Anger", "Neutral", "Doubt", "Silly",
+// GifCatalogEntry is one operator-curated GIFV document served by @gif.
+// FileName is display/classification metadata. SourceFilename/SourceSHA256 are
+// startup-seed identity, not display fields.
+type GifCatalogEntry struct {
+	ID             int64     `json:"ID,string"`
+	Title          string    `json:"Title"`
+	FileName       string    `json:"FileName"`
+	Category       string    `json:"Category"`
+	CategoryManual bool      `json:"CategoryManual"`
+	DocumentID     int64     `json:"DocumentID,string"`
+	Enabled        bool      `json:"Enabled"`
+	SortOrder      int       `json:"SortOrder"`
+	CreatedBy      string    `json:"CreatedBy"`
+	SourceFilename string    `json:"SourceFilename"`
+	SourceSHA256   string    `json:"SourceSHA256"`
+	CreatedAt      time.Time `json:"CreatedAt"`
+	UpdatedAt      time.Time `json:"UpdatedAt"`
 }
 
-// ValidGifCatalogCategory reports whether category is "" (uncategorized) or
-// one of GifCatalogCategories.
-func ValidGifCatalogCategory(category string) bool {
-	if category == "" {
+const (
+	GifCategoryReaction    = "reaction"
+	GifCategoryHumor       = "humor"
+	GifCategoryAnimals     = "animals"
+	GifCategorySports      = "sports"
+	GifCategoryCelebration = "celebration"
+	GifCategoryOther       = "other"
+)
+
+var gifCategoryKeywords = []struct {
+	category string
+	keywords []string
+}{
+	{GifCategoryReaction, []string{"reaction", "react", "wow", "yes", "no", "hello", "hi", "bye", "wave", "thanks", "thank", "sorry", "love", "facepalm", "shrug", "applause", "thumbsup", "鼓掌", "表情", "反应", "你好", "再见", "谢谢", "抱歉", "爱你"}},
+	{GifCategoryHumor, []string{"meme", "memes", "funny", "joke", "laugh", "lol", "haha", "comedy", "搞笑", "梗", "哈哈", "笑话"}},
+	{GifCategoryAnimals, []string{"animal", "animals", "cat", "cats", "kitten", "kittens", "dog", "dogs", "puppy", "puppies", "panda", "bird", "rabbit", "宠物", "动物", "猫", "猫咪", "狗", "狗狗", "熊猫", "鸟", "兔"}},
+	{GifCategorySports, []string{"sport", "sports", "football", "soccer", "basketball", "tennis", "baseball", "goal", "goals", "运动", "足球", "篮球", "网球", "棒球"}},
+	{GifCategoryCelebration, []string{"celebrate", "celebration", "birthday", "happybirthday", "party", "congrats", "congratulations", "cheers", "holiday", "christmas", "newyear", "生日", "派对", "庆祝", "恭喜", "节日", "圣诞", "新年"}},
+}
+
+func ValidGifCategory(category string) bool {
+	switch category {
+	case GifCategoryReaction, GifCategoryHumor, GifCategoryAnimals, GifCategorySports, GifCategoryCelebration, GifCategoryOther:
+		return true
+	default:
+		return false
+	}
+}
+
+// ClassifyGifCategory prefers the operator's title over the source filename.
+// Latin keywords match whole tokens, so "cat" does not match "catch".
+func ClassifyGifCategory(title, filename string) string {
+	for _, source := range []string{title, filename} {
+		words := gifCategoryWords(source)
+		for _, rule := range gifCategoryKeywords {
+			for _, keyword := range rule.keywords {
+				if gifKeywordMatches(source, words, keyword) {
+					return rule.category
+				}
+			}
+		}
+	}
+	return GifCategoryOther
+}
+
+func GifCategoryMatchesQuery(category, query string) bool {
+	query = strings.ToLower(strings.TrimSpace(query))
+	if query == "" || !ValidGifCategory(category) {
+		return false
+	}
+	if strings.Contains(category, query) {
 		return true
 	}
-	for _, c := range GifCatalogCategories {
-		if c == category {
-			return true
+	for _, rule := range gifCategoryKeywords {
+		if rule.category != category {
+			continue
+		}
+		for _, keyword := range rule.keywords {
+			if strings.ToLower(keyword) == query {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-// GifCatalogEntry is one admin-curated GIF served by the built-in @gif inline
-// bot (see rpc.ServiceBotInlineResults) for the client's GIF picker
-// trending/search panel. DocumentID references an already-uploaded document
-// (see files.Service.AdminUploadGifMaterial) -- the catalog only tracks which
-// documents are featured and in what order, it does not own the media itself.
-type GifCatalogEntry struct {
-	ID         int64
-	Title      string
-	DocumentID int64
-	Enabled    bool
-	SortOrder  int
-	CreatedBy  string
-	// Category is one of GifCatalogCategories, or "" if uncategorized. Set
-	// manually via the admin panel or in bulk via files.ClassifyGifCategory.
-	Category string
-	// SourceFilename is set only for entries files.Service.SeedGifs imported
-	// from the data/gifs/ drop directory -- empty for anything created through
-	// the admin panel. It exists purely so a restart can tell "this file was
-	// already imported" from "this is a new file" without re-transcoding
-	// every GIF on every startup; it carries no meaning once imported.
-	SourceFilename string
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
+func gifCategoryWords(value string) map[string]bool {
+	returnMap := make(map[string]bool)
+	var normalized strings.Builder
+	var previous rune
+	for _, current := range value {
+		if unicode.IsUpper(current) && (unicode.IsLower(previous) || unicode.IsDigit(previous)) {
+			normalized.WriteByte(' ')
+		}
+		normalized.WriteRune(unicode.ToLower(current))
+		previous = current
+	}
+	for _, word := range strings.FieldsFunc(normalized.String(), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) {
+		returnMap[word] = true
+	}
+	return returnMap
+}
+
+func gifKeywordMatches(value string, words map[string]bool, keyword string) bool {
+	for _, r := range keyword {
+		if r > unicode.MaxASCII {
+			return strings.Contains(value, keyword)
+		}
+	}
+	return words[keyword]
 }

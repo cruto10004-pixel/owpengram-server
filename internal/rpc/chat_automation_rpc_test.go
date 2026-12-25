@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/owpengram/owpengram-td/clock"
-	"github.com/owpengram/owpengram-td/tg"
+	"github.com/iamxvbaba/td/clock"
+	"github.com/iamxvbaba/td/tg"
 	"go.uber.org/zap/zaptest"
 
 	accountapp "telesrv/internal/app/account"
@@ -149,9 +149,9 @@ func TestBusinessChatLinkRPCs(t *testing.T) {
 	if created.Link == "" || created.Message != "Prefilled message" {
 		t.Fatalf("created link = %+v", created)
 	}
-	slug := strings.TrimPrefix(created.Link, "https://owpengram.org/m/")
+	slug := strings.TrimPrefix(created.Link, "https://telesrv.net/m/")
 	if slug == created.Link || slug == "" {
-		t.Fatalf("created link URL = %q, want owpengram.org/m slug", created.Link)
+		t.Fatalf("created link URL = %q, want telesrv.net/m slug", created.Link)
 	}
 	list, err := r.onAccountGetBusinessChatLinks(ctx)
 	if err != nil || len(list.Links) != 1 {

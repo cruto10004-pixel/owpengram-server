@@ -4,11 +4,12 @@ import (
 	"context"
 	"time"
 
-	"github.com/owpengram/owpengram-td/proto"
-	"github.com/owpengram/owpengram-td/tg"
-	"github.com/owpengram/owpengram-td/tlprofile"
+	"github.com/iamxvbaba/td/proto"
+	"github.com/iamxvbaba/td/tg"
+	"github.com/iamxvbaba/td/tlprofile"
 
 	"telesrv/internal/domain"
+	"telesrv/internal/geoip"
 	"telesrv/internal/sfu"
 	"telesrv/internal/store"
 	"telesrv/internal/ton"
@@ -325,8 +326,13 @@ type BaseUserBotStatusProvider interface {
 	BotStatus(ctx context.Context, userID int64) (bot bool, found bool, err error)
 }
 
+type CollectiblePhoneService interface {
+	CollectiblePhone(ctx context.Context, phone string) (domain.CollectiblePhone, error)
+}
+
 type UserProjectionFactInvalidator interface {
 	InvalidateAccountFreezeFact(userID int64)
+	InvalidateCollectiblePhoneFact(userID int64)
 }
 
 // TelegramLoginService is the domain-only boundary shared by the MTProto RPC
@@ -452,24 +458,8 @@ type ServiceBotCallbacks interface {
 	OnCallbackQuery(ctx context.Context, query domain.BotCallbackQuery) (domain.BotCallbackAnswer, bool, error)
 }
 
-// ServiceBotInlineResults answers messages.getInlineBotResults for built-in
-// bots that run inside this process (@gif); app/bots implements it.
-//
-// Same rationale as ServiceBotCallbacks above: an internal bot has no MTProto
-// session to receive updateBotInlineQuery and no Bot API consumer to drain the
-// queue, so the ordinary push-and-wait-25s path could only ever time out. A bot
-// claimed here is answered synchronously by the responder that owns it, and
-// nothing is registered in the shared inline-query registry for it.
-//
-// A nil Deps.ServiceBotInlineResults keeps the edge behaviour exactly as it
-// was: every inline query is pushed to the bot's session and waited on.
-//
-// HandlesInlineBot is deliberately its own method, not a reuse of
-// ServiceBotCallbacks'/messages.BotResponder's shared HandlesBot: that one
-// method already drives both private-message and callback routing for the
-// bots it covers, and @gif should answer inline queries only, not also become
-// eligible for private-message/callback dispatch it was never given a case
-// for.
+// ServiceBotInlineResults answers built-in inline bots synchronously while the
+// edge still registers a fresh query_id for messages.sendInlineBotResult.
 type ServiceBotInlineResults interface {
 	HandlesInlineBot(botUserID int64) bool
 	OnInlineQuery(ctx context.Context, botUserID, userID int64, query, offset string) (domain.BotInlineResults, bool, error)
@@ -602,11 +592,6 @@ type PrivacyService interface {
 	SetRules(ctx context.Context, ownerUserID int64, key domain.PrivacyKey, rules []domain.PrivacyRule) (domain.PrivacyRules, error)
 	AddAllowUser(ctx context.Context, ownerUserID int64, key domain.PrivacyKey, targetUserID int64) (domain.PrivacyRules, bool, error)
 	CanSee(ctx context.Context, ownerUserID, viewerUserID int64, key domain.PrivacyKey) (bool, error)
-	// CanSeeBatch evaluates multiple keys for one (owner, viewer) pair with a
-	// single ListPrivacyRules + GetReverseContacts round trip, equivalent to
-	// one CanSee call per key. Used where a single projection (e.g.
-	// getFullUser) otherwise needs several keys checked at once.
-	CanSeeBatch(ctx context.Context, ownerUserIDs []int64, viewerUserID int64, keys []domain.PrivacyKey) (map[int64]map[domain.PrivacyKey]bool, error)
 }
 
 // HelpService abstracts startup config and the country dialing-code catalog.
@@ -664,7 +649,6 @@ type UpdatesService interface {
 	RecordPinnedSavedDialogs(ctx context.Context, stateAuthKeyID [8]byte, userID int64, order []domain.Peer, excludeAuthKeyID [8]byte, excludeSessionID int64) (domain.UpdateEvent, domain.UpdateState, error)
 	RecordDialogUnreadMark(ctx context.Context, stateAuthKeyID [8]byte, userID int64, peer domain.Peer, unread bool, excludeAuthKeyID [8]byte, excludeSessionID int64) (domain.UpdateEvent, domain.UpdateState, error)
 	RecordPeerSettings(ctx context.Context, stateAuthKeyID [8]byte, userID int64, peer domain.Peer, settings domain.PeerSettings, excludeAuthKeyID [8]byte, excludeSessionID int64) (domain.UpdateEvent, domain.UpdateState, error)
-	RecordNotifySettings(ctx context.Context, stateAuthKeyID [8]byte, userID int64, peer domain.Peer, topicID int, settings domain.PeerNotifySettings, excludeAuthKeyID [8]byte, excludeSessionID int64) (domain.UpdateEvent, domain.UpdateState, error)
 	RecordPeerStoryBlocked(ctx context.Context, stateAuthKeyID [8]byte, userID int64, peer domain.Peer, blocked bool, excludeAuthKeyID [8]byte, excludeSessionID int64) (domain.UpdateEvent, domain.UpdateState, error)
 	RecordDialogFilter(ctx context.Context, stateAuthKeyID [8]byte, userID int64, folderID int, folder *domain.DialogFolder, excludeAuthKeyID [8]byte, excludeSessionID int64) (domain.UpdateEvent, domain.UpdateState, error)
 	RecordDialogFilterOrder(ctx context.Context, stateAuthKeyID [8]byte, userID int64, order []int, excludeAuthKeyID [8]byte, excludeSessionID int64) (domain.UpdateEvent, domain.UpdateState, error)
@@ -697,8 +681,7 @@ type ContactsService interface {
 	ClearPersonalPhoto(ctx context.Context, userID, contactUserID int64, date int) (domain.Contact, error)
 	PersonalPhotos(ctx context.Context, userID int64, contactUserIDs []int64) (map[int64]domain.ProfilePhotoRef, error)
 	GetPeerSettings(ctx context.Context, userID int64, peer domain.Peer) (domain.PeerSettings, error)
-	BlockContact(ctx context.Context, userID, peerUserID int64, date int) (bool, error)
-	UnblockContact(ctx context.Context, userID, peerUserID int64) (bool, error)
+	MutateBlocklist(ctx context.Context, mutation store.BlocklistMutation, effects store.DeliveryEffectsBuilder[store.BlocklistMutationSnapshot]) (store.BlocklistMutationSnapshot, error)
 	IsBlocked(ctx context.Context, userID, peerUserID int64) (bool, error)
 	GetBlocked(ctx context.Context, userID int64, offset, limit int) (domain.BlockedContactList, error)
 }
@@ -1000,9 +983,7 @@ type ChannelsService interface {
 	// SetActiveCall / AppendCallServiceMessage are the channel-side attachment points of the group call module.
 	SetActiveCall(ctx context.Context, channelID, callID, callAccessHash int64, notEmpty bool) (domain.Channel, error)
 	AppendCallServiceMessage(ctx context.Context, channelID, senderUserID int64, date int, action domain.ChannelMessageAction) (domain.SendChannelMessageResult, error)
-	// AppendStarGiftAdminLog posts the messageActionStarGift service message
-	// for a gift a channel received.
-	AppendStarGiftAdminLog(ctx context.Context, channelID, senderUserID, savedID int64, date int, action domain.ChannelMessageAction) error
+	AppendStarGiftAdminLog(ctx context.Context, channelID, senderUserID int64, savedID int64, date int, action domain.ChannelMessageAction) error
 	InviteAdminMemberIDs(ctx context.Context, channelID int64, limit int) ([]int64, error)
 	FilterActiveMemberIDs(ctx context.Context, channelID int64, userIDs []int64) ([]int64, error)
 }
@@ -1238,6 +1219,16 @@ type UsernameRegistryService interface {
 	Collectible(ctx context.Context, username string) (domain.CollectibleUsername, error)
 }
 
+// AccountRatingService exposes the stored gramsrv composite rating used by the
+// userFull rating projection.
+//
+// It is deliberately read-only at the RPC boundary: ratings are computed by the
+// bounded background worker, while profile reads only fetch the latest stored
+// projection. A nil service or a read failure leaves every rating flag unset.
+type AccountRatingService interface {
+	Rating(ctx context.Context, userID int64) (domain.AccountRating, error)
+}
+
 // BotVerificationService is the third-party bot verification boundary
 // (core.telegram.org/api/bots/verification): a verifier bot marking peers with its
 // own icon and description, which official clients render as a badge distinct from
@@ -1295,6 +1286,8 @@ type Deps struct {
 	Moderation                   ModerationService
 	Users                        UsersService
 	Usernames                    UsernameRegistryService
+	CollectiblePhones            CollectiblePhoneService
+	AccountRatings               AccountRatingService
 	BotVerifications             BotVerificationService
 	TelegramLogin                TelegramLoginService
 	Updates                      UpdatesService
@@ -1312,6 +1305,7 @@ type Deps struct {
 	Communities                  CommunitiesService
 	Files                        FilesService
 	PremiumPromo                 PremiumPromoService
+	Premium                      PremiumService
 	Bots                         BotsService
 	ServiceBotCallbacks          ServiceBotCallbacks
 	ServiceBotInlineResults      ServiceBotInlineResults
